@@ -469,8 +469,16 @@ impl View {
             || self.tab == 3 && self.health["active_calls"].as_u64().unwrap_or_default() > 0
         {
             Duration::from_secs(1)
-        } else if self.tab == 2 || self.tab == GOALS || self.tab == 3 {
+        } else if self.tab == GOALS
+            || self.tab == 2 && self.value["jobs"].as_array().is_some_and(|jobs| {
+                jobs.iter().any(|job| {
+                    matches!(job["state"].as_str(), Some("starting" | "running" | "uncertain"))
+                })
+            })
+        {
             Duration::from_secs(2)
+        } else if self.tab == 3 && self.audit_ledger {
+            Duration::from_secs(10)
         } else {
             Duration::from_secs(5)
         }

@@ -22,6 +22,28 @@ let diagnosticsSample = 0;
 let liveBusy = false;
 let liveTimer;
 let lastSlowRefresh = 0;
+let activityRenderKey;
+let jobRenderKey;
+let protectedRenderKey;
+let liveGeneration = 0;
+let jobsActive = false;
+let activityActive = false;
+let liveFailures = 0;
+// Only visible, authenticated views poll; busy views retain one-second updates.
+function liveDelay() {
+  if (marketplacePollDue || traceEnabled && ["audit","jobs"].includes(activeTab)) return 1000;
+  if (activeTab === "audit") return activityActive ? 1000 : 2500;
+  if (activeTab === "jobs") return jobsActive || openJobLog ? 1000 : 2500;
+  if (activeTab === "diagnostics" || activeTab === "goals" || activeTab === "clients") return 5000;
+  return 10000;
+}
+function scheduleLive(delay = liveDelay()) {
+  clearTimeout(liveTimer);
+  liveTimer = undefined;
+  if (!liveInitialized || document.hidden || byId("dashboard").hidden || liveBusy) return;
+  liveTimer = setTimeout(liveTick, delay);
+}
+document.addEventListener("visibilitychange", () => scheduleLive(0));
 function clearTracePreviews() {
   for (const cell of document.querySelectorAll("[data-trace-preview]")) {
     cell.textContent = cell.dataset.safeSummary || "";
@@ -256,6 +278,7 @@ byId("trace-toggle").addEventListener("click", async () => {
     renderTraceControl();
     if (activeTab === "jobs") await loadJobs(currentJobCursor, true);
     else await loadActivity();
+    scheduleLive(0);
   } catch(error) { notice.textContent=error.message; }
 });
 const themeModes = ["system", "dark", "light"];
@@ -318,6 +341,7 @@ function selectTab(id, focus = false) {
   if (id === "goals" && changed) loadGoals().catch(goalError);
   if (id === "clients" && changed) loadOAuthClients().catch(error => byId("client-message").textContent = error.message);
   if (id === "oauth" && changed) loadOAuth().catch(error => byId("oauth-message").textContent = error.message);
+  if (changed) scheduleLive(0);
 }
 for (const tab of tabs) {
   tab.addEventListener("click", event => {
@@ -382,7 +406,12 @@ function showPair() {
   byId("audit-ledger").open = false;
   byId("audit-rows").replaceChildren();
   liveInitialized = false;
-  clearInterval(liveTimer);
+  clearTimeout(liveTimer);
+  liveTimer = undefined;
+  liveGeneration++;
+  activityRenderKey = jobRenderKey = protectedRenderKey = undefined;
+  jobsActive = activityActive = false;
+  liveFailures = 0;
   clearTimeout(traceExpiryTimer);
   traceEnabled = false;
   renderTraceControl();
@@ -559,6 +588,7 @@ async function runMarketplaceInstall(payload) {
   if (!window.confirm("Confirm marketplace " + action + " for " + payload.id + "?")) return;
   const result = await request("marketplace/install", { ...payload, confirm: true });
   marketplacePollDue = true;
+  scheduleLive(0);
   notice.textContent = "Started " + action + " (" + result.op_id + ")";
   await loadMarketplaceState();
 }
@@ -703,13 +733,25 @@ byId("server-grant-server").addEventListener("change", updateProbedTools);
 
 function summary(id, entries) {
   const list = byId(id);
-  list.replaceChildren();
-  for (const [label, value] of entries) {
-    const box = add(list, "div", "");
-    add(box, "dt", label);
-    add(box, "dd", value);
+  // Update existing cells in place. Stable metrics retain their nodes,
+  // even while CPU, RSS or active calls change.
+  const existing = Array.from(list.children);
+  const reusable = existing.length === entries.length && entries.every(([label], i) =>
+    existing[i].firstElementChild?.tagName === "DT" &&
+    existing[i].firstElementChild.textContent === String(label) &&
+    existing[i].lastElementChild?.tagName === "DD");
+  if (!reusable) list.replaceChildren();
+  entries.forEach(([label,value], i) => {
+    const box = reusable ? existing[i] : add(list, "div", "");
+    if (!reusable) { add(box, "dt", label); add(box, "dd", value); }
+    else {
+      const cell = box.lastElementChild;
+      const display = String(value ?? "");
+      if (cell.textContent !== display) cell.textContent = display;
+    }
     if (id === "metrics" && label === "Audit" && value === "available") box.dataset.tone = "success";
-  }
+    else if (box.dataset.tone) delete box.dataset.tone;
+  });
 }
 
 async function loadIntegrations() {
@@ -753,7 +795,9 @@ function renderStatus(state) {
     ["Legacy mask rules", ((paths.default_masked || []).length + (paths.extra_masked || []).length) + " rules"],
     ["Legacy read-only rules", ((paths.default_readonly || []).length + (paths.extra_readonly || []).length) + " rules"],
   ]);
-  const modes = modeLabels;
+  const pathsKey = JSON.stringify(paths);
+  if (protectedRenderKey !== pathsKey) {
+    protectedRenderKey = pathsKey;
   const maskedBody = byId("protected-masked-rows");
   if (maskedBody && paths) {
     maskedBody.replaceChildren();
@@ -781,6 +825,7 @@ function renderStatus(state) {
       add(tr, "td", enf);
       add(tr, "td", scope);
     }
+  }
   }
   renderClients(state);
   renderNativeGrants(state);
@@ -1095,14 +1140,20 @@ async function loadJobs(cursor = "", preserveLogs = false) {
     openJobLog = undefined;
     byId("logs").hidden = true;
   }
-  if (!client) { list.replaceChildren(); byId("more-jobs").hidden = true; return; }
+  if (!client) { jobsActive = false; jobRenderKey = undefined; list.replaceChildren(); byId("more-jobs").hidden = true; return; }
   const { jobs, next_cursor: next } = await request("jobs?client=" + encodeURIComponent(client) + "&cursor=" + cursor);
   const trace = traceEnabled ? await localTrace() : [];
   if (jobRequest !== generation || byId("dashboard").hidden) return;
   if (preserveLogs && openJobLog && byId("logs").open && openJobLog.client === client) {
     await readJobLog(openJobLog, false);
   }
+  jobsActive = jobs.some(job => ["starting","running","uncertain"].includes(job.state));
   if (preserveLogs && list.contains(document.activeElement)) return;
+  // Do not retain trace payloads in a render cache. Trace expiry/revocation
+  // continues to clear previews even when metadata has not changed.
+  const key = traceEnabled ? undefined : JSON.stringify([client,cursor,next,jobs]);
+  if (preserveLogs && key !== undefined && jobRenderKey === key) return;
+  jobRenderKey = key;
   list.replaceChildren();
   if (jobs.length === 0) add(list, "li", "No job records.");
   for (const job of jobs) {
@@ -1507,9 +1558,13 @@ async function loadActivity() {
   const trace = await localTrace();
   const previews = new Map(trace.map(event => [event.call_id, commandPreview(event)]));
   if (generation !== activityRequest || byId("dashboard").hidden) return;
+  activityActive = data.active_calls > 0;
   byId("activity-active").textContent = data.active_calls + " active calls";
   byId("audit-empty").hidden = data.events.length !== 0;
   const body = byId("audit-rows");
+  const key = traceEnabled ? undefined : JSON.stringify([funnel,data.events]);
+  if (key !== undefined && activityRenderKey === key) return;
+  activityRenderKey = key;
   body.replaceChildren();
 
   for (const event of data.events) {
@@ -1592,25 +1647,32 @@ function jobTrace(events, job) {
   return events.find(event => event.job_id === job.job_id && event.client === job.client);
 }
 function startLive() {
-  clearInterval(liveTimer);
-  liveTimer = setInterval(async () => {
-    if (document.hidden || byId("dashboard").hidden || liveBusy) return;
+  scheduleLive();
+}
+async function liveTick() {
+    liveTimer = undefined;
+    if (document.hidden || byId("dashboard").hidden || liveBusy || !liveInitialized) return;
+    const generation = liveGeneration;
     const now = performance.now();
     const tab = activeTab;
-    const statusDue = now - lastSlowRefresh >= 5000;
+    const statusInterval = ["audit","jobs","clients","goals"].includes(tab) ? 5000 : 10000;
+    const statusDue = now - lastSlowRefresh >= statusInterval;
     const diagnosticsDue = tab === "diagnostics" && !diagnosticsBusy && now - diagnosticsSample >= 10000;
-    if (!statusDue && !diagnosticsDue && !marketplacePollDue && tab !== "audit" && tab !== "jobs") return;
+    if (!statusDue && !diagnosticsDue && !marketplacePollDue && tab !== "audit" && tab !== "jobs") {
+      scheduleLive();
+      return;
+    }
     liveBusy = true;
     try {
       if (marketplacePollDue) await loadMarketplaceState();
       if (statusDue) {
         lastSlowRefresh = now;
         const state = await request("status");
-        if (byId("dashboard").hidden) return;
+        if (generation !== liveGeneration || byId("dashboard").hidden) return;
         lastStatus = state;
         renderStatus(state);
       }
-      if (tab === activeTab) {
+      if (generation === liveGeneration && tab === activeTab && !document.hidden && !byId("dashboard").hidden) {
         if (tab === "clients" && statusDue) await loadOAuthClients();
         if (tab === "audit") await loadActivity();
         else if (tab === "jobs" && !byId("job-controls").hidden) await loadJobs(currentJobCursor, true);
@@ -1622,9 +1684,16 @@ function startLive() {
           }
         } else if (diagnosticsDue) await loadDiagnostics();
       }
-    } catch (error) { notice.textContent = error.message; }
-    finally { liveBusy = false; }
-  }, 1000);
+      liveFailures = 0;
+    } catch (error) {
+      if (generation === liveGeneration) {
+        notice.textContent = error.message;
+        liveFailures = Math.min(4, liveFailures + 1);
+      }
+    } finally {
+      liveBusy = false;
+      scheduleLive(Math.max(tab !== activeTab ? 0 : liveDelay(), liveFailures ? 2000 * 2 ** liveFailures : 0));
+    }
 }
 
 async function pairBrowser(token) {

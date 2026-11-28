@@ -6,6 +6,10 @@ commands, durable jobs, native diagnostics, skills and upstream MCP servers.
 
 **Linux · Native Rust · Local or Tailscale · Web dashboard + terminal monitor**
 
+## 0.9.1-beta — performance and reliability checkpoint
+
+The browser dashboard now schedules refreshes only while visible and paired, backs off after request failures, retains unchanged rows, and updates telemetry cells in place. Idle activity/jobs views poll every 2.5 seconds; active or traced views retain one-second updates. Overview/settings status polls every 10 seconds. The TUI uses slower idle polling and keeps active trace refreshes responsive. Explicit refresh and existing authorization, session lifetime, audit and job guarantees are unchanged. Run the disposable comparison with `python3 -B tests/performance_monitor.py /path/to/0.9.0-beta/veyl /path/to/0.9.1-beta/veyl` using an installed Chromium-family browser. See the development status for measured results and limits.
+
 ## 0.9.0-beta — operator testing milestone
 
 This pre-release corrects unified systemd and Tailscale integration status, including invocation through either managed `veyl` installation. It also adds opt-in read-only REA Maven/Gradle and NuGet artifact metadata inspection. Existing OAuth permissions do not expand automatically. To request the additional scope, explicitly configure `veyl mcp-servers oauth-workspace-folder rea /absolute/workspace metadata --reauthorize`, then approve a fresh OAuth connection. Ordinary YOLO remains user-level; a root controller and real model-provider autonomous acceptance are not established. See [status](docs/development/STATUS.md) for verification and remaining gates.

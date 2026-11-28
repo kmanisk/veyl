@@ -1,5 +1,13 @@
 # Gate 3d status
 
+## 2026-11-29 — 0.9.1-beta performance checkpoint
+
+- Base: published and installed 0.9.0-beta commit `71a4db3899f6430c0be911bf1bba6aa700d1adf8`. Isolated successor, not deployed. Explicit user request for 0.9.1; retain beta classification until stable acceptance. No new dependencies or authorization, audit, session lifetime, job durability changes.
+- Browser: visibility-aware single refresh timer, error backoff, adaptive polling (10 s overview/settings, 2.5 s idle activity/jobs, 1 s active/traced), unchanged-row reuse, in-place telemetry updates. TUI idle activity/jobs refresh at 5 s, audit at 10 s, active/trace retains fast updates; explicit refresh remains. Activity snapshot borrows completed records and moves serialized values. Fixed stale mutable product suite count 106 -> 116 and strengthened manual-provider assertions; locked acceptance lab untouched.
+- Live 0.9.0-beta baseline PID 593140: RSS 13496 KiB, PSS 9708 KiB, CPU delta 0 over 5 seconds. Matched disposable browser benchmark (mx11729x-msdpjd): 11 s overview status requests 2 -> 1, 10 s activity and trace requests 10 -> 4 each, overview DOM child-list mutations 16 -> 0, activity DOM child-list mutations 330 -> 0, hidden timer stopped. Gateway CPU 30 ms -> 30 ms, final RSS 6916 -> 7136 KiB, PSS 4323 -> 4984 KiB; browser CPU task time varied and did not show a reproducible saving. Earlier intermediate build produced 66 -> 11 ms activity task time, not repeated by final build. Do not claim sustained CPU/RAM reduction; proven benefit is reduced polling/DOM churn with bounded idle refresh trade-off.
+- Final ELF `../release-final/veyl`, version 0.9.1-beta, SHA-256 `d803266de9158960f82dd56afbd338ccf782039a8cddc08f02f11ff75b909d24`; guarded build mx1152m5-pnt8cs PASS. Exact release regression mx11740q-js0zzj 46/46 PASS; guarded Rust all targets 153/153 and Clippy -D warnings PASS mx117euh-zjuss8. Benchmark PASS; concurrent browser launch timed out during compilation, serial real browser rerun mx1199mq-d5nbdh PASS including pairing, all routes, permissions, desktop/mobile, keyboard and design. Earlier dynamic jobs invocation lacked explicit monitor alias; final exact alias test passed. Nonfatal OAuth fixture ResourceWarnings remain.
+- No installation/publication before exact operator acceptance. Production 0.9.0-beta and BridgeDev unchanged. Full historical matrix, independent high-risk review, further provider and privileged/autonomous acceptance still outstanding.
+
 ## 2026-11-29 — Operator-approved visual direction, final 0.9 beta build
 
 - Removed the header's Local gateway subtitle as requested. No other production asset or runtime code changed from the refined UI source manifest.

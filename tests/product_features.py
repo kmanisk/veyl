@@ -326,8 +326,13 @@ class ProductFeatures(unittest.TestCase):
         status, _, body = self.request(self.admin, "GET", path, **headers)
         self.assertEqual(status, 200, body[:200])
         entries = json.loads(body)["entries"]
-        self.assertEqual(len(entries), 106)
+        self.assertEqual(len(entries), 116)
         self.assertEqual(len({entry["id"] for entry in entries}), len(entries))
+        catalog = {entry["id"]:entry for entry in entries}
+        for provider in ("ast-grep-mcp","serena","tree-sitter-mcp","basic-memory",
+                         "e2b-code-interpreter","mcp-run-python","mcp-language-server",
+                         "docker-mcp-gateway","reference-sqlite","reference-postgres"):
+            self.assertEqual(catalog[provider]["installation"]["mechanism"],"manual")
         rea = next(entry for entry in entries if entry["id"] == "rea")
         self.assertEqual(rea["example_tools"], ["search_guidance", "read_guidance_section", "guided_workflows"])
         self.assertIn("not verified on Veyl", rea["example_note"])

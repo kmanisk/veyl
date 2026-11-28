@@ -122,20 +122,26 @@ impl Activity {
 
     pub(super) fn view(&self, include_funnel: bool) -> Option<Value> {
         let records = self.0.lock().ok()?;
-        let mut events: Vec<_> = records.recent.iter().cloned().collect();
+        // Serialize directly from borrowed completed records. Only active
+        // records need a fresh elapsed-time value.
+        let mut events: Vec<_> = records.recent.iter().map(|(seq, record)| (*seq, record, None)).collect();
         events.extend(records.active.iter().map(|(&sequence, active)| {
-            let mut event = active.record.clone();
-            event.duration_ms = Some(duration_ms(active.started));
-            (sequence, event)
+            (sequence, &active.record, Some(duration_ms(active.started)))
         }));
         if include_funnel {
-            events.extend(records.admissions.iter().cloned());
+            events.extend(records.admissions.iter().map(|(seq, record)| (*seq, record, None)));
         }
         events.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-        Some(json!({
-            "active_calls": records.active.len(),
-            "events": events.into_iter().map(|(_, event)| event).collect::<Vec<_>>(),
-        }))
+        let events: Vec<_> = events.into_iter().map(|(_, record, elapsed)| {
+            let mut value = json!(record);
+            if let Some(ms) = elapsed {
+                value["duration_ms"] = json!(ms);
+            }
+            value
+        }).collect();
+        let mut snapshot = json!({"active_calls": records.active.len()});
+        snapshot["events"] = Value::Array(events);
+        Some(snapshot)
     }
 }
 

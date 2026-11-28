@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## 2026-11-29 — Performance 0.9.1-beta candidate
+
+Current production and public release: 0.9.0-beta, commit `71a4db3899f6430c0be911bf1bba6aa700d1adf8`. New candidate `../release-final/veyl` SHA-256 `d803266de9158960f82dd56afbd338ccf782039a8cddc08f02f11ff75b909d24`. See STATUS and `../VERIFICATION.json`. Await exact approval before native updater, live verification, canonical promotion and publication. Preserve BridgeDev, current permissions, and rollback. Further performance work must be measured and avoid security weakening or persistent monitoring.
+
 ## 2026-11-29 — Final 0.9 beta UI candidate
 
 Visual direction accepted; removed Local gateway header subtitle. Guarded build and exact ELF focused acceptance passed. Candidate `../release-ui-approved/veyl` SHA-256 `0b3b21de8f00a4771b91c1bf5db5b04a33b19d3ff3a77fbe805400d2fb4c5a62`. See STATUS and `../VERIFICATION-ui-approved.json`. Await explicit exact-candidate approval, then perform release preflight, native update with rollback, live verification and authorized promotion/publication. Do not modify BridgeDev or broaden scopes.
