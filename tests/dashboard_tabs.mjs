@@ -58,7 +58,7 @@ try {
     if (!screenshotDir) return;
     await send("Emulation.setDeviceMetricsOverride", {width,height,deviceScaleFactor:1,mobile:width < 600});
     await openTab(id);
-    await until(() => evaluate(`!document.querySelector("#page-${id}").classList.contains("inactive-tab")`));
+    await until(() => evaluate(`!document.getElementById(${JSON.stringify(id)}).closest("section").classList.contains("inactive-tab")`));
     await evaluate("scrollTo(0,0)");
     const {data} = await send("Page.captureScreenshot", {format:"png"});
     await writeFile(join(screenshotDir, id + "-" + width + ".png"), Buffer.from(data,"base64"));
@@ -137,10 +137,19 @@ try {
   assert.equal(await evaluate("jobTrace([{job_id:'a',client:'x'}],{job_id:'a',client:'y'}) === undefined"), true);
   await evaluate("document.querySelector('nav a[href=\"#marketplace\"]').click()");
   await until(()=>evaluate("document.querySelectorAll('#catalog-cards article').length === 20"));
-  assert.match(await evaluate("document.querySelector('#catalog-count').textContent"), /106 matching resources/);
+  assert.match(await evaluate("document.querySelector('#catalog-count').textContent"), /116 matching resources/);
   assert.equal(await evaluate("document.querySelectorAll('#catalog-cards article svg.catalog-icon[aria-hidden=true]').length"),20);
   assert.ok(await evaluate("new Set(Array.from(document.querySelectorAll('#catalog-cards svg path'),p=>p.getAttribute('d'))).size > 3"));
   assert.equal(await evaluate("document.querySelectorAll('#catalog-cards img, #catalog-cards svg image').length"),0);
+  // Missing providers are discoverable, not falsely advertised as installed.
+  assert.ok(await evaluate("!!document.querySelector('[data-recipe=sequential-thinking]')"));
+  for (const [id, query] of [["ast-grep-mcp","ast-grep"],["serena","Serena"],["basic-memory","Basic Memory"],["mcp-language-server","MCP Language Server"]]) {
+    await evaluate("document.querySelector('#catalog-query').value="+JSON.stringify(query)+";document.querySelector('#catalog-query').dispatchEvent(new Event('input'))");
+    assert.ok(await evaluate("!!document.querySelector('article[data-entry="+id+"]')"));
+    assert.ok(await evaluate("Array.from(document.querySelectorAll('article[data-entry="+id+"] button')).some(b=>b.textContent==='Install' && b.disabled)"));
+    assert.ok(await evaluate("Array.from(document.querySelectorAll('article[data-entry="+id+"] button')).some(b=>b.textContent==='Configure' && !b.disabled)"));
+  }
+  await evaluate("document.querySelector('#catalog-query').value='';document.querySelector('#catalog-query').dispatchEvent(new Event('input'))");
   const first = await evaluate("document.querySelector('#catalog-cards article').dataset.entry");
   await evaluate("document.querySelector('#catalog-next').click()");
   assert.notEqual(await evaluate("document.querySelector('#catalog-cards article').dataset.entry"), first);
@@ -176,13 +185,40 @@ try {
   await until(()=>evaluate("Boolean("+goalButton("Resume")+")"));
   await evaluate(goalButton("Resume")+".click()");
   await until(()=>evaluate("document.querySelector('#goal-detail').textContent.includes('running')"));
-  if (screenshotDir) {
-    await evaluate("theme='dark';applyTheme()");
-    for (const page of ["health", "clients", "goals", "jobs"]) {
-      await capture(page, 1280, 900);
-      await capture(page, 390, 844);
+  // Design contract: preserve original routes and navigation semantics.
+  assert.equal(await evaluate("document.querySelectorAll('nav a[href^=\\\"#\\\"]').length"),13);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.nav-heading'),e=>e.textContent)"),["MONITOR","WORKSPACE","SYSTEM"]);
+  assert.equal(await evaluate("document.querySelectorAll('nav a svg[aria-hidden=true]').length"),13);
+  assert.equal(await evaluate("document.querySelector('.brand').textContent.trim()"),"Veyl");
+  await evaluate("theme='dark';applyTheme()");
+  assert.equal(await evaluate("getComputedStyle(document.documentElement).getPropertyValue('--base').trim()"),"#0d1117");
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.overview-layout')).display"),"grid");
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('#metrics')).gap"),"0px");
+  assert.match(await evaluate("getComputedStyle(document.body).fontFamily"),/system-ui/);
+  await openTab("health");
+  await evaluate("document.querySelector('[data-overview-tab=audit]').click()");
+  assert.deepEqual(await evaluate(visible),["audit"]);
+  await openTab("diagnostics");
+  await evaluate("renderDiagnostics('resources',{thermal:{available:true,items:[{id:'warm',type:'CPU',temperature_millicelsius:78000},{id:'normal',type:'GPU',temperature_millicelsius:70000}]}})");
+  assert.equal(await evaluate("document.querySelector('.temperature-pill[data-level=warm]').textContent"),"78.0 °C");
+  assert.equal(await evaluate("document.querySelector('.temperature-pill[data-level=normal]').textContent"),"70.0 °C");
+  await openTab("audit");
+  await evaluate("document.querySelector('#audit-rows button').click()");
+  assert.equal(await evaluate("document.querySelector('#detail-dialog').open"),true);
+  const drawerGeometry = await evaluate("(()=>{const r=document.querySelector('#detail-dialog').getBoundingClientRect();return {right:r.right,left:r.left,width:r.width,viewport:document.documentElement.clientWidth,inner:innerWidth,top:r.top,bottom:r.bottom,height:innerHeight}})()");
+  assert.ok(Math.abs(drawerGeometry.right-drawerGeometry.viewport)<2 && drawerGeometry.left>=0 && drawerGeometry.width>0 && drawerGeometry.top>=0 && drawerGeometry.bottom<=drawerGeometry.height+1,JSON.stringify(drawerGeometry));
+  await evaluate("document.querySelector('#detail-close').click()");
+  const visibleRoutes = await evaluate("Array.from(document.querySelectorAll('nav a:not([hidden])'),a=>a.hash.slice(1))");
+  for (const width of [1280,390]) {
+    await send("Emulation.setDeviceMetricsOverride",{width,height:900,deviceScaleFactor:1,mobile:width<600});
+    for (const page of visibleRoutes) {
+      await openTab(page);
+      assert.deepEqual(await evaluate(visible),[page]);
+      assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"),"Unexpected horizontal page overflow: "+page+" "+width);
+      if (screenshotDir) await capture(page,width,900);
     }
   }
+  console.log("MODERN_DASHBOARD_DESIGN_CONTRACT_PASS");
   if (await evaluate("!!document.querySelector('#grant-search')")) {
     await openTab("clients");
     await until(() => evaluate("!!document.querySelector('#client-rows button')"));
@@ -192,7 +228,7 @@ try {
     assert.equal(await evaluate("document.querySelector('#client-default').hidden"), false);
     await evaluate("window.confirm=()=>true;document.querySelector('#client-default-mode').value='yolo';document.querySelector('#client-default-save').click()");
     await until(() => evaluate("lastStatus.default_mode === 'yolo'"));
-    assert.equal(await evaluate("lastStatus.clients[0].mode"),"standard");
+    assert.ok(await evaluate("lastStatus.clients.filter(c=>!c.disabled).every(c=>c.mode==='yolo')"));
     await evaluate("document.querySelector('#client-default-mode').value='standard';document.querySelector('#client-default-save').click()");
     await until(() => evaluate("lastStatus.default_mode === 'standard'"));
     await click("Grants");
@@ -204,8 +240,10 @@ try {
     await until(() => evaluate("document.querySelector('#client-rows td[data-label=Mode]').textContent === 'YOLO'"));
     await click("Standard");
     await until(() => evaluate("document.querySelector('#client-rows td[data-label=Mode]').textContent === 'Standard'"));
-    await click("Revoke");
+    await click("Disconnect");
     await until(() => evaluate("document.querySelector('#client-rows td[data-label=Connection]').textContent === 'Revoked'"));
+    await click("Remove");
+    await until(() => evaluate("lastStatus.clients.length === 0 && !document.querySelector('#client-rows tr')"));
     console.log("RESPONSIVE_CLIENT_GRANTS_AND_PERMISSIONS_PASS");
   }
   await evaluate("document.querySelector('nav a[href=\"#audit\"]').click()");

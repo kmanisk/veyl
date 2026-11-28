@@ -182,6 +182,53 @@ fn persisted_old_oauth_yolo_has_only_standard_authority() {
 
 /// Identity, not execution permission. Native policy must revalidate this
 /// local client (activation, grants, mode and protected paths) on every call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct YoloOptionalScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeshift_retention_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workspace_roots: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl YoloOptionalScope {
+    pub fn is_empty(&self) -> bool {
+        self.timeshift_retention_count.is_none() && self.workspace_roots.is_empty()
+    }
+
+    /// Extract operator-reviewed optional YOLO scopes from the inspected native_scope JSON.
+    pub fn from_effective_scope(scope: &serde_json::Value) -> Self {
+        let timeshift_retention_count = scope
+            .get("timeshift_retention_count")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=256).contains(n));
+        let workspace_roots = scope
+            .get("upstream_workspace_roots")
+            .and_then(|v| v.as_object())
+            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        Self {
+            timeshift_retention_count,
+            workspace_roots,
+        }
+    }
+
+    /// Tighten or revoke previously approved optional scopes without ever widening them.
+    pub fn clamp(
+        &mut self,
+        max_timeshift: Option<usize>,
+        retained_roots: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
+        self.timeshift_retention_count = self
+            .timeshift_retention_count
+            .zip(max_timeshift)
+            .map(|(approved, max)| approved.min(max));
+        self.workspace_roots
+            .retain(|id, grant| retained_roots.get(id) == Some(grant));
+    }
+}
+
 pub struct AccessIdentity<'a> {
     pub local_client: &'a str,
     pub oauth_client: &'a str,
@@ -189,6 +236,7 @@ pub struct AccessIdentity<'a> {
     /// Stable within one grant family, including refresh. Not a bearer.
     pub family: [u8; 32],
     pub mode: ConnectionMode,
+    pub optional_scopes: &'a YoloOptionalScope,
     pub access_remaining: Duration,
     pub persistent: bool,
 }
@@ -202,6 +250,7 @@ enum Stage {
         code: Digest32,
         local_client: String,
         mode: ConnectionMode,
+        optional_scopes: YoloOptionalScope,
         persistent: bool,
         until: Instant,
     },
@@ -209,6 +258,7 @@ enum Stage {
         code: Digest32,
         local_client: String,
         mode: ConnectionMode,
+        optional_scopes: YoloOptionalScope,
         access: Digest32,
         refresh: Digest32,
         spent_refresh: Vec<Digest32>,
@@ -346,10 +396,34 @@ impl GrantStore {
         now: Instant,
         persistent: bool,
     ) -> Result<ApprovedCode, Error> {
+        self.approve_local_connection_with_scopes(
+            handle,
+            local_client,
+            mode,
+            YoloOptionalScope::default(),
+            now,
+            persistent,
+        )
+    }
+
+    pub(crate) fn approve_local_connection_with_scopes(
+        &mut self,
+        handle: &str,
+        local_client: &str,
+        mode: ConnectionMode,
+        optional_scopes: YoloOptionalScope,
+        now: Instant,
+        persistent: bool,
+    ) -> Result<ApprovedCode, Error> {
         self.prune(now);
         if !bounded(local_client, 128) {
             return Err(Error::InvalidRequest);
         }
+        let optional_scopes = if mode == ConnectionMode::Yolo {
+            optional_scopes
+        } else {
+            YoloOptionalScope::default()
+        };
         let index = self.pending_index(handle)?;
         let (raw, code) = self.fresh()?;
         let entry = &mut self.entries[index];
@@ -357,6 +431,7 @@ impl GrantStore {
             code,
             local_client: local_client.into(),
             mode,
+            optional_scopes,
             persistent,
             until: now + CODE_TTL,
         };
@@ -431,6 +506,7 @@ impl GrantStore {
             code,
             local_client,
             mode,
+            optional_scopes,
             persistent,
             ..
         } = &self.entries[index].stage
@@ -440,12 +516,14 @@ impl GrantStore {
         let code = *code;
         let local_client = local_client.clone();
         let mode = *mode;
+        let optional_scopes = optional_scopes.clone();
         let family_until = (!persistent).then_some(now + FAMILY_TTL);
         let (tokens, access, refresh, access_until) = self.issue(now, family_until)?;
         self.entries[index].stage = Stage::Active {
             code,
             local_client,
             mode,
+            optional_scopes,
             access,
             refresh,
             spent_refresh: Vec::new(),
@@ -529,6 +607,7 @@ impl GrantStore {
                 access,
                 local_client,
                 mode,
+                optional_scopes,
                 access_until,
                 family_until,
                 ..
@@ -546,6 +625,7 @@ impl GrantStore {
                     resource: &entry.request.binding.resource,
                     family: *code,
                     mode: *mode,
+                    optional_scopes,
                     access_remaining: access_until.saturating_duration_since(now),
                     persistent: family_until.is_none(),
                 },
@@ -641,6 +721,23 @@ impl GrantStore {
                 }
             })
             .collect()
+    }
+
+    /// Tighten or revoke approved optional scopes across pending approved codes
+    /// and active families without ever silently widening an existing family.
+    pub(crate) fn clamp_optional_scopes(
+        &mut self,
+        max_timeshift: Option<usize>,
+        retained_roots: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) {
+        for entry in &mut self.entries {
+            match &mut entry.stage {
+                Stage::Approved { optional_scopes, .. } | Stage::Active { optional_scopes, .. } => {
+                    optional_scopes.clamp(max_timeshift, retained_roots);
+                }
+                Stage::Pending { .. } => {}
+            }
+        }
     }
 }
 
@@ -1065,5 +1162,68 @@ mod tests {
                 .mode,
             ConnectionMode::Standard
         );
+    }
+
+    #[test]
+    fn optional_scopes_bind_per_family_never_widen_and_clamp_on_narrow() {
+        let now = Instant::now();
+        let mut store = GrantStore::default();
+        let req_old = store.begin(request(), now).unwrap();
+        let code_old = store
+            .approve_local_connection(&req_old, "local-a", ConnectionMode::Yolo, now, true)
+            .unwrap();
+        let mut old_tokens = store
+            .exchange(&code_old.code, &registered(), VERIFIER, now)
+            .unwrap();
+
+        let mut scope = YoloOptionalScope {
+            timeshift_retention_count: Some(12),
+            workspace_roots: std::collections::BTreeMap::from([(
+                "rea".to_owned(),
+                serde_json::json!({"root": "/tmp/ws-a", "provider_only": true}),
+            )]),
+        };
+        let req_new = store.begin(request(), now).unwrap();
+        let code_new = store
+            .approve_local_connection_with_scopes(
+                &req_new,
+                "local-a",
+                ConnectionMode::Yolo,
+                scope.clone(),
+                now,
+                true,
+            )
+            .unwrap();
+        let mut new_tokens = store
+            .exchange(&code_new.code, &registered(), VERIFIER, now)
+            .unwrap();
+
+        assert!(store.authenticate(&old_tokens.access_token, RESOURCE, now).unwrap().optional_scopes.is_empty());
+        assert_eq!(
+            store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes,
+            &scope
+        );
+
+        // Widening policy later must not grant old family any new optional scopes, even after refresh.
+        old_tokens = store.refresh(&old_tokens.refresh_token, "chat", RESOURCE, now).unwrap();
+        new_tokens = store.refresh(&new_tokens.refresh_token, "chat", RESOURCE, now).unwrap();
+        let wide_roots = std::collections::BTreeMap::from([
+            ("rea".to_owned(), serde_json::json!({"root": "/tmp/ws-a", "provider_only": true})),
+            ("rust-anything".to_owned(), serde_json::json!({"root": "/tmp/ws-b", "provider_only": true})),
+        ]);
+        store.clamp_optional_scopes(Some(32), &wide_roots);
+        assert!(store.authenticate(&old_tokens.access_token, RESOURCE, now).unwrap().optional_scopes.is_empty());
+        assert_eq!(store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes, &scope);
+
+        // Narrowing immediately clamps retention and revokes removed folders.
+        let narrowed = std::collections::BTreeMap::from([
+            ("rust-anything".to_owned(), serde_json::json!({"root": "/tmp/ws-b", "provider_only": true})),
+        ]);
+        store.clamp_optional_scopes(Some(4), &narrowed);
+        scope.timeshift_retention_count = Some(4);
+        scope.workspace_roots.clear();
+        assert_eq!(store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes, &scope);
+        store.clamp_optional_scopes(None, &narrowed);
+        assert!(store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes.is_empty());
     }
 }

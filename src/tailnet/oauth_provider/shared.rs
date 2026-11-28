@@ -317,6 +317,30 @@ pub(crate) fn guard_main(args: &[OsString]) -> Result<(), String> {
     result.map(|_| ())
 }
 
+pub(super) fn health(config: &Path, runtime: &Value) -> Result<Value,String> {
+    let parent = config.parent().ok_or("Missing policy parent")?;
+    let path = parent.join(ROUTE_DIR);
+    let receipt = Store::open_readonly(&path)?.read()?;
+    let (host, target, marker, saved_socket) = parse_receipt(&receipt,None)?;
+    let url = format!("https://{host}/veyl-oauth/mcp");
+    if runtime["public_mcp_url"] != url || runtime["mcp_listen"] != target.to_string() {
+        return Err("Shared route receipt differs from running gateway".into());
+    }
+    let socket = saved_socket.unwrap_or_else(||PathBuf::from(SOCKET));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        .map_err(|_| "LocalAPI runtime unavailable")?;
+    let (state,_) = rt.block_on(local_request(&socket,Method::GET,API,None,vec![]))?;
+    let state = state_object(state)?;
+    validate(&state,&host)?;
+    let authority = format!("{host}:443");
+    let handlers = &state["Web"][&authority]["Handlers"];
+    let expected = routes_for(target,&marker,true);
+    let enabled = PATHS.iter().all(|p| handlers[*p]==expected[*p]);
+    Ok(json!({"state":if enabled {"active"}else{"unavailable-or-colliding"},
+        "mcp":url,"public":enabled,"provider":"tailscale","route":"shared-oauth",
+        "dashboard":runtime["admin_listen"].as_str().map(|a|format!("http://{a}/dashboard"))}))
+}
+
 /// Recover or disable any active shared Serve Proxy routes recorded in the
 /// private `.shared-oauth-route` ownership receipt (e.g. on SIGKILL/crash,
 /// port reuse, startup failure, `veyl down`, or systemd `ExecStopPost`).

@@ -35,28 +35,51 @@
   </form>
   <div id="dashboard" class="dashboard" hidden>
     <nav aria-label="Dashboard views" role="tablist" aria-orientation="vertical">
-      <a href="#health" role="tab">Overview</a>
-      <a href="#audit" role="tab">Activity monitor</a>
-      <a href="#jobs" role="tab">Running jobs</a>
-      <a id="goals-nav" href="#goals" role="tab">Goals</a>
-      <a id="diagnostics-nav" href="#diagnostics">System diagnostics</a>
-      <a href="#marketplace">Marketplace</a>
-      <a href="#custom">Custom</a>
-      <a href="#servers">Extensions</a>
-      <a id="skills-nav" href="#skills" hidden>Skills</a>
-      <a href="#clients">Clients</a>
-      <a id="oauth-nav" href="#oauth" hidden>OAuth connections</a>
-      <a href="#configuration">Connection & settings</a>
-      <a href="#protection">Access & security</a>
+      <div class="nav-group" role="presentation">
+        <span class="nav-heading" aria-hidden="true">MONITOR</span>
+        <a href="#health" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></a>
+        <a href="#audit" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity monitor</span></a>
+        <a href="#jobs" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 5h16v14H4z M7 9l3 3-3 3 M13 15h4"/></svg><span>Running jobs</span></a>
+        <a id="goals-nav" href="#goals" role="tab"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z M12 12h.01"/></svg><span>Goals</span></a>
+        <a id="diagnostics-nav" href="#diagnostics"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 19V5 M4 19h16 M8 14l4-5 4 3 4-6"/></svg><span>System diagnostics</span></a>
+      </div>
+      <div class="nav-group" role="presentation">
+        <span class="nav-heading" aria-hidden="true">WORKSPACE</span>
+        <a href="#marketplace"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 10v10h16V10 M3 10l2-6h14l2 6 M3 10c1 4 5 4 6 0 1 4 5 4 6 0 1 4 5 4 6 0 M10 20v-5h4v5"/></svg><span>Marketplace</span></a>
+        <a href="#custom"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14 M5 12h14 M3 3h18v18H3z"/></svg><span>Custom</span></a>
+        <a href="#servers"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 4h16v7H4z M4 13h16v7H4z M7 7h.01 M7 16h.01 M11 7h6 M11 16h6"/></svg><span>Extensions</span></a>
+        <a id="skills-nav" href="#skills" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 4h6a4 4 0 0 1 4 4v12a4 4 0 0 0-4-2H4z M14 8a4 4 0 0 1 4-4h2v14h-2a4 4 0 0 0-4 2"/></svg><span>Skills</span></a>
+      </div>
+      <div class="nav-group" role="presentation">
+        <span class="nav-heading" aria-hidden="true">SYSTEM</span>
+        <a href="#clients"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2 M9.5 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M17 5a4 4 0 0 1 0 7 M21 21v-2a4 4 0 0 0-3-4"/></svg><span>Clients</span></a>
+        <a id="oauth-nav" href="#oauth" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"/></svg><span>Pairing</span></a>
+        <a href="#configuration"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16 M4 12h16 M4 18h16 M8 3v6 M16 9v6 M10 15v6"/></svg><span>Connection & settings</span></a>
+        <a href="#protection"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3l8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z M8 12l3 3 5-6"/></svg><span>Access & security</span></a>
+      </div>
     </nav>
     <section class="content">
       <section aria-labelledby="health" class="panel">
         <h1 id="health">Gateway health</h1>
         <p class="muted">Local gateway, client sessions and verified audit status.</p>
-        <dl id="metrics" class="metrics"></dl>
+        <div class="overview-layout">
+          <section class="telemetry-section" aria-label="Gateway telemetry">
+            <h3 class="telemetry-heading">Gateway telemetry</h3>
+            <dl id="metrics" class="metrics"></dl>
+          </section>
+        <section class="overview-section" aria-label="Quick access">
+          <h3>Quick access</h3>
+          <div class="overview-links">
+            <button type="button" class="overview-link" data-overview-tab="audit"><strong>Activity monitor</strong><span>Inspect MCP calls, elapsed times and audit records.</span></button>
+            <button type="button" class="overview-link" data-overview-tab="clients"><strong>Clients</strong><span>Review connected agents, modes and permissions.</span></button>
+            <button type="button" class="overview-link" data-overview-tab="configuration"><strong>Connection &amp; settings</strong><span>Check the service, endpoints and gateway configuration.</span></button>
+          </div>
+        </section>
+        </div>
       </section>
       <section aria-labelledby="clients" class="panel">
         <h2 id="clients">Clients</h2>
+        <p class="muted">Manage connected agents from one place. Global mode applies to all enabled clients. Disconnect revokes a client without stopping Veyl.</p>
         <div class="row" id="client-default" hidden>
           <label for="client-default-mode">Global mode</label>
           <select id="client-default-mode"><option value="standard">Standard</option><option value="yolo">YOLO</option></select>
@@ -96,8 +119,8 @@
         </details>
       </section>
       <section aria-labelledby="oauth" class="panel">
-        <h2 id="oauth">OAuth connections</h2>
-        <p class="muted">Local authorization preview. Inspect the exact client, callback and resource before allowing access. Display names are unverified. Approval never changes native permissions.</p>
+        <h2 id="oauth">OAuth pairing</h2>
+        <p class="muted">Pair a new OAuth client using its connection code. Verify the callback and requested access before approving. Display names are unverified.</p>
         <form id="oauth-inspect" class="row">
           <label for="oauth-handle">Pending request code</label>
           <input id="oauth-handle" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" required pattern="[a-f0-9]{64}">

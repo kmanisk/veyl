@@ -42,6 +42,7 @@ fn operation_valid(operation: &str) -> bool {
             | "revoke"
             | "mode"
             | "global_mode"
+            | "oauth_scope_rebind"
             | "exchange"
             | "refresh"
             | "token"
@@ -420,6 +421,118 @@ pub(super) fn switch_global_stopped_clients_mode(
     Ok(reauth)
 }
 
+/// Apply an explicit stopped-state OAuth optional-scope reauthorization with
+/// two-phase durable intent so crash recovery either rolls back or completes
+/// without invalidating unrelated registrations or silently widening grants.
+pub(super) fn rebind_stopped_scopes(
+    dir: &Path,
+    local: &str,
+    old_binding: &str,
+    new_binding: &str,
+    max_timeshift: Option<usize>,
+    retained_roots: &std::collections::BTreeMap<String, Value>,
+    publish_policy: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let store = Store::open_oauth_state(dir)?;
+    let snapshot = unseal(&store.read()?).map_err(|_| "Invalid OAuth state")?;
+    let origin = snapshot.registry["resource"]
+        .as_str()
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .ok_or("Invalid saved OAuth origin")?;
+    let resource = Resource::new(origin).map_err(|_| "Invalid saved OAuth origin")?;
+    let (mut durable, registry, mut grants) =
+        Durable::open_locked(store, resource, local, old_binding, None, false, None)?;
+    let now = Instant::now();
+    let epoch = durable
+        .begin("oauth_scope_rebind", now)
+        .map_err(|_| "Cannot publish OAuth scope rebind intent")?;
+    if let Err(err) = publish_policy() {
+        let _ = durable.finish(
+            Transition {
+                operation: "oauth_scope_rebind",
+                status: 409,
+                client: None,
+                now,
+                epoch,
+            },
+            &registry,
+            &grants,
+        );
+        return Err(err);
+    }
+    grants.clamp_optional_scopes(max_timeshift, retained_roots);
+    durable.set_binding(new_binding.to_owned());
+    durable
+        .finish(
+            Transition {
+                operation: "oauth_scope_rebind",
+                status: 200,
+                client: None,
+                now,
+                epoch,
+            },
+            &registry,
+            &grants,
+        )
+        .map_err(|_| "Policy update requires local OAuth scope recovery".to_owned())
+}
+
+/// Recover an interrupted `@oauth-scope-rebind` transaction against whichever
+/// policy binding currently resides in the published `clients.json`.
+pub(super) fn recover_stopped_scope_rebind(
+    dir: &Path,
+    local: &str,
+    current_binding: &str,
+    max_timeshift: Option<usize>,
+    retained_roots: &std::collections::BTreeMap<String, Value>,
+) -> Result<(), String> {
+    let store = Store::open_oauth_state(dir)?;
+    let snapshot = unseal(&store.read()?).map_err(|_| "Invalid OAuth state")?;
+    if snapshot.interrupted.is_none() {
+        if snapshot.binding == current_binding {
+            return Ok(());
+        }
+        return Err("OAuth durable binding disagrees with published policy".into());
+    }
+    if snapshot.interrupted.as_deref() != Some("oauth_scope_rebind") {
+        return Err("OAuth state has an unrelated interrupted transition".into());
+    }
+    let origin = snapshot.registry["resource"]
+        .as_str()
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .ok_or("Invalid saved OAuth origin")?;
+    let resource = Resource::new(origin).map_err(|_| "Invalid saved OAuth origin")?;
+    let saved_binding = snapshot.binding.clone();
+    let (mut durable, registry, mut grants) = Durable::open_locked(
+        store,
+        resource,
+        local,
+        &saved_binding,
+        None,
+        false,
+        Some("oauth_scope_rebind"),
+    )?;
+    let now = Instant::now();
+    let epoch = durable
+        .begin("oauth_scope_rebind", now)
+        .map_err(|_| "Cannot recover OAuth scope rebind intent")?;
+    grants.clamp_optional_scopes(max_timeshift, retained_roots);
+    durable.set_binding(current_binding.to_owned());
+    durable
+        .finish(
+            Transition {
+                operation: "oauth_scope_rebind",
+                status: 200,
+                client: None,
+                now,
+                epoch,
+            },
+            &registry,
+            &grants,
+        )
+        .map_err(|_| "Cannot finish OAuth scope rebind recovery".to_owned())
+}
+
 /// Copy and re-bind a verified stopped OAuth durable state directory into a
 /// unified destination directory without modifying the original files or
 /// weakening issuer/family/revocation integrity.
@@ -678,6 +791,21 @@ impl Durable {
     // Fail closed on large clock steps in either direction (including
     // suspend on clocks that do not count suspended time). Restart uses
     // absolute persisted deadlines rather than granting fresh lifetimes.
+    pub(super) fn set_binding(&mut self, binding: String) {
+        self.binding = binding;
+    }
+
+    pub(super) fn set_binding_and_finish(
+        &mut self,
+        binding: &str,
+        transition: Transition<'_>,
+        registry: &ClientRegistry,
+        grants: &GrantStore,
+    ) -> Result<(), Error> {
+        self.binding = binding.to_owned();
+        self.finish(transition, registry, grants)
+    }
+
     pub(super) fn clock(&self, now: Instant) -> Result<u64, Error> {
         let elapsed = u64::try_from(now.saturating_duration_since(self.anchor.0).as_millis())
             .map_err(|_| Error::Unavailable)?;

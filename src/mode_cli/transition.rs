@@ -397,3 +397,56 @@ pub(crate) fn set_static_mode(path: &Path, id: &str, mode: Mode) -> Result<(), S
 pub(crate) fn revoke_static_client(path: &Path, id: &str) -> Result<(), String> {
     apply(path, id, Operation::SetDisabled(true))
 }
+
+/// Remove an already revoked static credential without deleting audit history.
+/// A pending removal may be retried after the registry replacement.
+pub(crate) fn remove_disabled_static_client(path: &Path, id: &str) -> Result<(), String> {
+    require_operator()?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
+        return Err("Invalid static client ID".into());
+    }
+    let marker = format!("@remove-client:{id}");
+    let policy = PolicyFile::lock(path, true)?;
+    let pending = policy.pending_client()?;
+    if pending.as_deref().is_some_and(|p| p != marker) {
+        return Err("Resolve the interrupted policy transaction first".into());
+    }
+    let bytes = policy.bytes()?;
+    let settings = parse_clients(path, &bytes)?;
+    verify_approvals(&settings)?;
+    if settings.policy_version != Some(4) {
+        return Err("Migrate the policy before removing a client".into());
+    }
+    let mut document = parse_document(&bytes)?;
+    if let Some(index) = settings.clients.iter().position(|c| c.id == id) {
+        let client = &settings.clients[index];
+        if !client.is_disabled() || client.mode != Mode::Standard.into() {
+            return Err("Disconnect the static client before removing it".into());
+        }
+        document["clients"].as_array_mut().ok_or("Invalid clients")?.remove(index);
+    } else if pending.as_deref() != Some(marker.as_str()) {
+        return Err("Unknown static client".into());
+    }
+    // Conservatively refuse references in any remaining registry data, including
+    // OAuth binding, tunnel configuration, other grants, and future fields.
+    fn references(value: &Value, id: &str) -> bool {
+        match value {
+            Value::String(s) => s == id,
+            Value::Array(items) => items.iter().any(|v| references(v, id)),
+            Value::Object(fields) => fields.values().any(|v| references(v, id)),
+            _ => false,
+        }
+    }
+    if references(&document, id) {
+        return Err("Client is still referenced by the configuration; remove the dependency first".into());
+    }
+    if let Some(state) = settings.job_state_path()
+        && crate::jobs::has_active_jobs(state).map_err(|_| "Cannot verify signed job state")?
+    {
+        return Err("Wait for active or uncertain jobs before removing a client".into());
+    }
+    // Keep the successful disable transition as a tombstone so a replayed
+    // enabled policy for this principal still conflicts with the audit ledger.
+    commit(&policy, &document, &settings, &marker, false,
+           Some((id, "schema4_client_disable", "standard")), &[])
+}

@@ -80,7 +80,8 @@
         "source": "npm:@modelcontextprotocol/server-memory@2.1.1"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Persistent memory requires an approved private writable data directory, tenant isolation and retention controls. Do not grant host home access."
     },
     {
       "id": "npm-modelcontextprotocol-server-sequential-thinking",
@@ -104,7 +105,9 @@
         "source": "npm:@modelcontextprotocol/server-sequential-thinking@2.1.1"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "recipe_id": "sequential-thinking",
+      "integration_review": "Pinned recipe; no host workspace, persistence or network grant. Grant the discovered tool to a client separately."
     },
     {
       "id": "npm-modelcontextprotocol-server-everything",
@@ -152,7 +155,8 @@
         "source": "npm:@playwright/mcp@0.0.85"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Browser tooling: use a fresh isolated profile; explicitly authorize the target origin. Browser binaries, loopback routing, and browser subprocess containment need an integration review. Axe is a separate accessibility test library, not an installed MCP tool."
     },
     {
       "id": "npm-sentry-mcp-server",
@@ -224,7 +228,8 @@
         "source": "npm:@upstash/context7-mcp@4.7.0"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Network documentation retrieval; requires an approved endpoint and any necessary credentials. Not a verified offline provider."
     },
     {
       "id": "npm-upstash-redis-mcp",
@@ -418,7 +423,8 @@
         "source": "npm:firecrawl-mcp@3.40.0"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Requires provider credentials and approved network egress; never place API keys in an exported catalog or command trace."
     },
     {
       "id": "npm-tavily-mcp",
@@ -730,7 +736,8 @@
         "source": "npm:mcp-server-docker@1.0.0"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Docker socket access may be effectively root-equivalent; independent socket-policy review required."
     },
     {
       "id": "npm-mcp-server-kubernetes",
@@ -778,7 +785,8 @@
         "source": "npm:mcp-server-sqlite@0.0.2"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Requires explicit database path and read-only connection enforcement; SQL safety must be verified."
     },
     {
       "id": "npm-mcp-server-trello",
@@ -1210,7 +1218,8 @@
         "source": "pypi:mcp-server-git@2026.11.11"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Use a disposable git worktree for risky refactors; commit or merge only with operator approval. Use guarded compiler/tests before promotion."
     },
     {
       "id": "pypi-mcp-server-fetch",
@@ -1234,7 +1243,8 @@
         "source": "pypi:mcp-server-fetch@2026.11.11"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Requires explicitly reviewed network egress and redirect/private-address policy; review SSRF and response-size limits."
     },
     {
       "id": "pypi-mcp-server-time",
@@ -1282,7 +1292,8 @@
         "source": "pypi:mcp-server-docker@0.3.0"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Docker socket access may be effectively root-equivalent. Requires a separately approved socket policy; never mount the host socket automatically."
     },
     {
       "id": "pypi-mcp-server-milvus",
@@ -1978,7 +1989,8 @@
         "source": "pypi:awslabs.postgres-mcp-server@1.2.4"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Requires a dedicated read-only database role, scoped credentials and explicit network/database consent."
     },
     {
       "id": "pypi-awslabs-mysql-mcp-server",
@@ -2520,7 +2532,8 @@
         "source": "https://github.com/github/github-mcp-server#v2.1.0"
       },
       "verified_at": "2026-11-15",
-      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+      "verification": "BridgeDev metadata snapshot; Veyl compatibility untested",
+      "integration_review": "Use a scoped GitHub credential with read-only permissions by default; write tools must be independently granted."
     },
     {
       "id": "notion",
@@ -2545,6 +2558,265 @@
       },
       "verified_at": "2026-11-15",
       "verification": "BridgeDev metadata snapshot; Veyl compatibility untested"
+    },
+    {
+      "id": "ast-grep-mcp",
+      "name": "ast-grep MCP",
+      "description": "Structural code search, YAML rules and AST inspection.",
+      "category": "Code intelligence",
+      "maintainer": "ast-grep",
+      "type": "mcp",
+      "source": "https://github.com/ast-grep/ast-grep-mcp",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Python MCP runtime and ast-grep executable",
+        "Reviewed immutable source and dependency bundle",
+        "Explicit read-only project path and subprocess containment"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/ast-grep/ast-grep-mcp"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Upstream documents a uv/ast-grep workflow; not a pure npm server. Never run uvx from an unpinned Git ref."
+    },
+    {
+      "id": "serena",
+      "name": "Serena",
+      "description": "Semantic code navigation and symbol-aware edits via language servers.",
+      "category": "Code intelligence",
+      "maintainer": "oraios",
+      "type": "mcp",
+      "source": "https://github.com/oraios/serena",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Reviewed Python runtime",
+        "Language-specific LSP binaries",
+        "Explicit project root and write policy"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/oraios/serena"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Separate semantic reads from edits; preserve atomic Veyl mutations and TimeShift for host file changes."
+    },
+    {
+      "id": "tree-sitter-mcp",
+      "name": "Tree-sitter MCP",
+      "description": "AST queries and syntax-tree analysis of source code.",
+      "category": "Code intelligence",
+      "maintainer": "wrale",
+      "type": "mcp",
+      "source": "https://github.com/wrale/mcp-server-tree-sitter",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Reviewed Python runtime and parser grammars",
+        "Explicit read-only workspace projection"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/wrale/mcp-server-tree-sitter"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Native grammar binaries and workspace path schemas require review; no arbitrary host path mounting."
+    },
+    {
+      "id": "basic-memory",
+      "name": "Basic Memory",
+      "description": "Local Markdown knowledge graph and searchable project notes.",
+      "category": "Memory",
+      "maintainer": "basicmachines-co",
+      "type": "mcp",
+      "source": "https://github.com/basicmachines-co/basic-memory",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Reviewed Python runtime",
+        "Private writable notes and index directories",
+        "Client-scoped retention"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/basicmachines-co/basic-memory"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Persistent data must be isolated from Veyl state, credentials and unrelated projects."
+    },
+    {
+      "id": "e2b-code-interpreter",
+      "name": "E2B Code Interpreter",
+      "description": "Remote sandbox execution for code and data experiments.",
+      "category": "Execution sandboxes",
+      "maintainer": "e2b-dev",
+      "type": "mcp",
+      "source": "https://github.com/e2b-dev/mcp-server",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "E2B account and scoped API credential",
+        "Approved network endpoint",
+        "Review source upload and sandbox lifetime"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/e2b-dev/mcp-server"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Cloud execution is distinct from local Veyl jobs; no host data upload by default."
+    },
+    {
+      "id": "mcp-run-python",
+      "name": "MCP Run Python",
+      "description": "Execute Python snippets in an isolated runtime.",
+      "category": "Execution sandboxes",
+      "maintainer": "pydantic",
+      "type": "mcp",
+      "source": "https://github.com/pydantic/mcp-run-python",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Reviewed runtime and package distribution",
+        "Bounded execution and memory",
+        "No host filesystem or network by default"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/pydantic/mcp-run-python"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Check upstream maintenance, runtime dependencies and persistent-session behavior before enabling."
+    },
+    {
+      "id": "mcp-language-server",
+      "name": "MCP Language Server",
+      "description": "Definitions, references, rename and live language-server diagnostics.",
+      "category": "Code intelligence",
+      "maintainer": "isaacphi",
+      "type": "mcp",
+      "source": "https://github.com/isaacphi/mcp-language-server",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Reviewed Go binary",
+        "Installed project-specific LSP",
+        "Explicit workspace and process scope"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/isaacphi/mcp-language-server"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "rust-analyzer, clangd, pyright and TypeScript language servers have separate resource and dependency requirements."
+    },
+    {
+      "id": "docker-mcp-gateway",
+      "name": "Docker MCP Gateway",
+      "description": "Connect Docker-managed MCP servers using explicitly reviewed container profiles.",
+      "category": "Infrastructure",
+      "maintainer": "docker",
+      "type": "mcp",
+      "source": "https://github.com/docker/mcp-gateway",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Docker runtime and reviewed gateway binary",
+        "Explicit socket and image policy",
+        "Operator-approved container capabilities"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/docker/mcp-gateway"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Do not mount Docker sockets or start persistent containers automatically."
+    },
+    {
+      "id": "reference-sqlite",
+      "name": "SQLite reference MCP (archived)",
+      "description": "Historical SQLite query integration; prefer a maintained read-only provider.",
+      "category": "Databases",
+      "maintainer": "modelcontextprotocol",
+      "type": "mcp",
+      "source": "https://github.com/modelcontextprotocol/servers-archived",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Archived reference implementation",
+        "Reviewed replacement",
+        "Read-only SQLite file access"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/modelcontextprotocol/servers-archived"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Upstream archived; no automatic installation."
+    },
+    {
+      "id": "reference-postgres",
+      "name": "Postgres reference MCP (archived)",
+      "description": "Historical Postgres query integration; prefer a maintained read-only provider.",
+      "category": "Databases",
+      "maintainer": "modelcontextprotocol",
+      "type": "mcp",
+      "source": "https://github.com/modelcontextprotocol/servers-archived",
+      "license": "Review upstream license",
+      "version": "Unpinned",
+      "platforms": [
+        "Runtime and platform review required"
+      ],
+      "requirements": [
+        "Archived reference implementation",
+        "Reviewed replacement",
+        "Dedicated read-only role and scoped credential"
+      ],
+      "installation": {
+        "mechanism": "manual",
+        "source": "https://github.com/modelcontextprotocol/servers-archived"
+      },
+      "verified_at": "2026-11-29",
+      "verification": "Upstream documentation reviewed; Veyl runtime compatibility unverified",
+      "integration_review": "Upstream archived; no automatic installation."
     }
   ]
 }

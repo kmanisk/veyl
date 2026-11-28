@@ -83,14 +83,15 @@ def fixture(path, query):
                 "clients":[{"id":name,"mode":mode,"connections":1,"grants":["system_info","read_file"],"skills":[],"upstreams":[]} for name,mode in (("chatgpt","yolo"),("codex","standard"),("agy","standard"))]}
     if path == "marketplace/state":
         return {"recipes":[
-                    {"id":"rea","version":"6.10.1","type":"npm"},
-                    {"id":"rust-anything","version":"4.1.0","type":"binary"},
-                    {"id":"@modelcontextprotocol/server-filesystem","type":"npm"},
-                    {"id":"mcp-server-git","type":"pypi"},
-                    {"id":"skill-skill-creator","type":"skill"}],
+                    {"id":"rea","name":"Reverse Engineer Anything","version":"6.10.1","type":"npm","summary":"Pinned reverse-engineering provider with artifact inspection."},
+                    {"id":"rust-anything","name":"Rust Anything","version":"4.1.0","type":"binary","summary":"Codebase analysis and Rust migration tooling."},
+                    {"id":"npm-modelcontextprotocol-server-filesystem","name":"Filesystem","version":"2.3.0","type":"npm","summary":"Reviewed filesystem provider; workspace access is separately granted."},
+                    {"id":"pypi-mcp-server-git","name":"Git","version":"2026.11.18","type":"pypi","summary":"Repository inspection and Git operations."},
+                    {"id":"skill-skill-creator","name":"Skill creator","version":"1780c5e5","type":"skill","summary":"Validated guidance for authoring local skills."},
+                    {"id":"sequential-thinking","name":"Sequential Thinking","version":"2.1.1","type":"npm","summary":"Pinned recipe in candidate; preview does not install packages."}],
                 "installed":[{"id":"rea","version":"6.10.1","enabled":True,
                               "tools":["artifact_inspect"],"tool_families":["artifact"]}],
-                "operations":[{"op_id":"preview-operation","id":"rust-anything",
+                "operations":[{"op_id":"preview-operation","id":"rust-anything","kind":"install",
                                "phase":"downloading","bytes_downloaded":524288,
                                "total_bytes":1048576,"percent":50}]}
     if path == "diagnostics":

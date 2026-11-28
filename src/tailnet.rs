@@ -938,6 +938,16 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
 
 /// Small operator-facing diagnostic. It never reads other handlers into output.
 pub(crate) fn health(config: &Path, settings: Option<&Settings>) -> Value {
+    if let Ok(home) = crate::unified::home_dir()
+        && config == crate::unified::config_path(&home)
+        && let Ok(Some(runtime)) = crate::unified::read_runtime_status(&home)
+        && runtime["pid"].as_u64() == Some(u64::from(std::process::id())) {
+        match runtime["tunnel_provider"].as_str() {
+            Some("tailscale") => return oauth_provider::runtime_health(config,&runtime),
+            Some("cloudflare") => return json!({"state":"not-applicable","provider":"cloudflare","public":false}),
+            _ => (),
+        }
+    }
     let Some(settings) = settings else {
         return json!({"state":"unconfigured"});
     };

@@ -448,7 +448,8 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
     if method == Method::GET && path == "/api/dashboard/integrations" {
         let config = admin.config.clone();
         let tailnet = state.tailnet.clone();
-        let service = tokio::task::spawn_blocking(crate::service_cli::health);
+        let service_config = config.clone();
+        let service = tokio::task::spawn_blocking(move || crate::service_cli::health_for(&service_config));
         let routes =
             tokio::task::spawn_blocking(move || crate::tailnet::health(&config, tailnet.as_ref()));
         return match (service.await, routes.await) {
@@ -584,7 +585,7 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         let snapshot = state.clone();
         return match tokio::task::spawn_blocking(move || {
             use crate::http::operator::Mode;
-            use crate::mode_cli::transition::{revoke_static_client, set_static_mode};
+            use crate::mode_cli::transition::{remove_disabled_static_client, revoke_static_client, set_static_mode};
 
             let mode = |value: &Value| match value.as_str() {
                 Some("standard") => Ok(Mode::Standard),
@@ -602,6 +603,7 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
                 },
                 Some("mode") => set_static_mode(&config, body["client"].as_str().ok_or("Missing client")?, mode(&body["mode"])?),
                 Some("revoke") => revoke_static_client(&config, body["client"].as_str().ok_or("Missing client")?),
+                Some("remove") => remove_disabled_static_client(&config, body["client"].as_str().ok_or("Missing client")?),
                 _ => Err("Invalid client action".into()),
             }
         }).await {

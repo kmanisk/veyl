@@ -27,7 +27,7 @@ import unittest
 import product_features as product
 
 GATEWAY = product.BIN
-MONITOR = Path(os.environ.get("VEYL_MONITOR_BIN", GATEWAY.with_name("veyl-monitor"))).resolve()
+MONITOR = Path(os.environ.get("VEYL_MONITOR_BIN", GATEWAY.with_name("veyl-monitor"))).absolute()
 TAIL = {"hostname":"node.demo.ts.net", "mcp_https_port":8443,"admin_https_port":9443}
 BRIDGE = {
     "TCP":{"443":{"HTTPS":True}},

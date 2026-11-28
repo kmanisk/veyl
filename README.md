@@ -6,6 +6,10 @@ commands, durable jobs, native diagnostics, skills and upstream MCP servers.
 
 **Linux · Native Rust · Local or Tailscale · Web dashboard + terminal monitor**
 
+## 0.9.0-beta — operator testing milestone
+
+This pre-release corrects unified systemd and Tailscale integration status, including invocation through either managed `veyl` installation. It also adds opt-in read-only REA Maven/Gradle and NuGet artifact metadata inspection. Existing OAuth permissions do not expand automatically. To request the additional scope, explicitly configure `veyl mcp-servers oauth-workspace-folder rea /absolute/workspace metadata --reauthorize`, then approve a fresh OAuth connection. Ordinary YOLO remains user-level; a root controller and real model-provider autonomous acceptance are not established. See [status](docs/development/STATUS.md) for verification and remaining gates.
+
 ## Long-running goals
 
 Track a roadmap, acceptance criteria and verification evidence across MCP
@@ -295,7 +299,10 @@ live local-timezone AM/PM millisecond monitoring. TimeShift covers opt-in native
 | `veyl service install` | Install opt-in `veyl.service` (inactive until enabled) |
 | `veyl service enable --now` | Enable and start `veyl.service` |
 | `veyl service status` | Inspect `veyl.service` (or pass `--config` for legacy units) |
-| `veyl mode` | List unified clients and `default_mode` |
+| `veyl mode` | Print only the global mode (`Yolo` or `Standard`) |
+| `veyl disconnect ID` | Revoke one client after confirmation |
+| `veyl clients remove ID` | Permanently remove a disabled, unreferenced static registration |
+| `veyl mode list` | Detailed unified client modes and overrides |
 | `veyl mode yolo` / `standard` | Switch `default_mode` and apply to enabled static and OAuth clients |
 | `veyl clients [revoke]` | List or revoke unified static and OAuth clients |
 | `veyl goal list` | List durable development goals |

@@ -15,7 +15,7 @@ PKCE challenge. The browser continuation alone cannot authorize a client.
 New connections inherit `default_mode`. A YOLO default requires local
 native-access confirmation for each new connection. `veyl clients list`
 shows registrations, and `veyl clients revoke ID` revokes their access and
-refresh credentials. Use `veyl standard ID` to downgrade a specific
+refresh credentials. Use `veyl disconnect ID` to revoke a single client after local confirmation. A disabled static registration can be permanently removed with `veyl clients remove ID`; this retains audit history and refuses removal while referenced or while any job is active or uncertain. Use `veyl standard ID` to downgrade a specific
 client. Explicit local elevation of an already redeemed persistent connection
 keeps it paired; old expiring grants still require reauthorization.
 
@@ -49,7 +49,7 @@ veyl yolo
 veyl standard
 ```
 
-These commands set the global mode and apply it to all enabled static and OAuth clients; the local dashboard's global selector has the same semantics. Explicit single-client overrides (`veyl yolo CLIENT` or `veyl standard CLIENT`) remain available and are replaced by the next global selection. Disabled clients remain disabled. New OAuth pairings inherit the global mode and require local consent for native access. Static policy and OAuth grant changes are separately durable and audited; if one fails, the CLI reports partial failure rather than success. Retry the global command after resolving the reported error. Legacy schemas require explicit migration. `veyl mode` and `veyl clients` retain detailed inspection; `veyl help advanced` lists compatibility commands.
+These commands set the global mode and apply it to all enabled static and OAuth clients; the local dashboard's global selector has the same semantics. Explicit single-client overrides (`veyl yolo CLIENT` or `veyl standard CLIENT`) remain available and are replaced by the next global selection. Disabled clients remain disabled. New OAuth pairings inherit the global mode and require local consent for native access. Static policy and OAuth grant changes are separately durable and audited; if one fails, the CLI reports partial failure rather than success. Retry the global command after resolving the reported error. Legacy schemas require explicit migration. `veyl mode` prints only `Yolo` or `Standard` (the global default); `veyl mode list` and `veyl clients` retain detailed inspection; `veyl help advanced` lists compatibility commands.
 
 ## Codex
 

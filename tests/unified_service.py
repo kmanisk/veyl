@@ -5,12 +5,18 @@ import json
 import os
 import pathlib
 import socket
+import shutil
 import subprocess
 import sys
 import time
 
 base = pathlib.Path(sys.argv[1])
-gateway = pathlib.Path(sys.argv[2])
+original_gateway = pathlib.Path(sys.argv[2])
+gateway = base / "home/.local/bin/veyl"
+peer = base / "home/.cargo/bin/veyl"
+for exe in (gateway,peer):
+    exe.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    shutil.copy2(original_gateway,exe)
 workspace = base / "workspace"
 workspace.mkdir(mode=0o700)
 state_dir = base / "home/.local/state/veyl"
@@ -31,7 +37,10 @@ cfg.write_text(json.dumps({
     "job_state_dir": str(state_dir / "jobs"),
     "skills_dir": str(state_dir / "skills"),
     "admin_listen": "127.0.0.1:0",
-    "job_profiles": {"sleep": {"executable": "/usr/bin/sleep", "args": ["8"], "timeout_seconds": 12}},
+    "job_profiles": {
+        "sleep": {"executable": "/usr/bin/sleep", "args": ["8"], "timeout_seconds": 12},
+        "identity": {"executable": "/usr/bin/python3", "args": ["-c", "import os,json; d=dict(l.split(':',1) for l in open('/proc/self/status') if ':' in l); print(json.dumps({'euid':os.geteuid(),'nonewprivs':d['NoNewPrivs'].strip(),'cap_eff':d['CapEff'].strip()}))"], "timeout_seconds": 5},
+    },
     "clients": [{
         "id": "svc-client",
         "root": str(workspace),
@@ -39,7 +48,7 @@ cfg.write_text(json.dumps({
         "disabled": False,
         "token_sha256": hashlib.sha256(bearer.encode()).hexdigest(),
         "expires_at_unix_seconds": int(time.time()) + 600,
-        "tools": ["read_file", "job_start", "job_status", "job_cancel"],
+        "tools": ["read_file", "job_start", "job_status", "job_cancel", "job_logs", "service_status"],
     }],
 }))
 cfg.chmod(0o600)
@@ -107,6 +116,27 @@ try:
     else:
         raise RuntimeError("veyl.service listener not ready")
 
+    _, res = rpc("tools/call", {"name": "service_status", "arguments": {}}, sid)
+    service = json.loads(res["result"]["content"][0]["text"])
+    assert service["Unit"] == "veyl.service" and service["ActiveState"] == "active", service
+    _, res = rpc("tools/call", {"name":"job_start","arguments":{"profile":"identity"}},sid)
+    identity_job=json.loads(res["result"]["content"][0]["text"])["job_id"]
+    deadline=time.monotonic()+7
+    while time.monotonic()<deadline:
+        _,res=rpc("tools/call",{"name":"job_status","arguments":{"job_id":identity_job}},sid)
+        identity_status=json.loads(res["result"]["content"][0]["text"])
+        if identity_status["state"]=="completed":break
+        time.sleep(.05)
+    assert identity_status["state"]=="completed" and identity_status["exit_code"]==0, identity_status
+    # Signed receipt output is retrieved through job_logs, not arbitrary PID access.
+    _,res=rpc("tools/call",{"name":"job_logs","arguments":{"job_id":identity_job}},sid)
+    identity_output=json.loads(res["result"]["content"][0]["text"])
+    identity=json.loads(identity_output["stdout"])
+    assert identity["euid"] != 0 and identity["nonewprivs"]=="1" and int(identity["cap_eff"],16)==0,identity
+    print("UNPRIVILEGED_JOB_BOUNDARY_PASS",flush=True)
+    # Invoke all lifecycle actions through the other installed copy.
+    gateway = peer
+    assert "SERVICE_UNIT=UNCHANGED" in cli("service","install","--listen",f"127.0.0.1:{port}").stdout
     _, res = rpc("tools/call", {"name": "job_start", "arguments": {"profile": "sleep"}}, sid)
     job_id = json.loads(res["result"]["content"][0]["text"])["job_id"]
 
@@ -127,6 +157,20 @@ try:
     _, res = rpc("tools/call", {"name": "job_cancel", "arguments": {"job_id": job_id}}, sid)
     assert json.loads(res["result"]["content"][0]["text"])["state"] == "canceled"
 
+    # Reject a different executable copy and a loaded drop-in without stopping.
+    old = peer.read_bytes()
+    with peer.open("ab") as f: f.write(b"wrong-copy")
+    assert cli("down",check=False).returncode != 0
+    peer.write_bytes(old)
+    dropin = unit_file.parent / "veyl.service.d"
+    dropin.mkdir()
+    override = dropin / "override.conf"
+    override.write_text("[Service]\nTimeoutStopSec=21s\n")
+    subprocess.run(["systemctl","--user","daemon-reload"],check=True)
+    assert cli("down",check=False).returncode != 0
+    assert "ActiveState=active" in cli("service","status").stdout
+    override.unlink(); dropin.rmdir()
+    subprocess.run(["systemctl","--user","daemon-reload"],check=True)
     # 3. `veyl down` cleanly stops active veyl.service!
     cli("down")
     assert "ActiveState=inactive" in cli("service", "status").stdout

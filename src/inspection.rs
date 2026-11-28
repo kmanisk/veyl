@@ -114,7 +114,7 @@ fn inspect(
         return Ok(if tool == Tool::SystemInfo {
             system(client.mutation_root.as_ref())
         } else {
-            crate::service_cli::health()
+            crate::service_cli::health_for(config)
         });
     }
     if matches!(

@@ -202,11 +202,11 @@ pub(crate) fn portable(args: &[OsString]) -> Result<(), String> {
             .ok_or("HOME must be absolute")?;
         let target = home.join(".config/systemd/user").join(UNIT_VEYL);
         if target.symlink_metadata().is_ok()
-            && let Ok(exe) = verified_current_exe()
-            && unit_is_owned_veyl(&target, &exe).unwrap_or(false)
         {
-            let _ = manager(&["stop", UNIT_VEYL]);
-            let _ = manager(&["disable", UNIT_VEYL]);
+            let exe = verified_current_exe()?;
+            verified_unified_unit(&home, &target, &exe)?;
+            manager(&["stop", UNIT_VEYL])?;
+            manager(&["disable", UNIT_VEYL])?;
             println!("Veyl user service stopped and disabled.");
         }
         return crate::serve_cmd::serve(args);
@@ -451,7 +451,7 @@ fn query_unit() -> Result<Value, String> {
 }
 
 fn query_unit_named(unit_name: &str) -> Result<Value, String> {
-    let properties = "LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,MainPID,Result,NRestarts,MemoryCurrent,TasksCurrent";
+    let properties = "LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,MainPID,Result,NRestarts,MemoryCurrent,TasksCurrent,NeedDaemonReload";
     let output = manager(&["show", "--property", properties, unit_name])?;
     let properties: Vec<_> = properties.split(',').collect();
     let fields = output
@@ -538,10 +538,10 @@ fn render_veyl(
     ))
 }
 
-fn unit_is_owned_veyl(path: &Path, executable: &Path) -> io::Result<bool> {
+fn owned_veyl_listener(path: &Path, executable: &Path) -> io::Result<Option<SocketAddrV4>> {
     let directory = match open_operator_dir(path.parent().ok_or_else(|| io::Error::other("bad unit parent"))?) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     checked(&directory)?;
@@ -552,7 +552,7 @@ fn unit_is_owned_veyl(path: &Path, executable: &Path) -> io::Result<bool> {
         Mode::empty(),
     ) {
         Ok(h) => h,
-        Err(Errno::NOENT) => return Ok(false),
+        Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let meta = fs::fstat(&handle)?;
@@ -606,7 +606,51 @@ fn unit_is_owned_veyl(path: &Path, executable: &Path) -> io::Result<bool> {
     if content != expected {
         return Err(io::Error::other("unit does not match generated veyl.service"));
     }
-    Ok(true)
+    Ok(Some(listen.unwrap_or_else(|| "127.0.0.1:7331".parse().unwrap())))
+}
+
+/// Accept the two installed Veyl entrypoints only if they contain the same
+/// executable bytes. Do not extend this to arbitrary paths or unit templates.
+fn installed_peers(home: &Path, executable: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut candidates = vec![executable.to_owned()];
+    let paths = [home.join(".local/bin/veyl"), home.join(".cargo/bin/veyl")];
+    if !paths.contains(&executable.to_owned()) { return candidates; }
+    let safe = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|m|
+        m.is_file() && m.uid() == rustix::process::geteuid().as_raw()
+            && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0 && m.len() <= 64 * 1024 * 1024);
+    let Some(meta) = safe(executable) else { return candidates; };
+    for peer in paths {
+        if peer == executable || !safe(&peer).is_some_and(|m| m.len()==meta.len()) { continue; }
+        let same = std::fs::read(executable).ok().zip(std::fs::read(&peer).ok())
+            .is_some_and(|(a,b)| a == b);
+        if same { candidates.push(peer); }
+    }
+    candidates
+}
+
+fn owned_unified_executable(home: &Path, target: &Path, executable: &Path) -> Result<PathBuf, String> {
+    installed_peers(home, executable).into_iter()
+        .find(|exe| unit_is_owned_veyl(target, exe).unwrap_or(false))
+        .ok_or("Existing veyl.service is absent or does not match a verified installed executable; refusing lifecycle change".into())
+}
+
+fn verified_unified_unit(home: &Path, target: &Path, executable: &Path) -> Result<PathBuf, String> {
+    let exe = owned_unified_executable(home, target, executable)?;
+    let state = query_unit_named(UNIT_VEYL)?;
+    if !unit_matches(&state,target) || state["NeedDaemonReload"] != "no" {
+        return Err("Refusing lifecycle change on an overridden, stale or unknown veyl.service".into());
+    }
+    match state["ActiveState"].as_str() {
+        Some("active") if running_binary(&state,&exe) => (),
+        Some("inactive" | "failed") if state["MainPID"] == "0" => (),
+        _ => return Err("Veyl service is transitioning or executable identity changed".into()),
+    }
+    Ok(exe)
+}
+
+fn unit_is_owned_veyl(path: &Path, executable: &Path) -> io::Result<bool> {
+    Ok(owned_veyl_listener(path, executable)?.is_some())
 }
 
 pub(crate) fn install_and_start_unified(
@@ -637,7 +681,10 @@ pub(crate) fn install_and_start_unified(
     let unit = render_veyl(&executable, listen, funnel_socket)?;
     let target = home.join(".config/systemd/user").join(UNIT_VEYL);
     let dir = unit_directory(home).map_err(|e| format!("User unit directory unavailable: {e}"))?;
-    if !owned_unit_named(&target, UNIT_VEYL, unit.as_bytes(), false).is_ok_and(|f| f) {
+    let existing = installed_peers(home, &executable).into_iter().any(|exe|
+        render_veyl(&exe, listen, funnel_socket).is_ok_and(|expected|
+            owned_unit_named(&target, UNIT_VEYL, expected.as_bytes(), false).unwrap_or(false)));
+    if !existing {
         if target.symlink_metadata().is_ok() {
             return Err("Existing veyl.service does not match generated configuration; refusing overwrite".into());
         }
@@ -649,6 +696,7 @@ pub(crate) fn install_and_start_unified(
     }
     manager(&["daemon-reload"])?;
     if enable_now {
+        verified_unified_unit(home, &target, &executable)?;
         if crate::unified::is_serve_live(home).unwrap_or(false) && !veyl_unit_is_active(home)? {
             return Err("Foreground veyl serve is already running; stop it before starting veyl.service".into());
         }
@@ -762,16 +810,16 @@ fn run_unified(args: &[OsString]) -> Result<(), String> {
                 return Err("Service uninstallation requires the unprivileged gateway owner".into());
             }
             let exe = verified_current_exe()?;
-            match unit_is_owned_veyl(&target, &exe) {
-                Ok(false) => {
+            match target.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     println!("SERVICE_UNIT=ABSENT destination={} data=preserved", target.display());
                     return Ok(());
                 }
-                Ok(true) => {}
-                Err(e) => return Err(format!("User unit was not removed: {e}")),
+                Err(_) => return Err("Cannot inspect veyl.service".into()),
+                Ok(_) => { verified_unified_unit(&home, &target, &exe)?; }
             }
-            let _ = manager(&["stop", UNIT_VEYL]);
-            let _ = manager(&["disable", UNIT_VEYL]);
+            manager(&["stop", UNIT_VEYL])?;
+            manager(&["disable", UNIT_VEYL])?;
             let dir = open_operator_dir(target.parent().ok_or("Missing systemd unit dir")?)
                 .map_err(|_| "User unit directory unavailable")?;
             fs::unlinkat(&dir, UNIT_VEYL, AtFlags::empty())
@@ -783,9 +831,11 @@ fn run_unified(args: &[OsString]) -> Result<(), String> {
         }
         "enable" | "disable" | "start" | "stop" | "restart" => {
             let exe = verified_current_exe()?;
-            if !unit_is_owned_veyl(&target, &exe).unwrap_or(false) {
-                return Err("Install owned veyl.service first (run 'veyl service install')".into());
+            if dry_run {
+                println!("SERVICE_PLAN action={action} destination={} activation=none", target.display());
+                return Ok(());
             }
+            verified_unified_unit(&home, &target, &exe)?;
             if matches!(action, "enable" | "start" | "restart") && legacy_unit_is_active(&home)? {
                 return Err(
                     "Legacy mcp-gateway.service is active; stop and disable it before starting veyl.service"
@@ -807,16 +857,28 @@ fn run_unified(args: &[OsString]) -> Result<(), String> {
     }
 }
 
-pub(crate) fn health() -> Value {
-    let result = query_unit();
-    match result {
+fn health_named(name: &str) -> Value {
+    match query_unit_named(name) {
         Ok(mut status) => {
-            status.as_object_mut().unwrap().remove("FragmentPath");
-            status.as_object_mut().unwrap().remove("DropInPaths");
+            let fields = status.as_object_mut().expect("unit fields");
+            fields.remove("FragmentPath");
+            fields.remove("DropInPaths");
+            fields.insert("Unit".into(),json!(name));
             status
         }
-        Err(_) => json!({"LoadState":"manager-unavailable"}),
+        Err(_) => json!({"Unit":name,"LoadState":"manager-unavailable"}),
     }
+}
+
+pub(crate) fn health_for(config: &Path) -> Value {
+    let unified = crate::unified::home_dir().ok().is_some_and(|home|
+        config == crate::unified::config_path(&home));
+    health_named(if unified { UNIT_VEYL } else { UNIT })
+}
+
+pub(crate) fn health() -> Value {
+    let unified = health_named(UNIT_VEYL);
+    if unified["LoadState"] == "not-found" { health_named(UNIT) } else { unified }
 }
 
 fn status(path: &Path, diagnostics: bool) -> Result<(), String> {
@@ -828,7 +890,7 @@ fn status(path: &Path, diagnostics: bool) -> Result<(), String> {
     };
     println!("unit_file={present} destination={}", path.display());
     if diagnostics {
-        println!("{}", serde_json::to_string_pretty(&health()).unwrap());
+        println!("{}", serde_json::to_string_pretty(&health_named(UNIT)).unwrap());
         return Ok(());
     }
     if present == "missing" {
@@ -872,13 +934,59 @@ fn lifecycle(action: &str, target: &Path, expected: &[u8]) -> Result<(), String>
     status(target, false)
 }
 
+pub(crate) fn update_unit(home: &Path, config: Option<&Path>) -> &'static str {
+    // Legacy installations may explicitly use the unified configuration path.
+    // A generated unified unit takes precedence only for its own configuration.
+    let unit_dir = home.join(".config/systemd/user");
+    if config == Some(crate::unified::config_path(home).as_path())
+        && (unit_dir.join(UNIT_VEYL).symlink_metadata().is_ok()
+            || unit_dir.join(UNIT).symlink_metadata().is_err())
+    {
+        UNIT_VEYL
+    } else {
+        UNIT
+    }
+}
+
+fn update_owned(home: &Path, config: Option<&Path>, executable: &Path, state: &Value) -> Result<(), String> {
+    let name = update_unit(home, config);
+    let target = home.join(".config/systemd/user").join(name);
+    if !unit_matches(state, &target) || state["NeedDaemonReload"] != "no" {
+        return Err("Refusing to update an overridden, stale or unknown service".into());
+    }
+    let config = config.ok_or("Existing service needs a recognized configuration")?;
+    let owned = if name == UNIT_VEYL {
+        unit_is_owned_veyl(&target, executable).unwrap_or(false)
+    } else {
+        render(executable, config, "127.0.0.1:7331".parse().unwrap())
+            .is_ok_and(|unit| owned_unit(&target, unit.as_bytes(), false).unwrap_or(false))
+    };
+    if !owned {
+        return Err("Service is not the standard generated Veyl unit; update manually".into());
+    }
+    Ok(())
+}
+
+fn update_query(home: &Path, config: Option<&Path>) -> Result<Value, String> {
+    let name = update_unit(home, config);
+    let other = if name == UNIT_VEYL { UNIT } else { UNIT_VEYL };
+    let state = query_unit_named(name)?;
+    let alternate = query_unit_named(other)?;
+    if !matches!(alternate["ActiveState"].as_str(), Some("inactive" | "failed"))
+        || alternate["MainPID"] != "0"
+    {
+        return Err("Another Veyl service is active or changing; refusing update".into());
+    }
+    Ok(state)
+}
+
 /// Resolve only the original generated unit and its exact installed binary.
 pub(crate) fn update_target(
     home: &Path,
     config: Option<&Path>,
     executables: &[PathBuf],
 ) -> Result<Option<(PathBuf, bool)>, String> {
-    update_target_with_query(home, config, executables, false, query_unit)
+    update_target_with_query(home, config, executables, false, || update_query(home, config))
 }
 
 
@@ -887,7 +995,7 @@ pub(crate) fn recovery_target(
     config: Option<&Path>,
     executables: &[PathBuf],
 ) -> Result<Option<(PathBuf, bool)>, String> {
-    update_target_with_query(home, config, executables, true, query_unit)
+    update_target_with_query(home, config, executables, true, || update_query(home, config))
 }
 
 fn update_target_with_query(
@@ -897,21 +1005,25 @@ fn update_target_with_query(
     allow_failed: bool,
     query: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Option<(PathBuf, bool)>, String> {
-    let target = home.join(".config/systemd/user").join(UNIT);
+    let name = update_unit(home, config);
+    let target = home.join(".config/systemd/user").join(name);
     let unit_exists = match target.symlink_metadata() {
         Ok(_) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(_) => return Err("Cannot inspect user unit path".into()),
     };
     let listener = "127.0.0.1:7331".parse::<SocketAddrV4>().unwrap();
+    let foreground = || -> Result<bool, String> {
+        Ok(crate::unified::is_serve_live(home)?
+            || std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200)).is_ok())
+    };
     let state = match query() {
         Ok(state) => state,
-        Err(e) if unit_exists => {
+        Err(e) if unit_exists || e.starts_with("Another Veyl service") => {
             return Err(format!("Cannot safely inspect managed Veyl unit: {e}"));
         }
         Err(_) => {
-            if std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200))
-                .is_ok()
+            if foreground()?
             {
                 return Err("Stop the foreground Veyl instance before updating".into());
             }
@@ -919,35 +1031,43 @@ fn update_target_with_query(
         }
     };
     if state["LoadState"] == "not-found" {
-        if std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200))
-            .is_ok()
+        if unit_exists {
+            return Err("Managed unit exists but is not loaded; inspect systemd before updating".into());
+        }
+        if foreground()?
         {
             return Err("Stop the foreground Veyl instance before updating".into());
         }
         return Ok(None);
     }
-    let config = config.ok_or("Existing service needs a recognized configuration")?;
-    if !unit_matches(&state, &target) {
-        return Err("Refusing to update an overridden or unknown service".into());
-    }
-    let executable = executables
-        .iter()
-        .find(|exe| {
-            render(exe, config, listener)
-                .is_ok_and(|unit| owned_unit(&target, unit.as_bytes(), false).unwrap_or(false))
-        })
+    let executable = executables.iter()
+        .find(|exe| update_owned(home, config, exe, &state).is_ok())
         .ok_or("Service is not the standard generated Veyl unit; update manually")?;
     match state["ActiveState"].as_str() {
         Some("failed") if allow_failed => Ok(Some((executable.clone(), false))),
         Some("inactive") => {
-            if std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200))
-                .is_ok()
+            if foreground()?
             {
                 return Err("Stop the foreground Veyl instance before updating".into());
             }
             Ok(Some((executable.clone(), false)))
         }
         Some("active") if running_binary(&state, executable) => {
+            if name == UNIT_VEYL {
+                let address = owned_veyl_listener(&target, executable)
+                    .map_err(|_| "Cannot verify unified service listener")?
+                    .ok_or("Unified service unit missing")?;
+                let ready = crate::unified::read_runtime_status(home)?;
+                if address.port() == 0 || ready.as_ref().is_none_or(|runtime| {
+                    runtime["mcp_listen"].as_str().and_then(|s| s.parse::<SocketAddrV4>().ok()) != Some(address)
+                        || runtime["pid"].as_u64() != state["MainPID"].as_str().and_then(|s| s.parse().ok())
+                }) {
+                    return Err("Live unified update requires a verified fixed loopback listener; stop ephemeral-listener services before updating".into());
+                }
+                if !owns_listener(&state, address) {
+                    return Err("Cannot verify the running unified service owns its listener".into());
+                }
+            }
             Ok(Some((executable.clone(), true)))
         }
         _ => Err(
@@ -974,9 +1094,45 @@ fn running_binary(state: &Value, executable: &Path) -> bool {
         })
 }
 
-pub(crate) fn update_stop() -> Result<(), String> {
-    manager(&["stop", UNIT])?;
-    let state = query_unit()?;
+// Probe the actual service's socket, not a foreign process on the same port.
+// The unified daemon binds its listener before waiting on the updater journal;
+// normal runtime-status publication happens only after that journal commits.
+fn owns_listener(state: &Value, address: SocketAddrV4) -> bool {
+    let Some(pid) = state["MainPID"].as_str().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p > 1) else {
+        return false;
+    };
+    let expected = format!("{:08X}:{:04X}", u32::from_ne_bytes(address.ip().octets()), address.port());
+    let mut table = String::new();
+    if File::open(format!("/proc/{pid}/net/tcp"))
+        .and_then(|f| f.take(1_048_577).read_to_string(&mut table)).is_err()
+        || table.len() > 1_048_576
+    {
+        return false;
+    }
+    let sockets: std::collections::HashSet<_> = table.lines().skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() > 9 && fields[1] == expected && fields[3] == "0A")
+                .then(|| format!("socket:[{}]", fields[9]))
+        }).collect();
+    if sockets.is_empty() { return false; }
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false; };
+    fds.take(1024).filter_map(Result::ok).any(|entry| {
+        std::fs::read_link(entry.path()).ok().and_then(|path| path.to_str().map(|s| sockets.contains(s))) == Some(true)
+    })
+}
+
+pub(crate) fn update_stop(home: &Path, config: Option<&Path>, executable: &Path) -> Result<(), String> {
+    let name = update_unit(home, config);
+    let before = update_query(home, config)?;
+    update_owned(home, config, executable, &before)?;
+    match before["ActiveState"].as_str() {
+        Some("active" | "activating" | "reloading" | "deactivating") if running_binary(&before, executable) => (),
+        Some("inactive" | "failed" | "activating" | "deactivating") if before["MainPID"] == "0" => (),
+        _ => return Err("Refusing to stop an unverified or transitioning service".into()),
+    }
+    manager(&["stop", name])?;
+    let state = query_unit_named(name)?;
     // A failed unit may retain ActiveState=failed after a successful stop.
     // Rollback may proceed only when systemd confirms no main process.
     if !matches!(state["ActiveState"].as_str(), Some("inactive" | "failed"))
@@ -986,20 +1142,35 @@ pub(crate) fn update_stop() -> Result<(), String> {
     }
     if state["ActiveState"] == "failed" {
         // Clear start-limit-hit before rollback restarts the restored binary.
-        let _ = manager(&["reset-failed", UNIT]);
+        let _ = manager(&["reset-failed", name]);
     }
     Ok(())
 }
 
-pub(crate) fn update_start(executable: &Path) -> Result<(), String> {
-    manager(&["start", UNIT])?;
+pub(crate) fn update_start(home: &Path, config: Option<&Path>, executable: &Path) -> Result<(), String> {
+    let name = update_unit(home, config);
+    let before = update_query(home, config)?;
+    update_owned(home, config, executable, &before)?;
+    if !matches!(before["ActiveState"].as_str(), Some("inactive" | "failed")) || before["MainPID"] != "0" {
+        return Err("Refusing to start an already active or transitioning service".into());
+    }
+    let listener: SocketAddrV4 = if name == UNIT_VEYL {
+        owned_veyl_listener(&home.join(".config/systemd/user").join(name), executable)
+            .map_err(|_| "Cannot verify unified service listener")?
+            .filter(|addr| addr.port() != 0).ok_or("Unified update requires a fixed loopback listener")?
+    } else {
+        "127.0.0.1:7331".parse().unwrap()
+    };
+    manager(&["start", name])?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let listener = "127.0.0.1:7331".parse().unwrap();
     while std::time::Instant::now() < deadline {
-        let state = query_unit()?;
+        let state = query_unit_named(name)?;
+        let ready = (name != UNIT_VEYL || owns_listener(&state, listener))
+            && std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200)).is_ok();
         if state["ActiveState"] == "active"
+            && unit_matches(&state, &home.join(".config/systemd/user").join(name))
             && running_binary(&state, executable)
-            && std::net::TcpStream::connect_timeout(&listener, Duration::from_millis(200)).is_ok()
+            && ready
         {
             return Ok(());
         }

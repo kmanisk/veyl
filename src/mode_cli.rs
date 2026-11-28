@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::http::admission::Client;
 use crate::http::operator::{Mode, PolicyFile, verify_approvals};
 
-const USAGE: &str = "Usage: veyl mode [list] [--config PATH]\n       veyl mode standard|yolo [CLIENT | --all] [--config PATH] [--yes | --confirm-native]\n       veyl mode get|enable|disable [CLIENT] [--config PATH]\n       veyl mode migrate --config PATH\nWithout a client, mode selection updates default_mode and applies to all enabled clients (static and OAuth) in ~/.local/state/veyl. Targeted selection updates only the specified client (by exact ID or unambiguous name). YOLO requires local confirmation (y/yes/yolo) or --yes and runs commands with the gateway user's OS access.";
+const USAGE: &str = "Usage: veyl mode (global mode only)\n       veyl mode list [--config PATH]\n       veyl mode standard|yolo [CLIENT | --all] [--config PATH] [--yes | --confirm-native]\n       veyl mode get|enable|disable [CLIENT] [--config PATH]\n       veyl mode migrate --config PATH\nWithout a client, mode selection updates default_mode and applies to all enabled clients (static and OAuth) in ~/.local/state/veyl. Targeted selection updates only the specified client (by exact ID or unambiguous name). YOLO requires local confirmation (y/yes/yolo) or --yes and runs commands with the gateway user's OS access.";
 const LEGACY_USAGE: &str = "Compatibility: veyl yolo disable|reset|status --client ID --config PATH. See veyl mode --help.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,7 +46,7 @@ fn dispatch(args: &[OsString], legacy: bool) -> Result<(), String> {
         return Err("No managed OAuth login profile".into());
     }
     if !legacy && config.is_none() {
-        return dispatch_unified(operation, id);
+        return dispatch_unified(operation, id, args.is_empty());
     }
     let config = match config {
         Some(path) => path,
@@ -240,7 +240,7 @@ pub(crate) fn apply_global_mode(
     })
 }
 
-fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), String> {
+fn dispatch_unified(operation: Operation, id: Option<String>, compact: bool) -> Result<(), String> {
     use mcp_gateway::core::oauth::ConnectionMode;
 
     let home = crate::unified::home_dir()?;
@@ -269,6 +269,10 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
     if status == crate::unified::ReconcileStatus::FreshEmpty {
         return match operation {
             Operation::List => {
+                if compact {
+                    println!("Standard");
+                    return Ok(());
+                }
                 println!("default_mode=standard");
                 println!("No clients configured.");
                 Ok(())
@@ -290,6 +294,10 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
 
     match operation {
         Operation::List => {
+            if compact {
+                println!("{}", if current.default_mode.as_str() == "yolo" { "Yolo" } else { "Standard" });
+                return Ok(());
+            }
             println!(
                 "default_mode={}",
                 current.default_mode.as_str()
@@ -332,7 +340,7 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
                             regs[0]["client_id"].as_str().unwrap_or_default().to_owned(),
                         )
                     } else {
-                        return Err("Multiple clients configured; run 'veyl mode' to list them, then supply a client ID".into());
+                        return Err("Multiple clients configured; run 'veyl mode list' to list them, then supply a client ID".into());
                     }
                 }
             };
@@ -439,7 +447,7 @@ fn dispatch_managed(operation: Operation, id: Option<String>) -> Result<(), Stri
             } else if regs.is_empty() {
                 return Err("No connected OAuth clients".into());
             } else {
-                return Err("Multiple OAuth clients connected; run veyl mode to list them, then supply a client ID".into());
+                return Err("Multiple OAuth clients connected; run veyl mode list to list them, then supply a client ID".into());
             };
             println!(
                 "client={} mode={} active_families={} active_yolo_families={} client_name={}",
@@ -517,7 +525,7 @@ fn select_client(path: &Path) -> Result<String, String> {
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err(
-            "Multiple clients configured; run veyl mode to list them, then supply a client ID"
+            "Multiple clients configured; run veyl mode list to list them, then supply a client ID"
                 .into(),
         );
     }

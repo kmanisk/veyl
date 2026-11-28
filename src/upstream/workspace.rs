@@ -16,6 +16,7 @@ pub(super) struct Grant {
     pub identity: [u64; 2],
     pub durable: Option<DurableObjectId>,
     pub provider_only: bool,
+    pub artifact_metadata: bool,
 }
 
 pub(super) struct Input {
@@ -42,14 +43,22 @@ fn identity(fd: &rustix::fd::OwnedFd) -> io::Result<[u64; 2]> {
 
 impl Grant {
     pub fn parse(raw: &Value) -> Result<Self, String> {
+        let mut artifact_metadata = false;
         let (path, pinned) = if let Some(path) = raw.as_str() {
             (path, None)
         } else {
             let object = raw
                 .as_object()
                 .ok_or("Expected an upstream workspace grant")?;
-            if !matches!(object.len(), 3 | 4) {
+            if !matches!(object.len(), 3..=5)
+                || object.keys().any(|k| !matches!(k.as_str(),"root"|"device"|"inode"|"durable"|"artifact_metadata")) {
                 return Err("Invalid provider-only workspace grant".into());
+            }
+            if let Some(value) = object.get("artifact_metadata") {
+                if value != &Value::Bool(true) || !object.contains_key("durable") {
+                    return Err("Expanded artifact metadata requires a durable, explicitly approved grant".into());
+                }
+                artifact_metadata = true;
             }
             let path = object
                 .get("root")
@@ -91,6 +100,7 @@ impl Grant {
                 identity,
                 durable,
                 provider_only: true,
+                artifact_metadata,
             });
         }
         crate::jobs::broad::check_workspace_mount(&root)
@@ -108,6 +118,7 @@ impl Grant {
             identity,
             durable: Some(durable),
             provider_only: false,
+            artifact_metadata: false,
         })
     }
 
@@ -120,6 +131,7 @@ impl Grant {
         let overlaps = |p: &Path| self.root.starts_with(p) || p.starts_with(&self.root);
         if !client.actions.contains(&Action::ReadFile)
             || protected_paths::is_mandatory(config, settings, &self.root)
+            || settings.oauth.as_ref().is_some_and(|oauth| overlaps(&oauth.state_dir))
             || (settings.managed && config.parent().is_some_and(overlaps))
             || config
                 .parent()
@@ -188,6 +200,7 @@ impl Grant {
         let (field, tree) = match (provider, tool) {
             ("rust-anything", "analyze") => ("root", true),
             ("rea", "inspect_python_pyc" | "inspect_rust_binary") => ("path", false),
+            ("rea", "inspect_maven_gradle_metadata" | "inspect_nuget_nupkg") if self.artifact_metadata => ("path", false),
             _ => return Ok(None),
         };
         let value = args

@@ -189,6 +189,24 @@ const RECIPES: &[VerifiedRecipe] = &[
         summary: "Reviewed official PyPI pure-Python wheel runtime staged in private site-packages.",
     },
     VerifiedRecipe {
+        id: "sequential-thinking",
+        name: "Sequential Thinking",
+        kind: ProviderKind::Npm,
+        version: "2.1.1",
+        url: "https://registry.npmjs.org/@modelcontextprotocol/server-sequential-thinking",
+        package: Some("@modelcontextprotocol/server-sequential-thinking"),
+        sha256: None,
+        sha512_sri: Some(
+            "sha512-yvj9eotCoXX7BLmyOKdajnCYB5vgeCS3YwtEU0wCIcVgl+xvCdBtjkd0CTA45Ljh2+Iv1538n28VAnrstps1Tg==",
+        ),
+        attestation: None,
+        member: None,
+        entrypoint: "dist/index.js",
+        default_families: None,
+        allow_bundled_only: false,
+        summary: "Pinned npm reasoning server; runs inside the existing isolated runtime without lifecycle scripts or host workspace access.",
+    },
+    VerifiedRecipe {
         id: "skill-skill-creator",
         name: "skill-creator",
         kind: ProviderKind::Skill,
@@ -673,11 +691,16 @@ fn validate_version(ver: &str) -> Result<(), String> {
 }
 
 fn validate_download_url(raw: &str) -> Result<bool, String> {
+    // Scoped npm artifacts legitimately contain '@' in the registry path.
+    // Retain the original rejection everywhere else, including userinfo.
+    let scoped_registry_path = raw
+        .strip_prefix("https://registry.npmjs.org/@")
+        .is_some_and(|path| !path.contains('@') && !path.contains('\\'));
     if raw.len() > 1024
         || raw.is_empty()
         || raw.chars().any(char::is_control)
         || raw.contains(char::is_whitespace)
-        || raw.contains('@')
+        || (raw.contains('@') && !scoped_registry_path)
     {
         return Err("Invalid artifact URL".into());
     }
@@ -3482,6 +3505,18 @@ mod tests {
                 .is_ok()
         );
         assert!(validate_download_url("http://127.0.0.1:9001/pkg.tgz").is_ok());
+        assert!(validate_download_url("https://registry.npmjs.org/@modelcontextprotocol%2fserver-sequential-thinking/2.1.1").is_ok());
+        assert!(validate_download_url("https://registry.npmjs.org/@modelcontextprotocol/server-sequential-thinking/-/server-sequential-thinking-2.1.1.tgz").is_ok());
+        for url in [
+            "https://registry.npmjs.org@evil.example/pkg.tgz",
+            "https://user@registry.npmjs.org/pkg.tgz",
+            "https://evil.example/@scope/pkg.tgz",
+            "https://registry.npmjs.org/@scope@evil.example/pkg.tgz",
+            "https://registry.npmjs.org/@scope\\evil.example/pkg.tgz",
+            "http://127.0.0.1:9001/@scope/pkg.tgz",
+        ] {
+            assert!(validate_download_url(url).is_err(), "{url}");
+        }
 
         assert!(validate_rel_path("../etc/passwd", None).is_err());
         assert!(validate_rel_path("/etc/passwd", None).is_err());

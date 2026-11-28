@@ -94,6 +94,7 @@ function diagValue(key,value) {
 }
 function diagCard(grid,title,tag) {
   const card=add(grid,"article","");card.className="diag-card";
+  if (title === "Memory" || title === "Swap") card.dataset.kind = "metric";
   const header=add(card,"div","");header.className="diag-card-heading";
   add(header,"h3",title);
   if(tag) add(header,"span",tag).className="diag-tag";
@@ -108,7 +109,14 @@ function diagFields(card,record,exclude=[]) {
     }
     const row=add(list,"div","");add(row,"dt",label);
     const display=Array.isArray(value)?(value.length?value.map(x=>typeof x==="object"?JSON.stringify(x):String(x)).join(", "):"None"):diagValue(key,value);
-    add(row,"dd",display);
+    const fieldValue = add(row,"dd",display);
+    if (key === "temperature_millicelsius" && Number.isFinite(value)) {
+      const badge = add(fieldValue,"span",display);
+      // A semantic, non-interactive indicator: no polling or threshold API.
+      fieldValue.replaceChildren(badge);
+      badge.className = "temperature-pill";
+      badge.dataset.level = value > 70000 ? "warm" : "normal";
+    }
   }
   for(const [key,value] of Object.entries(record||{})) {
     if(["source","items","truncated","available","reason",...exclude].includes(key)) continue;
@@ -251,7 +259,7 @@ byId("trace-toggle").addEventListener("click", async () => {
   } catch(error) { notice.textContent=error.message; }
 });
 const themeModes = ["system", "dark", "light"];
-let theme = "system";
+let theme = "dark";
 try { const saved = localStorage.getItem("veyl-theme"); if (themeModes.includes(saved)) theme = saved; } catch {}
 function applyTheme() {
   document.documentElement.dataset.theme = theme;
@@ -414,6 +422,7 @@ function button(parent, label, action) {
   const element = add(parent, "button", label);
   element.type = "button";
   element.addEventListener("click", () => action().catch(error => notice.textContent = error.message));
+  return element;
 }
 
 // Catalog entries are metadata, never executable installation instructions.
@@ -436,6 +445,9 @@ const catalogFields = {
 function openTab(id) {
   history.replaceState(null, "", "/dashboard#" + id);
   selectTab(id, true);
+}
+for (const shortcut of document.querySelectorAll("[data-overview-tab]")) {
+  shortcut.addEventListener("click", () => openTab(shortcut.dataset.overviewTab));
 }
 // Bundled decorative category icons; never load third-party image URLs.
 function catalogIcon(entry) {
@@ -491,6 +503,15 @@ function renderCatalog() {
     add(heading, "h3", entry.name);
     add(card, "span", registeredIds.has(entry.id) ? "Matching registered ID — verify identity" : "Not registered").className = "catalog-meta";
     add(card, "p", entry.description || "");
+    if (entry.integration_review) {
+      const review = add(card,"p",entry.integration_review);
+      review.className = "catalog-review";
+    }
+    if (entry.installation?.mechanism === "manual") {
+      const badge = add(card,"span","Manual setup · review required");
+      badge.className = "status-pill";
+      badge.dataset.status = "interrupted";
+    }
     add(card, "p", [entry.category,entry.maintainer,entry.version].filter(Boolean).join(" · ")).className = "catalog-meta";
     const footer = add(card, "div", "");
     footer.className = "row catalog-footer";
@@ -501,7 +522,7 @@ function renderCatalog() {
     if (entry.type === "mcp") button(actions, "Configure", async () => {
       const form = byId("server-add");
       form.reset();
-      const id = entry.id.replace(/[^a-z0-9_-]/g,"").slice(0,24);
+      const id = entry.recipe_id || entry.id.replace(/[^a-z0-9_-]/g,"").slice(0,24);
       form.elements.namedItem("id").value = id;
       byId("server-transport").value = "add-stdio";
       byId("server-transport").dispatchEvent(new Event("change"));
@@ -510,13 +531,21 @@ function renderCatalog() {
       openTab("custom");
     });
     else if (entry.type === "skill") button(actions, "Import local skill", async () => openTab("skills"));
-    const shortId = entry.id.replace(/[^a-z0-9_-]/g,"").slice(0,24);
-    const receipt = marketplaceState.installedById.get(entry.id) || marketplaceState.installedById.get(shortId);
+    const installId = entry.recipe_id || entry.id;
+    const shortId = installId.replace(/[^a-z0-9_-]/g,"").slice(0,24);
+    const receipt = marketplaceState.installedById.get(installId) || marketplaceState.installedById.get(shortId);
     if (receipt) {
-      button(actions, "Update", () => runMarketplaceInstall({ id: entry.id, update: true }));
+      button(actions, "Update", () => runMarketplaceInstall({ id: installId, update: true }));
       button(actions, "Uninstall", () => runMarketplaceUninstall(receipt.id));
     } else if (entry.type === "mcp" || entry.type === "skill") {
-      button(actions, "Install", () => runMarketplaceInstall({ id: entry.id }));
+      if (entry.installation?.mechanism === "manual") {
+        const control = add(actions,"button","Install");
+        control.type = "button";
+        control.disabled = true;
+        control.title = "Review dependencies, integrity and runtime isolation; use Configure for a reviewed endpoint or bundle.";
+      } else {
+        button(actions, "Install", () => runMarketplaceInstall({ id: installId }));
+      }
     }
   }
   if (!matches.length) add(grid,"p","No matching resources.");
@@ -568,7 +597,9 @@ function renderMarketplaceState() {
       const row = add(opsEl, "div", "");
       row.className = "op-row";
       add(row, "strong", op.id + " (" + op.kind + ")");
-      add(row, "span", op.phase).className = "status-pill";
+      const phase = add(row, "span", op.phase);
+      phase.className = "status-pill";
+      phase.dataset.status = op.phase;
       if (!op.done && Number.isFinite(op.percent)) {
         const bar = document.createElement("progress");
         bar.max = 100;
@@ -594,6 +625,9 @@ function renderMarketplaceState() {
     card.dataset.recipe = recipe.id;
     const top = add(card, "div", "");
     top.className = "catalog-heading";
+    const mark = add(top, "div", "");
+    mark.className = "catalog-mark";
+    mark.append(catalogIcon(recipe));
     const heading = add(top, "div", "");
     heading.className = "catalog-title";
     add(heading, "span", "Verified " + recipe.type).className = "verified-badge";
@@ -674,6 +708,7 @@ function summary(id, entries) {
     const box = add(list, "div", "");
     add(box, "dt", label);
     add(box, "dd", value);
+    if (id === "metrics" && label === "Audit" && value === "available") box.dataset.tone = "success";
   }
 }
 
@@ -682,10 +717,12 @@ async function loadIntegrations() {
   try {
     const { service, tailscale } = await request("integrations");
     summary("integrations-summary", [
+      ["Systemd unit", service.Unit || "Unavailable"],
       ["Systemd", service.ActiveState || service.LoadState || "Unavailable"],
       ["Tailscale", tailscale.state || "Unconfigured"],
       ["MCP HTTPS", tailscale.mcp || "Unavailable"],
-      ["Dashboard HTTPS", tailscale.dashboard || "Unavailable"],
+      ["Public route", tailscale.public === true ? "Enabled" : "Not active"],
+      ["Dashboard", tailscale.dashboard || "Unavailable"],
     ]);
   } catch (error) {
     summary("integrations-summary", [["Integrations", "Unavailable"]]);
@@ -769,7 +806,9 @@ function actionButton(parent, label, action) {
 async function changeClient(action, client, mode, oauth = false) {
   const label = modeLabels[mode] || mode;
   const message = action === "revoke"
-    ? "Revoke access for " + client + "?"
+    ? "Disconnect " + client + "? Existing credentials will be revoked."
+    : action === "remove"
+      ? "Permanently remove the disabled static registration " + client + "? Audit history is retained."
     : action === "default"
       ? "Switch all enabled clients and new connections to " + label + "?"
       : "Change " + client + " to " + label + "?";
@@ -779,7 +818,7 @@ async function changeClient(action, client, mode, oauth = false) {
   if (!window.confirm(message + warning)) return;
   if (oauth) await request("oauth", {action, client_id:client, ...(mode && {mode}), confirm:true});
   else await request("clients/mode", {action, client, mode, confirm:true});
-  byId("client-message").textContent = "Client permissions updated.";
+  byId("client-message").textContent = action === "revoke" ? "Client disconnected." : action === "remove" ? "Client removed." : "Client permissions updated.";
   const state = await request("status");
   lastStatus = state;
   clientRowsKey = undefined;
@@ -809,6 +848,7 @@ function renderClients(state) {
   }
   byId("client-empty").hidden = all.length !== 0;
   byId("client-grants-card").hidden = state.clients.length === 0;
+  all.sort((a, b) => Number(!!a.disabled) - Number(!!b.disabled) || Number(b.auth === "OAuth") - Number(a.auth === "OAuth") || a.name.localeCompare(b.name));
   const key = JSON.stringify(all);
   if (clientRowsKey === key) return;
   const rows = byId("client-rows");
@@ -838,12 +878,15 @@ function renderClients(state) {
       if (!oauth || target === "standard" || client.eligible && client.nativeSupported) {
         actionButton(group, modeLabels[target], () => changeClient("mode", client.id, target, oauth));
       }
-      actionButton(group, "Revoke", () => changeClient("revoke", client.id, undefined, oauth));
+      actionButton(group, "Disconnect", () => changeClient("revoke", client.id, undefined, oauth));
+    }
+    if (!remote && !oauth && client.disabled) {
+      actionButton(group, "Remove", () => changeClient("remove", client.id, undefined, false));
     }
     if (oauth) {
       actionButton(group, "Details", () => showDetails({id:client.id, display_name:client.name,
         authentication:"OAuth", mode:client.mode, sessions:client.connections, callbacks:client.callback}));
-    } else {
+    } else if (!client.disabled) {
       actionButton(group, "Grants", () => {
         const panel = byId("client-grants-card");
         panel.open = true;
@@ -894,7 +937,7 @@ function filterGrants() {
 function renderNativeGrants(state) {
   const select = byId("grant-client");
   const grid = byId("native-grant-grid");
-  const clients = state.clients.map(client => client.id);
+  const clients = state.clients.filter(client => !client.disabled).map(client => client.id);
   if (clients.join("|") !== [...select.options].map(option => option.value).join("|")) {
     const previous = select.value;
     select.replaceChildren();
@@ -1142,8 +1185,12 @@ async function loadSkills() {
   for (const skill of skills) {
     const row = add(list, "li", "");
     row.dataset.search = JSON.stringify(skill);
+    const mark = add(row,"span","");
+    mark.className = "catalog-mark";
+    mark.append(catalogIcon({type:"skill", name:skill.name}));
     add(row, "strong", skill.name);
-    add(row, "span", " · " + (skill.validation_error || skill.description) + " · " + (skill.enabled ? "Enabled" : "Disabled"));
+    const description = add(row, "span", " · " + (skill.validation_error || skill.description) + " · " + (skill.enabled ? "Enabled" : "Disabled"));
+    description.className = "skill-description";
     button(row,"Details",async () => showDetails(skill));
     if (skill.validation_error) continue;
     button(row, "Read", async () => {
@@ -1153,7 +1200,9 @@ async function loadSkills() {
       showDetails({name:skill.name,document:skillText.document});
     });
     const toggle = skill.enabled ? "disable" : "enable";
-    button(row, skill.enabled ? "Disable" : "Enable", () => editSkill(toggle, { name: skill.name }));
+    const enabledAction = button(row, skill.enabled ? "Disable" : "Enable", () => editSkill(toggle, { name: skill.name }));
+    enabledAction.className = "toggle-action";
+    enabledAction.dataset.enabled = String(skill.enabled);
     if (byId("skill-client").options.length) {
       for (const action of ["grant", "revoke"]) {
         button(row, action === "grant" ? "Grant" : "Revoke", () =>
@@ -1282,20 +1331,27 @@ async function loadServers() {
     const row = add(list, "li", "");
     row.dataset.server = server.id;
     const receipt = marketplaceState.installedById.get(server.id);
+    const mark = add(row,"span","");
+    mark.className = "catalog-mark";
+    mark.append(catalogIcon({id:server.id, name:server.id, type:"server"}));
     add(row, "strong", server.id + " · " + server.transport + (receipt ? " · Marketplace v" + receipt.version : ""));
     const healthState = server.enabled ? providerHealth.get(server.id) || "unprobed" : "disabled";
     const health = add(row, "output", healthState + (healthState === "ready" ? " · " + probedTools.get(server.id).length + " tools" : ""));
     health.className = "provider-health";
     health.dataset.health = healthState;
-    button(row, "Details", async () => showDetails({...server, receipt: receipt || null, probed_tools: probedTools.get(server.id) || null}));
-    if (server.enabled) button(row, "Probe health and tools", () => editServer("probe", { id: server.id }));
+    const actions = add(row,"div","");
+    actions.className = "provider-actions";
+    button(actions, "Details", async () => showDetails({...server, receipt: receipt || null, probed_tools: probedTools.get(server.id) || null}));
+    if (server.enabled) button(actions, "Probe health and tools", () => editServer("probe", { id: server.id }));
     if (receipt) {
-      button(row, "Update", () => runMarketplaceInstall({ id: server.id, update: true }));
-      button(row, "Configure", () => configureVerifiedProvider(server.id, receipt));
-      button(row, "Uninstall", () => runMarketplaceUninstall(server.id));
+      button(actions, "Update", () => runMarketplaceInstall({ id: server.id, update: true }));
+      button(actions, "Configure", () => configureVerifiedProvider(server.id, receipt));
+      button(actions, "Uninstall", () => runMarketplaceUninstall(server.id));
     } else {
-      button(row, server.enabled ? "Disable" : "Enable", () => editServer(server.enabled ? "disable" : "enable", { id: server.id }));
-      button(row, "Remove", () => editServer("remove", { id: server.id }));
+      const enabledAction = button(actions, server.enabled ? "Disable" : "Enable", () => editServer(server.enabled ? "disable" : "enable", { id: server.id }));
+      enabledAction.className = "toggle-action";
+      enabledAction.dataset.enabled = String(server.enabled);
+      button(actions, "Remove", () => editServer("remove", { id: server.id }));
     }
   }
   if (bulkSelect && servers.some(s => s.id === prevBulkServer)) bulkSelect.value = prevBulkServer;

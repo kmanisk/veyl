@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import http.server
+import http.client
 import json
 import os
 import pathlib
@@ -187,6 +188,33 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
 
         unrelated()
         self.assert_routes_active(fk, listen)
+        cookie, csrf = self.pair_dashboard(admin)
+        def integration():
+            conn = http.client.HTTPConnection(admin, timeout=6)
+            try:
+                conn.request("GET","/api/dashboard/integrations",headers={"Cookie":cookie,"Host":admin,"Origin":f"http://{admin}"})
+                res=conn.getresponse(); body=json.loads(res.read())
+                self.assertEqual(res.status,200,body)
+                return body["tailscale"]
+            finally:
+                conn.close()
+        posts=fk.posts
+        health=integration()
+        self.assertEqual(health["state"],"active",health)
+        self.assertEqual(health["mcp"],resource)
+        self.assertTrue(health["public"])
+        self.assertEqual(fk.posts,posts)
+        with fk.lock:
+            saved=copy.deepcopy(fk.state["Web"][authority]["Handlers"][SHARED_PATHS[0]])
+            fk.state["Web"][authority]["Handlers"][SHARED_PATHS[0]]={"Text":"changed by fixture"}
+        try:
+            health=integration()
+            self.assertNotEqual(health["state"],"active",health)
+            self.assertFalse(health["public"])
+            self.assertEqual(fk.posts,posts)
+        finally:
+            with fk.lock:
+                fk.state["Web"][authority]["Handlers"][SHARED_PATHS[0]]=saved
         st, h, _ = self.proxy_request(mcp, host, "POST", "/mcp", "{}")
         self.assertEqual(st, 401)
         self.assertIn("https://" + host + SHARED_PATHS[2], str(h))

@@ -1,5 +1,49 @@
 # BridgeDev capability comparison
 
+## 2026-11-29 — 0.9.0-beta lifecycle and scope expansion
+
+Candidate tests verify correct unified systemd status, managed alias ownership, shared/dedicated Tailscale status, and separately authorized Maven/Gradle and NuGet metadata workspace access. The bounded Nightshift controller passes its deterministic acceptance tests; real model-provider autonomous execution and privileged root-controller parity remain open. This is not a stable release or full parity declaration.
+
+## 2026-11-29 — scoped OAuth parity candidate
+
+The current candidate preserves the deployed updater repair and adds atomic
+batch text edits via `edit_file` (`edits`, optional SHA-256 guard, dry run).
+OAuth YOLO may opt in to TimeShift for its configured workspace and to
+provider-only read-only input folders for REA and Rust Anything. Scope
+options are included in the existing OAuth binding; default/legacy
+configurations do not gain new access. TimeShift records use grant-family
+ownership, not the shared backing client ID. Covered file operations use
+one audited publication, strict alias checks and a bounded retained history.
+Outside-workspace native YOLO mutations remain untracked; shell/Git/binary
+changes and new-file deletion are not covered.
+
+The local-only CLI supports these actions on a stopped, **uninitialized**
+canonical unified OAuth registry with an existing OAuth configuration:
+
+```sh
+veyl mcp-servers oauth-workspace-folder rea /absolute/approved/folder
+veyl mcp-servers oauth-workspace-folder rust-anything /absolute/approved/folder
+veyl mcp-servers oauth-unworkspace rea
+veyl mcp-servers oauth-timeshift 64
+veyl mcp-servers oauth-timeshift off
+```
+
+The folder is pinned to its durable identity. Only reviewed REA Python-bytecode
+and Rust-binary inspection, and Rust Anything analyze, receive the read-only
+projection; other provider tools retain bundle-only isolation. The options
+apply to explicitly authorized YOLO connections in that registry; Standard
+does not inherit them. No whole-home or protected-state grant is accepted.
+A running gateway or previously initialized OAuth state is rejected; no
+silent credential invalidation or binding rewrite. Existing pairings need a
+separately reviewed scope reauthorization workflow. These commands do not
+create the OAuth registry; they are for pre-pair provisioning.
+
+This is an isolated candidate, not full migration acceptance. Independent
+retirement approval, safe existing-pair scope reauthorization, connector
+discovery of the revised edit schema, and actual post-install verification
+remain necessary. BridgeDev stays available.
+
+
 ## Unified candidate goal workflow
 
 Veyl supports client-driven checkpoints and an opt-in foreground controller for
@@ -229,11 +273,12 @@ Git limits its snapshot to 64 MiB and 16,384 entries, history to 24 commits,
 and command output to 64 KiB. Links and special entries are omitted and
 counted. Oversized or incomplete snapshots fail explicitly. Service
 inspection always refers to the one Veyl user unit.
-# TimeShift checkpoint investigation (2026-11-25)
+# TimeShift checkpoint investigation (2026-11-25 — historical)
 
-Rewind and autonomous Nightshift remain unimplemented. BridgeDev's `rewind`
-interface offers list, status, preview, restore and clear, and excludes shell
-changes. Veyl still needs a signed owner-scoped store and conflict-safe,
-currently authorized restore. The existing advisory directory lock does not
-exclude external writers, and pathname-based directory creation is not a safe
-checkpoint primitive. No new parity percentage or preview is claimed.
+Note: That 2026-11-25 baseline note has been superseded by Veyl `0.8.1-beta` native and scoped OAuth TimeShift (`src/tools/mutation.rs`, `src/tools/patch.rs`), durable goal tracking (`src/goals/`), atomic batch `edit_file`, per-family `YoloOptionalScope`, and two-phase `@oauth-scope-rebind` reauthorization (`veyl mcp-servers oauth-timeshift|oauth-workspace-folder|oauth-unworkspace --reauthorize [--yes]`).
+
+## OAuth optional-scope reauthorization and discovery parity (2026-11-29)
+
+- Initialized OAuth registries (including migrated `oauth-shared-443` state directories) support explicit optional-scope reauthorization via `--reauthorize [--yes]` (both live via `control.sock` and stopped/recovered via `recover_oauth_scope_rebind`) without deleting `oauth-state.json` or invalidating static credentials, job receipts, audit records, or unrelated OAuth registrations.
+- Optional scopes (`timeshift_retention_count`, `workspace_roots`) are bound per approved OAuth grant family (`YoloOptionalScope`), displayed explicitly during interactive `veyl connect` confirmation, clamped immediately on narrowing or removal, and never silently inherited by pre-existing tokens across reauthorization, refresh, or restart.
+- Persistent unified OAuth `tools/list` discovery includes atomic batch `edit_file` schemas, approved `rewind`/`rewind_restore`/`rewind_clear` tools when OAuth TimeShift retention is explicitly authorized, and granted `rea__*`, `rust-anything__*`, and `node-utils__*` tools.

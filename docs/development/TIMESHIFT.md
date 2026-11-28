@@ -2,6 +2,10 @@
 
 Scope: native text mutation history. This is native text mutation history, not a filesystem snapshot or general-purpose backup system. Nightshift is out of scope.
 
+## Unified OAuth candidate extension
+
+The optional `oauth.yolo_timeshift_retention_count` (1–256) enables scoped native text history for the configured OAuth workspace in YOLO. Use `veyl mcp-servers oauth-timeshift COUNT` only during stopped, uninitialized unified OAuth provisioning. The policy binding includes the option, and existing OAuth state is never silently rebound. The three rewind tools remain absent from the default preset. History is owned by the OAuth grant family, survives refresh/restart and is inaccessible through another family. The explicit scope is disjoint from gateway/protected state. Off-workspace native YOLO changes, shell, Git and binary changes remain untracked. A downgrade to Standard removes access. See [parity](../PARITY.md) for deployment limitations.
+
 ## Authorization and use
 
 TimeShift is opt-in per managed client. Grant `rewind` and `read_file` for capture and history. Grant `rewind_restore` and `write_file` for restore; grant `rewind_clear` and `write_file` for clearing retained history. The three rewind grants are excluded from the YOLO preset and dashboard bulk selection. Existing clients remain opted out until explicitly granted. FULL mode does not expose TimeShift. Current file scope, mode, protected paths, permissions and audit availability are checked by the normal gateway admission path.

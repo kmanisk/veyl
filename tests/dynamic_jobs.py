@@ -127,7 +127,7 @@ class DynamicJobs(unittest.TestCase):
 
     def test_live_terminal_command_and_elapsed(self):
         f = self.f
-        monitor = Path(os.environ.get("VEYL_MONITOR_BIN", "target/debug/veyl-monitor")).resolve()
+        monitor = Path(os.environ.get("VEYL_MONITOR_BIN", "target/debug/veyl-monitor")).absolute()
         cmd = [str(monitor), "--listen", f"127.0.0.1:{f.admin}"]
         token = f.cli("dashboard", "pair").encode()
         read_fd, write_fd = os.pipe()

@@ -63,7 +63,7 @@ impl MutationAudit {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn recover(&self, clients: &[crate::http::admission::Client]) -> Result<(), String> {
+    pub(crate) fn recover(&self, clients: &[crate::http::admission::Client], oauth_workspace: Option<&Path>) -> Result<(), String> {
         let guard = self.sink.lock().map_err(|_| "Audit lock failed")?;
         let Some(sink) = guard.as_ref() else {
             return Ok(());
@@ -77,6 +77,15 @@ impl MutationAudit {
                 let Ok(root) = MutationRoot::open_host_parent(&proof.root) else {
                     continue;
                 };
+                host_root = root;
+                &host_root
+            } else if principal.strip_prefix("oauth-job-v1-").is_some_and(|id|
+                id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                && oauth_workspace == Some(proof.root.as_path()) {
+                // Signed stage proof and exact configured workspace; only
+                // recover the matching staged inode, never a target file.
+                let Ok(root) = MutationRoot::open(&proof.root) else { continue; };
+                let Ok(root) = root.strict_alias_scope() else { continue; };
                 host_root = root;
                 &host_root
             } else {
@@ -278,7 +287,8 @@ impl MutationAudit {
             proof: None,
         };
         let result = (|| {
-            let store = if checkpoint_limit.is_some() && tool != Tool::CreateDirectory {
+            let store = if checkpoint_limit.is_some() && tool != Tool::CreateDirectory
+                && !(tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true))) {
                 Some(super::timeshift::Store::open(
                     &self.credentials,
                     principal,
@@ -341,23 +351,7 @@ impl MutationAudit {
                 }
                 AuditAction::ApplyPatch => {
                     if tool == Tool::EditFile {
-                        let target_text = field("target")
-                            .ok_or(MutationError::Rejected("Missing string argument: target"))?;
-                        let replacement = field("replacement").ok_or(MutationError::Rejected(
-                            "Missing string argument: replacement",
-                        ))?;
-                        let replace_all = args
-                            .get("replace_all")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        return patch::edit_file(
-                            root,
-                            path,
-                            target_text,
-                            replacement,
-                            replace_all,
-                            &mut record_stage,
-                        );
+                        return patch::edit_file(root, path, args, &mut record_stage);
                     }
                     let (Some(expected), Some(old), Some(new)) =
                         (field("expected_sha256"), field("old"), field("new"))
@@ -399,7 +393,12 @@ impl MutationAudit {
         }
 
         match result {
-            Ok(sha256) => tool_text(false, &json!({"sha256": sha256}).to_string()),
+            Ok(sha256) => {
+                let response = if tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true)) {
+                    json!({"sha256":sha256,"dry_run":true})
+                } else { json!({"sha256":sha256}) };
+                tool_text(false, &response.to_string())
+            },
             Err(MutationError::Rejected(reason)) => tool_text(true, reason),
             Err(MutationError::Uncertain) => tool_text(
                 true,

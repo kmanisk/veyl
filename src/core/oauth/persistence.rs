@@ -13,6 +13,8 @@ pub(crate) struct Family {
     local_client: String,
     #[serde(default)]
     mode: ConnectionMode,
+    #[serde(default, skip_serializing_if = "YoloOptionalScope::is_empty")]
+    optional_scopes: YoloOptionalScope,
     challenge: String,
     code: String,
     access: String,
@@ -83,6 +85,7 @@ impl GrantStore {
                     code,
                     local_client,
                     mode,
+                    optional_scopes,
                     access,
                     refresh,
                     spent_refresh,
@@ -102,6 +105,7 @@ impl GrantStore {
                         resource: entry.request.binding.resource.clone(),
                         local_client: local_client.clone(),
                         mode: *mode,
+                        optional_scopes: optional_scopes.clone(),
                         challenge: encode(&entry.request.challenge),
                         code: encode(code),
                         access: encode(access),
@@ -184,6 +188,7 @@ impl GrantStore {
                     code,
                     local_client: family.local_client,
                     mode: family.mode,
+                    optional_scopes: family.optional_scopes,
                     access,
                     refresh,
                     spent_refresh: spent,

@@ -684,6 +684,25 @@ fn check_rollback(
     Ok(())
 }
 
+// Keep the journal schema readable by the previous executable during rollback.
+ // New transactions pin the exact service family in a private backup sidecar.
+fn verify_update_service_kind(home: &Path, config: Option<&Path>, journal: &Journal) -> Result<(), String> {
+    if !journal.service_active {
+        return Ok(());
+    }
+    let expected = read_owned(&journal.backup_dir.join("service.unit"), 64)?;
+    let name = match expected.as_ref() {
+        None => "mcp-gateway.service", // pre-unified updater journals
+        Some((bytes, 0o600)) if bytes == b"veyl.service" => "veyl.service",
+        Some((bytes, 0o600)) if bytes == b"mcp-gateway.service" => "mcp-gateway.service",
+        _ => return Err("Invalid update service identity".into()),
+    };
+    if crate::service_cli::update_unit(home, config) != name {
+        return Err("Managed service identity changed since update; recovery refused".into());
+    }
+    Ok(())
+}
+
 fn require_idle(policy: &crate::http::operator::PolicyFile) -> Result<(), String> {
     let settings = policy.snapshot()?;
     crate::http::operator::verify_approvals(&settings)?;
@@ -1069,10 +1088,11 @@ fn recover(home: &Path) -> Result<(), String> {
         return Err("Incomplete rollback manifest".into());
     }
     check_rollback(home, &root, policy.as_ref(), &j, backup_paths)?;
+    verify_update_service_kind(home, config.as_deref(), &j)?;
     j.phase = "rolling_back".into();
     write_journal(&fd, &j)?;
     if j.service_active {
-        crate::service_cli::update_stop()?;
+        crate::service_cli::update_stop(home, config.as_deref(), j.service_executable.as_deref().ok_or("Missing service executable")?)?;
     }
     restore_legacy_audit(policy.as_ref(), &j)?;
     for dir in &j.dirs {
@@ -1112,7 +1132,7 @@ fn recover(home: &Path) -> Result<(), String> {
     drop(policy);
     if j.service_active {
         crate::service_cli::update_start(
-            j.service_executable
+            home, config.as_deref(), j.service_executable
                 .as_deref()
                 .ok_or("Missing service executable")?,
         )?;
@@ -1158,6 +1178,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     let executables: Vec<_> = journal.dirs.iter().flat_map(|dir|
         [dir.join("veyl"), dir.join("mcp-gateway")]
     ).collect();
+    verify_update_service_kind(home, config.as_deref(), &journal)?;
     let service = crate::service_cli::recovery_target(home, config.as_deref(), &executables)?;
     if (journal.service_active && service.as_ref().map(|(path, _)| path) != journal.service_executable.as_ref())
         || (!journal.service_active && service.as_ref().is_some_and(|(_, active)| *active))
@@ -1180,7 +1201,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     journal.phase = "replacing".into();
     write_journal(&fd, &journal)?;
     if journal.service_active {
-        crate::service_cli::update_stop()?;
+        crate::service_cli::update_stop(home, config.as_deref(), journal.service_executable.as_deref().ok_or("Missing service executable")?)?;
     }
     // Ordinary update destination checks apply to any files left by the
     // interrupted replacement, including compatibility symlink ownership.
@@ -1196,7 +1217,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     }
     drop(policy);
     if journal.service_active {
-        crate::service_cli::update_start(journal.service_executable.as_deref()
+        crate::service_cli::update_start(home, config.as_deref(), journal.service_executable.as_deref()
                                        .ok_or("Missing service executable")?)?;
     }
     persist_floor(&root)?;
@@ -1258,6 +1279,7 @@ fn install(
         .flat_map(|d| [d.join("veyl"), d.join("mcp-gateway")])
         .collect();
     let config = config_path(home)?;
+    let service_kind = crate::service_cli::update_unit(home, config.as_deref());
     let service = crate::service_cli::update_target(home, config.as_deref(), &executables)?;
     // All private staging directories are RAII-owned. A successful install
     // retains only one external rollback bundle, not staging in bin dirs.
@@ -1404,7 +1426,7 @@ fn install(
     }
     // No new admitted jobs can start while the exclusive policy lock is held.
     let service_now = crate::service_cli::update_target(home, config.as_deref(), &executables)?;
-    if service_now != service {
+    if service_now != service || crate::service_cli::update_unit(home, config.as_deref()) != service_kind {
         return Err("Service state changed during staging; retry when idle".into());
     }
     let restart = service
@@ -1416,14 +1438,18 @@ fn install(
         backup.write("policy.sha256", policy_digest(policy)?.as_bytes(), 0o600)?;
         sync_dir(&journal.backup_dir)?;
     }
+    if restart.is_some() {
+        backup.write("service.unit", service_kind.as_bytes(), 0o600)?;
+        sync_dir(&journal.backup_dir)?;
+    }
     journal.phase = "replacing".into();
     journal.service_active = restart.is_some();
     journal.service_executable = restart.cloned();
     write_journal(&root_fd, &journal)?;
     staging_guard.clear_on_drop = false;
     backup.retain = true;
-    if restart.is_some() {
-        crate::service_cli::update_stop()?;
+    if let Some(exe) = restart {
+        crate::service_cli::update_stop(home, config.as_deref(), exe)?;
     }
     backup.retain = true;
     println!("Update rollback bundle: {}", backup.path.display());
@@ -1436,7 +1462,7 @@ fn install(
     drop(policy); // New service startup needs the shared admission lock.
     let result = result.and_then(|()| {
         if let Some(exe) = restart {
-            crate::service_cli::update_start(exe)
+            crate::service_cli::update_start(home, config.as_deref(), exe)
         } else {
             Ok(())
         }
@@ -1453,11 +1479,12 @@ fn install(
                 format!("{error}; automatic rollback refused: {e}; backups retained")
             })?;
         }
+        verify_update_service_kind(home, config.as_deref(), &journal)?;
         check_rollback(home, &rollback_root, rollback_policy.as_ref(), &journal,
             changes.iter().filter_map(|change| change.backup.clone()))
             .map_err(|reason| format!("{error}; {reason}"))?;
-        if restart.is_some() {
-            crate::service_cli::update_stop()
+        if let Some(exe) = restart {
+            crate::service_cli::update_stop(home, config.as_deref(), exe)
                 .map_err(|e| format!("{error}; cannot stop service for rollback: {e}"))?;
         }
         restore_legacy_audit(rollback_policy.as_ref(), &journal)
@@ -1476,7 +1503,7 @@ fn install(
         }
         drop(rollback_policy);
         if let Some(exe) = restart {
-            crate::service_cli::update_start(exe)
+            crate::service_cli::update_start(home, config.as_deref(), exe)
                 .map_err(|e| format!("{error}; restored binaries but restart failed: {e}"))?;
         }
         clear_journal(&root_fd)?;

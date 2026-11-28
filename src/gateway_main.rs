@@ -63,14 +63,17 @@ const HELP: &str = "Veyl — local-first MCP gateway
 
   veyl up        Start
   veyl connect   Pair a client
+  veyl disconnect Disconnect a client
   veyl down      Stop
   veyl status    Show status
+  veyl mode      Show global mode
   veyl yolo      Enable native access for all clients
   veyl standard  Enable Standard for all clients
   veyl tui       Open terminal monitor
   veyl ui        Open dashboard
   veyl clients   List clients
   veyl goal      Manage goals
+  veyl update    Update Veyl
 
 Use veyl help <command> for options, or veyl help advanced.";
 const ADVANCED_HELP: &str = "Advanced commands (existing aliases remain supported):
@@ -117,6 +120,7 @@ fn main() {
                     | "down"
                     | "status"
                     | "clients"
+                    | "disconnect"
                     | "init"
                     | "login"
                     | "logout"

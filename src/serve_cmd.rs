@@ -22,7 +22,7 @@ const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --cloudflare] 
                        Initialize unified ~/.local/state/veyl state (or resume existing state), configure the tunnel, print the public MCP URL, and run the gateway.";
 const DOWN_HELP: &str = "Usage: veyl down\nGracefully stop the running unified Veyl gateway (foreground serve or veyl.service) and tear down only its owned tunnel.";
 const STATUS_HELP: &str = "Usage: veyl status [--config PATH] [--json]\nDisplay unified registry state, default_mode, active runtime/service, tunnel, static clients, and OAuth registrations.";
-const CLIENTS_HELP: &str = "Usage: veyl clients [list | revoke <ID_OR_NAME>] [--yes] [--config PATH]\nList static and OAuth clients or immediately revoke one client cleanly.";
+const CLIENTS_HELP: &str = "Usage: veyl clients [list | revoke <ID_OR_NAME> | remove <STATIC_ID>] [--yes] [--config PATH]\nDisconnect with veyl disconnect <ID_OR_NAME>. Remove an already disabled static client with veyl clients remove <STATIC_ID>.";
 const SERVE_HELP: &str = "Usage: veyl serve [--config PATH] [--listen 127.0.0.1:PORT] [--tailscale | --cloudflare | --local] [--funnel-port 443|8443|10000] [--funnel-socket PATH] [--open-ui]\n\
                           veyl serve recover-shared-oauth [--config PATH] [--funnel-socket PATH]\n\
                           veyl serve plan --config PATH [--listen 127.0.0.1:PORT] [--live] [--state-file PATH] [--wait-seconds N]\n\
@@ -188,6 +188,7 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
     if recovery_path.exists() {
         let _runtime = unified::acquire_serve_lock(&home)?;
         crate::mode_cli::recover_global_mode(&recovery_path)?;
+        crate::upstream::admin::recover_oauth_scope_rebind(&recovery_path)?;
     }
     let cfg_path = if let Some(explicit) = config_override {
         explicit
@@ -201,6 +202,7 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
 
     let _serve_lock = unified::acquire_serve_lock(&home)?;
     crate::mode_cli::recover_global_mode(&cfg_path)?;
+    crate::upstream::admin::recover_oauth_scope_rebind(&cfg_path)?;
     let (control, _socket_cleanup) = unified::bind_control_socket(&home)?;
 
     let policy = PolicyFile::lock(&cfg_path, false)?;
@@ -808,7 +810,7 @@ pub(crate) fn clients(args: &[OsString]) -> Result<(), String> {
     let mut config_override: Option<PathBuf> = None;
     let mut idx = 0;
     if let Some(first) = args.first().and_then(|v| v.to_str())
-        && matches!(first, "list" | "revoke")
+        && matches!(first, "list" | "revoke" | "remove")
     {
         sub = first;
         idx = 1;
@@ -820,7 +822,7 @@ pub(crate) fn clients(args: &[OsString]) -> Result<(), String> {
             Some("--config") if config_override.is_none() => {
                 config_override = Some(PathBuf::from(iter.next().ok_or(CLIENTS_HELP)?));
             }
-            Some(v) if sub == "revoke" && !v.starts_with('-') && target.is_none() => {
+            Some(v) if matches!(sub, "revoke" | "remove") && !v.starts_with('-') && target.is_none() => {
                 target = Some(v.to_owned());
             }
             _ => return Err(CLIENTS_HELP.into()),
@@ -842,6 +844,13 @@ pub(crate) fn clients(args: &[OsString]) -> Result<(), String> {
         unified::config_path(&home)
     };
 
+    if sub == "remove" {
+        let id = target.ok_or("Specify the exact disabled static client ID")?;
+        confirm_revoke(&format!("disabled static client {id} (permanent removal)"), yes)?;
+        crate::mode_cli::transition::remove_disabled_static_client(&cfg, &id)?;
+        println!("Removed static client {id}. Audit history retained.");
+        return Ok(());
+    }
     let policy = PolicyFile::lock(&cfg, false)?;
     let settings = policy.snapshot()?;
     verify_approvals(&settings)?;

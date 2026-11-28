@@ -19,6 +19,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_named(path, REG, 16_384, true)
     }
+    pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        Self::open_named(path, REG, 16_384, false)
+    }
     pub fn open_oauth(path: &Path) -> Result<Self, String> {
         Self::open_named(path, "oauth-registry.json", 2 * 1024 * 1024, true)
     }

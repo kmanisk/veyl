@@ -63,8 +63,10 @@ class RegistryCli(ManagedLogin):
 
     def test_fresh_empty_and_legacy_oauth_reconciliation(self):
         listing = self.mode()
-        self.assertIn("default_mode=standard", listing.stdout)
-        self.assertIn("No clients configured", listing.stdout)
+        self.assertEqual(listing.stdout, "Standard\n")
+        detailed = self.mode("list").stdout
+        self.assertIn("default_mode=standard", detailed)
+        self.assertIn("No clients configured", detailed)
         self.mode("yolo", ok=False)
         self.terminal_mode("no", False)
         for answer in ("y", "Y", "yes", "YES", "Yes", "yolo", "YOLO"):
@@ -91,11 +93,13 @@ class RegistryCli(ManagedLogin):
         self.assertEqual(doc["default_mode"], "yolo")
         self.assertEqual(self.native_modes(config),
                          [("primary", "yolo", False), ("secondary", "standard", True)])
+        self.assertEqual(self.mode().stdout, "Yolo\n")
         out = self.mode("list").stdout
         self.assertIn("primary\tyolo\tenabled\ttype=static", out)
         self.assertIn("secondary\tstandard\tdisabled\ttype=static", out)
         self.assertIn(f"{cid}\tyolo", out)
         self.mode("standard")
+        self.assertEqual(self.mode().stdout, "Standard\n")
         self.assertEqual(json.loads(config.read_text())["default_mode"], "standard")
         self.assertEqual(self.native_modes(config),
                          [("primary", "standard", False), ("secondary", "standard", True)])
@@ -105,6 +109,26 @@ class RegistryCli(ManagedLogin):
         self.assertEqual(json.loads(config.read_text())["default_mode"], "standard")
         verify = self.execute([str(self.veyl), "audit", "verify", "--config", str(config)])
         self.assertEqual(verify.returncode, 0, verify.stderr)
+        # Disconnect is an explicit single-client operation; removal cannot
+        # delete an enabled client or the OAuth backing identity.
+        def cli(*args, ok=True):
+            result = self.execute([str(self.veyl), *args])
+            self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
+            return result
+        cli("clients", "remove", "primary", "--yes", ok=False)
+        cli("clients", "remove", "secondary", ok=False)
+        before = json.loads(config.read_text())
+        cli("clients", "remove", "secondary", "--yes")
+        after = json.loads(config.read_text())
+        self.assertEqual(after["clients"], [before["clients"][0]])
+        self.assertEqual({k:v for k,v in after.items() if k != "clients"}, {k:v for k,v in before.items() if k != "clients"})
+        self.assertNotIn("secondary", cli("clients").stdout)
+        self.assertIn(cid, cli("clients").stdout)
+        cli("disconnect", "primary", ok=False)
+        cli("disconnect", "primary", "--yes")
+        self.assertEqual(self.native_modes(config), [("primary", "standard", True)])
+        self.assertIn(cid, cli("clients").stdout)
+        cli("audit", "verify", "--config", str(config))
         # Legacy originals remain preserved untouched.
         self.assertTrue((self.base / ".veyl-login/profile/clients.json").exists())
 

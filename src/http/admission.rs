@@ -66,6 +66,8 @@ pub struct Client {
     #[cfg(target_os = "linux")]
     pub timeshift_retention_count: usize,
     #[cfg(target_os = "linux")]
+    pub oauth_timeshift_retention: Option<usize>,
+    #[cfg(target_os = "linux")]
     pub job_extra_roots: Vec<JobRoot>,
     #[cfg(target_os = "linux")]
     pub(crate) denied_actions: Vec<Action>,
@@ -75,6 +77,14 @@ impl Client {
     pub fn is_disabled(&self) -> bool {
         self.disabled || self.mode == ExecutionMode::Disabled
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct UnifiedOAuthGrant<'a> {
+    pub yolo: bool,
+    pub expires_at: u64,
+    pub approved_timeshift: Option<usize>,
+    pub approved_workspace_roots: Option<&'a Value>,
 }
 
 #[cfg(target_os = "linux")]
@@ -140,6 +150,7 @@ impl Client {
             job_output_limit_bytes: self.job_output_limit_bytes,
             job_retention_count: self.job_retention_count,
             timeshift_retention_count: self.timeshift_retention_count,
+            oauth_timeshift_retention: None,
             job_extra_roots: Vec::new(),
             job_root,
             denied_actions: self.denied_actions.clone(),
@@ -151,10 +162,15 @@ impl Client {
         root: PathBuf,
         actions: Vec<Action>,
         tools: HashSet<Tool>,
-        yolo: bool,
-        expires_at: u64,
+        grant: UnifiedOAuthGrant<'_>,
         settings: &Configuration,
     ) -> Result<Self, &'static str> {
+        let UnifiedOAuthGrant {
+            yolo,
+            expires_at,
+            approved_timeshift,
+            approved_workspace_roots,
+        } = grant;
         let jobs = settings.jobs.is_some();
         if yolo && (!settings.managed || !jobs) {
             return Err("YOLO override unavailable for this policy");
@@ -207,7 +223,8 @@ impl Client {
             None
         };
         let upstreams = if yolo {
-            settings.upstreams.native_grants()
+            settings.upstreams.native_oauth_grants(approved_workspace_roots)
+                .map_err(|_| "OAuth upstream workspace grants unavailable")?
         } else if actions.iter().any(|a| matches!(a, Action::ListUpstreams | Action::CallUpstream)) {
             let raw = settings.oauth.as_ref().and_then(|oauth| oauth.allowed_server_tools.as_ref())
                 .ok_or("Unified OAuth requires exact upstream grants")?;
@@ -251,6 +268,7 @@ impl Client {
             job_output_limit_bytes: 65_536,
             job_retention_count: Some(32),
             timeshift_retention_count: 64,
+            oauth_timeshift_retention: yolo.then_some(approved_timeshift).flatten(),
             job_extra_roots: Vec::new(),
             job_root,
             denied_actions: Vec::new(),
@@ -271,6 +289,8 @@ pub struct UnifiedOAuthSettings {
     pub workspace_interactive: bool,
     pub workspace_upstreams: bool,
     pub allowed_server_tools: Option<Value>,
+    pub yolo_workspace_roots: Option<Value>,
+    pub yolo_timeshift_retention_count: Option<usize>,
     pub funnel_advanced: bool,
 }
 
@@ -291,6 +311,8 @@ impl UnifiedOAuthSettings {
             "workspace_interactive",
             "workspace_upstreams",
             "allowed_server_tools",
+            "yolo_workspace_roots",
+            "yolo_timeshift_retention_count",
             "funnel_advanced",
         ];
         if !obj.keys().all(|k| KEYS.contains(&k.as_str())) {
@@ -355,6 +377,14 @@ impl UnifiedOAuthSettings {
         if !workspace_upstreams && allowed_server_tools.is_some() {
             return Err("OAuth tool grants require oauth.workspace_upstreams".into());
         }
+        let yolo_workspace_roots = obj.get("yolo_workspace_roots").cloned();
+        let yolo_timeshift_retention_count = obj.get("yolo_timeshift_retention_count").map(|v| {
+            v.as_u64().filter(|n| (1..=256).contains(n)).map(|n| n as usize)
+                .ok_or("OAuth TimeShift retention must be in 1..=256")
+        }).transpose()?;
+        if (yolo_workspace_roots.is_some() || yolo_timeshift_retention_count.is_some()) && !enabled {
+            return Err("OAuth YOLO scope options require enabled OAuth".into());
+        }
         let funnel_advanced = bool_field("funnel_advanced")?;
         if workspace_tools && !workspace_edit {
             return Err("oauth.workspace_tools requires oauth.workspace_edit".into());
@@ -373,6 +403,8 @@ impl UnifiedOAuthSettings {
             workspace_interactive,
             workspace_upstreams,
             allowed_server_tools,
+            yolo_workspace_roots,
+            yolo_timeshift_retention_count,
             funnel_advanced,
         })
     }
@@ -443,6 +475,23 @@ pub struct Configuration {
 
 #[cfg(target_os = "linux")]
 impl Configuration {
+    pub(crate) fn validate_oauth_timeshift_scope(&self, config: &Path) -> Result<(), String> {
+        let root = self.workspace.as_ref().ok_or("OAuth workspace missing")?;
+        let overlaps = |p: &Path| root.starts_with(p) || p.starts_with(root);
+        if crate::protected_paths::is_mandatory(config, self, root)
+            || config.parent().is_some_and(overlaps)
+            || self.oauth.as_ref().is_some_and(|o| overlaps(&o.state_dir))
+            || self.runtime_settings.get("skills_dir").and_then(Value::as_str).is_some_and(|p| overlaps(Path::new(p)))
+            || [crate::protected_paths::Kind::Optional, crate::protected_paths::Kind::ReadOnly].iter().any(|kind| {
+                self.protected_paths.selected(*kind).iter().any(|rule| overlaps(&rule.path))
+            })
+        {
+            return Err("OAuth TimeShift workspace overlaps protected state".into());
+        }
+        MutationRoot::open_owned(root).map_err(|_| "OAuth TimeShift requires an owned workspace directory")?;
+        Ok(())
+    }
+
     pub(crate) fn job_state_path(&self) -> Option<&Path> {
         self.jobs
             .as_ref()
@@ -754,6 +803,8 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
                 .and_then(Value::as_u64)
                 .unwrap_or(64) as usize,
             #[cfg(target_os = "linux")]
+            oauth_timeshift_retention: None,
+            #[cfg(target_os = "linux")]
             job_retention_count: entry
                 .get("job_retention_count")
                 .and_then(Value::as_u64)
@@ -929,6 +980,28 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             client
                 .upstreams
                 .validate_workspaces(path, &settings, client)?;
+        }
+        if let Some(oauth) = &settings.oauth
+            && (oauth.yolo_workspace_roots.is_some() || oauth.yolo_timeshift_retention_count.is_some()) {
+            let root = settings.workspace.as_ref().ok_or("OAuth workspace missing")?;
+            let synthetic = Client::from_unified_oauth(
+                oauth.local_client.clone(),
+                root.clone(),
+                vec![Action::ReadFile, Action::CallUpstream],
+                HashSet::from([Tool::ReadFile, Tool::UpstreamsCall]),
+                UnifiedOAuthGrant {
+                    yolo: true,
+                    expires_at: u64::MAX,
+                    approved_timeshift: oauth.yolo_timeshift_retention_count,
+                    approved_workspace_roots: oauth.yolo_workspace_roots.as_ref(),
+                },
+                &settings,
+            )
+            .map_err(str::to_owned)?;
+            synthetic.upstreams.validate_workspaces(path, &settings, &synthetic)?;
+            if oauth.yolo_timeshift_retention_count.is_some() {
+                settings.validate_oauth_timeshift_scope(path)?;
+            }
         }
         if let Some(funnel) = settings
             .tailnet

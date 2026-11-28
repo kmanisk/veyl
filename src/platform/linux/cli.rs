@@ -90,6 +90,15 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         return crate::goals::cli(&args[1..]);
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "disconnect") {
+        if args.len() == 1 || args.get(1).is_some_and(|arg| arg == "--help") {
+            println!("Usage: veyl disconnect <ID_OR_NAME> [--yes]");
+            return Ok(());
+        }
+        let mut forwarded = vec!["revoke".into()];
+        forwarded.extend_from_slice(&args[1..]);
+        return crate::serve_cmd::clients(&forwarded);
+    }
     if args.first().is_some_and(|arg| arg == "mode") {
         return mode_cli::run(&args[1..]);
     }

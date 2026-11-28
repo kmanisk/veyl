@@ -190,6 +190,25 @@ impl PolicyCache {
         Ok((policy, snapshot.settings.clone()))
     }
 
+    pub(super) fn accept_reauthorized_oauth_scopes(&self, policy: &PolicyFile) -> Result<(), String> {
+        let (bytes, stamp) = policy.admitted_snapshot()?;
+        let settings = parse_clients(&self.path, &bytes)?;
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .map_err(|_| "Policy cache unavailable")?;
+        if settings.managed != snapshot.settings.managed {
+            return Err("Security-sensitive runtime settings changed; restart required".into());
+        }
+        verify_approvals(&settings)?;
+        *snapshot = CachedPolicy {
+            bytes,
+            stamp,
+            settings: Arc::new(settings),
+        };
+        Ok(())
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

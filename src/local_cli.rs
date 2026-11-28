@@ -32,9 +32,6 @@ pub(crate) fn normalize(mut args: Vec<OsString>) -> Result<Vec<OsString>, String
     {
         return Ok(args);
     }
-    if args == ["mode"] {
-        args.push("list".into());
-    }
     if args == ["dashboard"] {
         args.push("open".into());
     }
@@ -533,6 +530,19 @@ pub(crate) fn connect(args: &[OsString]) -> Result<(), String> {
     if mode == "yolo" && !confirm_native {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
             return Err("Native YOLO requires typed local confirmation or --confirm-native".into());
+        }
+        if let Some(limit) = scope["native_scope"]["timeshift_retention_count"].as_u64() {
+            eprintln!("Optional TimeShift retention: last {limit} snapshots per workspace file.");
+        }
+        if let Some(roots) = scope["native_scope"]["upstream_workspace_roots"].as_object() {
+            for (server, grant) in roots {
+                if let Some(root) = grant["root"].as_str() {
+                    eprintln!("Optional upstream workspace folder ({server}): {root} (read-only)");
+                    if grant["artifact_metadata"] == true {
+                        eprintln!("Additional REA read-only artifact inputs: Maven/Gradle metadata and NuGet packages.");
+                    }
+                }
+            }
         }
         eprint!("Allow {callback} full Linux user access? [y/N] ");
         io::stderr().flush().map_err(|_| "Cannot display native access confirmation")?;

@@ -325,6 +325,15 @@ class UnifiedLifecycleSuite(unittest.TestCase):
         self.assertEqual(unauth_st, 401)
 
         cookie, csrf = self.pair_dashboard(admin_addr, cfg_file)
+        conn=http.client.HTTPConnection(admin_addr,timeout=6)
+        try:
+            conn.request("GET","/api/dashboard/integrations",headers={"Cookie":cookie,"Host":admin_addr,"Origin":f"http://{admin_addr}"})
+            res=conn.getresponse(); health=json.loads(res.read())
+            self.assertEqual(res.status,200,health)
+            self.assertEqual(health["tailscale"]["state"],"active",health)
+            self.assertEqual(health["tailscale"]["mcp"],f"{origin}/mcp")
+            self.assertTrue(health["tailscale"]["public"])
+        finally:conn.close()
         ist, inspect_body = self.dashboard_oauth(admin_addr, cookie, csrf, {"action": "inspect", "request": handle})
         self.assertEqual(ist, 200, inspect_body)
         self.assertEqual(inspect_body["default_mode"], "yolo")

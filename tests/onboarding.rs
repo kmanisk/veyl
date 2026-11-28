@@ -95,13 +95,13 @@ fn short_mode_commands_select_single_client_and_reject_ambiguous_changes() {
         "--root",
         f.0.join("workspace").to_str().unwrap(),
     ]));
-    assert!(ok(invoke(&["mode"])).contains("dev\tstandard\tenabled"));
+    assert!(ok(invoke(&["mode", "list"])).contains("dev\tstandard\tenabled"));
     assert!(ok(invoke(&["mode", "get"])).contains("mode=standard"));
     assert!(!invoke(&["mode", "full"]).status.success());
     ok(invoke(&["mode", "disable"]));
-    assert!(ok(invoke(&["mode"])).contains("dev\tstandard\tdisabled"));
+    assert!(ok(invoke(&["mode", "list"])).contains("dev\tstandard\tdisabled"));
     ok(invoke(&["mode", "enable"]));
-    assert!(ok(invoke(&["mode"])).contains("dev\tstandard\tenabled"));
+    assert!(ok(invoke(&["mode", "list"])).contains("dev\tstandard\tenabled"));
     let config = f.0.join(".local/state/veyl/clients.json");
     let mut doc: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     let mut other = doc["clients"][0].clone();
@@ -116,12 +116,14 @@ fn short_mode_commands_select_single_client_and_reject_ambiguous_changes() {
     assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("Multiple clients configured"));
     assert_eq!(fs::read(&config).unwrap(), before);
     ok(invoke(&["mode", "yolo", "--confirm-native"]));
-    assert!(ok(invoke(&["mode"])).contains("default_mode=yolo"));
-    assert!(ok(invoke(&["mode"])).contains("dev\tyolo\tenabled"));
+    assert_eq!(ok(invoke(&["mode"])), "Yolo\n");
+    assert!(ok(invoke(&["mode", "list"])).contains("default_mode=yolo"));
+    assert!(ok(invoke(&["mode", "list"])).contains("dev\tyolo\tenabled"));
     ok(invoke(&["mode", "standard"]));
+    assert_eq!(ok(invoke(&["mode"])), "Standard\n");
     ok(invoke(&["mode", "disable", "other"]));
-    assert!(ok(invoke(&["mode"])).contains("other\tstandard\tdisabled"));
-    assert!(ok(invoke(&["mode"])).contains("dev\tstandard\tenabled"));
+    assert!(ok(invoke(&["mode", "list"])).contains("other\tstandard\tdisabled"));
+    assert!(ok(invoke(&["mode", "list"])).contains("dev\tstandard\tenabled"));
 }
 
 struct Fixture(PathBuf);

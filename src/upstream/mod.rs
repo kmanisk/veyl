@@ -73,7 +73,9 @@ impl Grants {
                 {
                     return Err("Workspace access requires a supported, bundled and explicitly granted provider".into());
                 }
-                workspaces.insert(id.clone(), workspace::Grant::parse(path)?);
+                let grant = workspace::Grant::parse(path)?;
+                if grant.artifact_metadata && id != "rea" { return Err("Expanded metadata is REA-only".into()); }
+                workspaces.insert(id.clone(), grant);
             }
         }
         Ok(Self {
@@ -87,12 +89,11 @@ impl Grants {
         json!(
             self.workspaces
                 .iter()
-                .map(|(id, grant)| (
-                    id,
-                    json!({
-                        "root":grant.root,"provider_only":grant.provider_only
-                    })
-                ))
+                .map(|(id, grant)| {
+                    let mut meta = json!({"root":grant.root,"provider_only":grant.provider_only});
+                    if grant.artifact_metadata { meta["artifact_metadata"] = json!(true); }
+                    (id,meta)
+                })
                 .collect::<BTreeMap<_, _>>()
         )
     }
@@ -202,6 +203,35 @@ impl Catalog {
                 .map(|(id, _)| id.clone()).collect(),
             ..Grants::default()
         }
+    }
+
+    /// Separate, explicit read-only provider delegation for unified OAuth YOLO.
+    /// Native YOLO alone never implies a workspace mount. The serialized
+    /// grants remain part of the existing durable OAuth policy binding.
+    pub(crate) fn native_oauth_grants(&self, raw: Option<&Value>) -> Result<Grants, String> {
+        let mut grants = self.native_grants();
+        if let Some(raw) = raw {
+            let map = raw.as_object().ok_or("Expected oauth.yolo_workspace_roots object")?;
+            if map.len() > 2 {
+                return Err("Too many OAuth workspace grants".into());
+            }
+            for (id, value) in map {
+                if !matches!(id.as_str(), "rea" | "rust-anything")
+                    || !self.0.get(id).is_some_and(|s| matches!(&s.transport, Transport::Stdio { bundle: true, .. }))
+                {
+                    return Err("OAuth workspace requires a reviewed bundled provider".into());
+                }
+                let grant = workspace::Grant::parse(value)?;
+                if grant.artifact_metadata && id != "rea" {
+                    return Err("Expanded metadata is REA-only".into());
+                }
+                if !grant.provider_only || grant.durable.is_none() {
+                    return Err("OAuth workspace requires an explicitly pinned durable folder".into());
+                }
+                grants.workspaces.insert(id.clone(), grant);
+            }
+        }
+        Ok(grants)
     }
 
     pub(crate) fn unified_oauth_grants(&self, raw: &Value) -> Result<Grants, String> {

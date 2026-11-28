@@ -60,46 +60,91 @@ pub(super) fn apply_patch(
     Ok(checksum(&updated))
 }
 
+/// Apply all replacements in memory before one audited publication. The
+/// original file descriptor and metadata remain pinned through publication.
 pub(super) fn edit_file(
     root: &MutationRoot,
     path: &str,
-    target_text: &str,
-    replacement: &str,
-    replace_all: bool,
+    args: &serde_json::Map<String, serde_json::Value>,
     record_stage: &mut RecordStage<'_>,
 ) -> Result<String, MutationError> {
-    if target_text.is_empty() {
-        return Err(Rejected("Target text must be nonempty"));
-    }
-    check_size(replacement)?;
-
-    let target = root.target(path)?;
-    let prior = target
-        .metadata()?
-        .ok_or(Rejected("Target file does not exist"))?;
-    let file = target.open_existing(&prior)?;
-    let input = read_text(&file, &prior)?;
-
-    if !input.contains(target_text) {
-        return Err(Rejected("Target text was not found in file"));
-    }
-
-    let updated = if replace_all {
-        input.replace(target_text, replacement)
-    } else {
-        let start = input.find(target_text).expect("contains checked");
-        let mut res = String::with_capacity(input.len() + replacement.len());
-        res.push_str(&input[..start]);
-        res.push_str(replacement);
-        res.push_str(&input[start + target_text.len()..]);
-        res
+    use serde_json::Value;
+    let boolean = |map: &serde_json::Map<String, Value>, key: &str| {
+        match map.get(key) {
+            None => Ok(false),
+            Some(v) => v.as_bool().ok_or(Rejected("Expected boolean edit option")),
+        }
     };
-
-    if updated.len() > MAX_TEXT_BYTES {
-        return Err(Rejected("Updated file exceeds the 65536-byte limit"));
+    let dry_run = boolean(args, "dry_run")?;
+    let expected = match args.get("expected_sha256") {
+        None => None,
+        Some(v) => Some(v.as_str().filter(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(Rejected("Expected a 64-digit SHA-256 value"))?),
+    };
+    let mut edits = Vec::new();
+    let batch = args.contains_key("edits");
+    if batch {
+        if args.keys().any(|k| !matches!(k.as_str(), "path" | "edits" | "expected_sha256" | "dry_run")) {
+            return Err(Rejected("Unexpected batch edit argument"));
+        }
+        let list = args["edits"].as_array().filter(|a| !a.is_empty() && a.len() <= 64)
+            .ok_or(Rejected("Expected 1 to 64 edits"))?;
+        for item in list {
+            let edit = item.as_object().ok_or(Rejected("Expected edit object"))?;
+            if edit.keys().any(|k| !matches!(k.as_str(), "old_text" | "new_text" | "replace_all")) {
+                return Err(Rejected("Unexpected edit argument"));
+            }
+            edits.push((
+                edit.get("old_text").and_then(Value::as_str).ok_or(Rejected("Missing old_text"))?,
+                edit.get("new_text").and_then(Value::as_str).ok_or(Rejected("Missing new_text"))?,
+                boolean(edit, "replace_all")?,
+            ));
+        }
+    } else {
+        if args.keys().any(|k| !matches!(k.as_str(), "path" | "target" | "replacement" | "replace_all" | "expected_sha256" | "dry_run")) {
+            return Err(Rejected("Unexpected edit argument"));
+        }
+        edits.push((
+            args.get("target").and_then(Value::as_str).ok_or(Rejected("Missing target"))?,
+            args.get("replacement").and_then(Value::as_str).ok_or(Rejected("Missing replacement"))?,
+            boolean(args, "replace_all")?,
+        ));
     }
-
-    publish(&target, Some((&file, &prior)), &updated, record_stage)?;
+    let mut total = 0usize;
+    for (old,new,_) in &edits {
+        if old.is_empty() { return Err(Rejected("Target text must be nonempty")); }
+        check_size(old)?;
+        check_size(new)?;
+        total = total.saturating_add(old.len()).saturating_add(new.len());
+    }
+    if total > MAX_TEXT_BYTES * 2 {
+        return Err(Rejected("Aggregate edit text exceeds limit"));
+    }
+    let target = root.target(path)?;
+    let prior = target.metadata()?.ok_or(Rejected("Target file does not exist"))?;
+    let file = target.open_existing(&prior)?;
+    let mut updated = read_text(&file, &prior)?;
+    if expected.is_some_and(|sha| !sha.eq_ignore_ascii_case(&checksum(&updated))) {
+        return Err(Rejected("Edit conflict: SHA-256 does not match"));
+    }
+    for (old,new,all) in edits {
+        let start = updated.find(old).ok_or(Rejected("Target text was not found in file"))?;
+        if batch && !all {
+            let next = start + old.chars().next().expect("nonempty checked").len_utf8();
+            if updated[next..].contains(old) {
+                return Err(Rejected("Batch target text occurs more than once"));
+            }
+        }
+        let count = if all { updated.matches(old).count() } else { 1 };
+        let size = updated.len() - count * old.len() + count * new.len();
+        if size > MAX_TEXT_BYTES {
+            return Err(Rejected("Updated file exceeds the 65536-byte limit"));
+        }
+        updated = if all { updated.replace(old,new) } else { updated.replacen(old,new,1) };
+    }
+    if !dry_run {
+        publish(&target, Some((&file, &prior)), &updated, record_stage)?;
+    }
     Ok(checksum(&updated))
 }
 

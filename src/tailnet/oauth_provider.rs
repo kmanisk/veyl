@@ -15,6 +15,39 @@ pub(crate) use shared::{
     validate_port as validate_shared_port,
 };
 
+pub(crate) fn runtime_health(config: &Path, runtime: &Value) -> Value {
+    let url = runtime["public_mcp_url"].as_str().unwrap_or_default();
+    let fallback = || json!({"state":"unavailable-or-colliding","public":false,
+        "mcp":url,"provider":"tailscale"});
+    if url.ends_with("/veyl-oauth/mcp") {
+        return shared::health(config,runtime).unwrap_or_else(|_|fallback());
+    }
+    // Dedicated ingress uses a foreground lease; inspect the actual lease
+    // config and require exactly one matching route, never infer from URL.
+    let result = || -> Result<Value,String> {
+        let uri: hyper::Uri = url.parse().map_err(|_|"Invalid runtime URL")?;
+        let host = uri.host().ok_or("Missing runtime host")?;
+        let port = uri.port_u16().filter(|p|matches!(p,8443|10000)).ok_or("Invalid runtime port")?;
+        let target: SocketAddrV4 = runtime["mcp_listen"].as_str().ok_or("Missing listener")?.parse().map_err(|_|"Invalid listener")?;
+        let socket = runtime["tailscale_localapi_socket"].as_str().map(PathBuf::from).unwrap_or_else(||PathBuf::from(SOCKET));
+        if !socket.is_absolute() || !socket.symlink_metadata().is_ok_and(|m|std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
+            return Err("Runtime LocalAPI socket unavailable".into());
+        }
+        let plan = Plan{socket,origin:format!("https://{host}:{port}"),host:host.into(),port};
+        let expected = plan.config(target)?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"LocalAPI runtime unavailable")?;
+        let (state,_) = rt.block_on(local_request(&plan.socket,Method::GET,API,None,vec![]))?;
+        let mut state = state_object(state)?;
+        let ids:Vec<_> = entries(&state,"Foreground")?.filter(|(_,scope)| **scope==expected).map(|(id,_)|id.clone()).collect();
+        if ids.len()!=1 { return Err("Dedicated ingress lease not found".into()); }
+        state["Foreground"].as_object_mut().ok_or("Invalid foreground state")?.remove(&ids[0]);
+        free_port(&state,port)?;
+        Ok(json!({"state":"active","public":true,"mcp":url,"provider":"tailscale","route":"dedicated-oauth",
+            "dashboard":runtime["admin_listen"].as_str().map(|a|format!("http://{a}/dashboard"))}))
+    };
+    result().unwrap_or_else(|_|fallback())
+}
+
 const WATCH: &str = "/localapi/v0/watch-ipn-bus?mask=18";
 const STATUS: &str = "/localapi/v0/status?peers=false";
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -81,6 +114,7 @@ impl Plan {
     }
     pub fn port(&self)->u16 {self.port}
     pub fn origin(&self)->&str {&self.origin}
+    pub fn socket(&self)->&Path {&self.socket}
     fn config(&self, target:SocketAddrV4)->Result<Value,String>{
         if *target.ip()!=Ipv4Addr::LOCALHOST || target.port()==0 {return Err("Expected bound IPv4 loopback MCP listener".into());}
         let authority=format!("{}:{}",self.host,self.port);

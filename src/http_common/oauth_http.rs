@@ -4,7 +4,10 @@ use crate::platform::private_store::Store;
 use crate::{
     core::{
         credential::{decode_sha256, token_digest},
-        oauth::{ApprovedCode, AuthorizationRequest, ConnectionMode, Error, GrantStore, Tokens},
+        oauth::{
+            ApprovedCode, AuthorizationRequest, ConnectionMode, Error, GrantStore, Tokens,
+            YoloOptionalScope,
+        },
     },
     http_common::{
         bearer_text,
@@ -55,6 +58,7 @@ pub struct Identity {
     pub oauth_client: String,
     pub family: [u8; 32],
     pub mode: ConnectionMode,
+    pub optional_scopes: YoloOptionalScope,
     pub expires_at: u64,
     pub persistent: bool,
 }
@@ -96,6 +100,7 @@ fn identity(state: &State, bearer: Option<&str>) -> Option<Identity> {
         oauth_client: id.oauth_client.into(),
         family: id.family,
         mode,
+        optional_scopes: id.optional_scopes.clone(),
         expires_at,
         persistent: id.persistent,
     })
@@ -289,6 +294,74 @@ impl Server {
             return Err("Global OAuth publication requires Standard recovery".into());
         }
         Ok(reauth)
+    }
+
+    /// Reauthorize optional YOLO scopes on a live durable OAuth server while
+    /// preserving existing registrations, unrelated grants, and static clients
+    /// and never silently widening previously approved token families.
+    pub fn reauthorize_policy_scopes(
+        &self,
+        new_binding: &str,
+        max_timeshift: Option<usize>,
+        retained_roots: &BTreeMap<String, Value>,
+        publish_policy: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut state = self.shared.lock().map_err(|_| "OAuth state unavailable")?;
+        if state.durable.is_none() || !state.connection_codes || state.failed || !state.clock_valid() {
+            return Err("Durable OAuth reauthorization unavailable".into());
+        }
+        let now = Instant::now();
+        let epoch = state
+            .durable
+            .as_mut()
+            .expect("checked durable")
+            .begin("oauth_scope_rebind", now)
+            .map_err(|_| "Cannot publish OAuth scope rebind intent")?;
+        if let Err(err) = publish_policy() {
+            let state_ref = &mut *state;
+            if let Some(durable) = state_ref.durable.as_mut()
+                && durable
+                    .finish(
+                        Transition {
+                            operation: "oauth_scope_rebind",
+                            status: 409,
+                            client: None,
+                            now,
+                            epoch,
+                        },
+                        &state_ref.registry,
+                        &state_ref.grants,
+                    )
+                    .is_err()
+            {
+                state_ref.fail_storage();
+            }
+            return Err(err);
+        }
+        state.grants.clamp_optional_scopes(max_timeshift, retained_roots);
+        state.deliveries.clear();
+        let state_ref = &mut *state;
+        let finish_ok = state_ref
+            .durable
+            .as_mut()
+            .expect("checked durable")
+            .set_binding_and_finish(
+                new_binding,
+                Transition {
+                    operation: "oauth_scope_rebind",
+                    status: 200,
+                    client: None,
+                    now,
+                    epoch,
+                },
+                &state_ref.registry,
+                &state_ref.grants,
+            );
+        if finish_ok.is_err() {
+            state_ref.fail_storage();
+            return Err("Policy update requires local OAuth scope recovery".into());
+        }
+        Ok(())
     }
 
     /// Only the isolated native foreground provider may select this
@@ -1331,18 +1404,81 @@ fn consent(
         return oauth_error(Error::InvalidRequest);
     }
     let client = binding.client_id().to_owned();
-    let (path, args) = if action == "approve" {
-        (
-            "/approve",
-            json!({"request": handle, "local_client": state.local_client, "mode": selected_mode.as_str()}),
-        )
-    } else {
-        ("/deny", json!({"request":handle}))
-    };
-    let args = args.to_string();
+    if action == "approve" {
+        let optional_scopes = if selected_mode == ConnectionMode::Yolo {
+            YoloOptionalScope::from_effective_scope(effective_scope)
+        } else {
+            YoloOptionalScope::default()
+        };
+        let handle_owned = handle.to_owned();
+        return state.transaction(action, Some(client), |s, t| {
+            approve_request(s, &handle_owned, selected_mode, optional_scopes, t)
+        });
+    }
+    let args = json!({"request": handle}).to_string();
     state.transaction(action, Some(client), |s, t| {
-        operator(s, path, args.as_bytes(), t)
+        operator(s, "/deny", args.as_bytes(), t)
     })
+}
+
+fn approve_request(
+    state: &mut State,
+    handle: &str,
+    approved_mode: ConnectionMode,
+    optional_scopes: YoloOptionalScope,
+    now: Instant,
+) -> Reply {
+    state.prune_deliveries(now);
+    let Some(digest) = token_digest(handle) else {
+        return oauth_error(Error::InvalidRequest);
+    };
+    if state.deliveries.contains_key(&digest) {
+        return oauth_error(Error::InvalidGrant);
+    }
+    if state.deliveries.len() >= 128 {
+        return oauth_error(Error::Capacity);
+    }
+    let Ok(pending) = state.grants.pending(handle, now) else {
+        return oauth_error(Error::InvalidGrant);
+    };
+    let oauth_client_id = pending.binding().client_id().to_owned();
+    if state.registry.get(&oauth_client_id).is_none() {
+        return oauth_error(Error::InvalidGrant);
+    }
+    match state.grants.approve_local_connection_with_scopes(
+        handle,
+        &state.local_client,
+        approved_mode,
+        optional_scopes,
+        now,
+        state.connection_codes,
+    ) {
+        Ok(code) => {
+            state.registry.set_mode(&oauth_client_id, approved_mode);
+            if approved_mode == ConnectionMode::Standard {
+                state.grants.downgrade_oauth_client(&oauth_client_id);
+                if state.connection_codes {
+                    state.grants.invalidate_pending(&oauth_client_id);
+                }
+            }
+            if let Err(e) = state.persist() {
+                return oauth_error(e);
+            }
+            state.deliveries.insert(
+                digest,
+                Delivery {
+                    decision: Decision::Approved(code),
+                    until: now + DELIVERY_TTL,
+                },
+            );
+            audit("approved");
+            json_reply(
+                StatusCode::OK,
+                json!({"approved":true,"mode":approved_mode.as_str()}),
+            )
+        }
+        Err(e) => oauth_error(e),
+    }
 }
 
 fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
@@ -1393,12 +1529,6 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
                 && values.get("local_client").and_then(Value::as_str)
                     == Some(state.local_client.as_str()) =>
         {
-            if state.deliveries.contains_key(&digest) {
-                return oauth_error(Error::InvalidGrant);
-            }
-            if state.deliveries.len() >= 128 {
-                return oauth_error(Error::Capacity);
-            }
             let approved_mode = match values.get("mode") {
                 None => ConnectionMode::Standard,
                 Some(raw) => match raw.as_str().and_then(ConnectionMode::parse) {
@@ -1406,46 +1536,7 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
                     None => return oauth_error(Error::InvalidRequest),
                 },
             };
-            let Ok(pending) = state.grants.pending(handle, now) else {
-                return oauth_error(Error::InvalidGrant);
-            };
-            let oauth_client_id = pending.binding().client_id().to_owned();
-            if state.registry.get(&oauth_client_id).is_none() {
-                return oauth_error(Error::InvalidGrant);
-            }
-            match state.grants.approve_local_connection(
-                handle,
-                &state.local_client,
-                approved_mode,
-                now,
-                state.connection_codes,
-            ) {
-                Ok(code) => {
-                    state.registry.set_mode(&oauth_client_id, approved_mode);
-                    if approved_mode == ConnectionMode::Standard {
-                        state.grants.downgrade_oauth_client(&oauth_client_id);
-                        if state.connection_codes {
-                            state.grants.invalidate_pending(&oauth_client_id);
-                        }
-                    }
-                    if let Err(e) = state.persist() {
-                        return oauth_error(e);
-                    }
-                    state.deliveries.insert(
-                        digest,
-                        Delivery {
-                            decision: Decision::Approved(code),
-                            until: now + DELIVERY_TTL,
-                        },
-                    );
-                    audit("approved");
-                    json_reply(
-                        StatusCode::OK,
-                        json!({"approved":true,"mode":approved_mode.as_str()}),
-                    )
-                }
-                Err(e) => oauth_error(e),
-            }
+            approve_request(state, handle, approved_mode, YoloOptionalScope::default(), now)
         }
         "/deny" if values.len() == 1 => {
             if state.deliveries.contains_key(&digest) {
@@ -1855,6 +1946,36 @@ pub fn rebind_migrated_state(
     new_binding: &str,
 ) -> Result<String, String> {
     durable::rebind_migrated_state(source_dir, dest_dir, local, expected_old_bindings, new_binding)
+}
+
+pub fn rebind_stopped_scopes(
+    dir: &Path,
+    local: &str,
+    old_binding: &str,
+    new_binding: &str,
+    max_timeshift: Option<usize>,
+    retained_roots: &BTreeMap<String, Value>,
+    publish_policy: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    durable::rebind_stopped_scopes(
+        dir,
+        local,
+        old_binding,
+        new_binding,
+        max_timeshift,
+        retained_roots,
+        publish_policy,
+    )
+}
+
+pub fn recover_stopped_scope_rebind(
+    dir: &Path,
+    local: &str,
+    current_binding: &str,
+    max_timeshift: Option<usize>,
+    retained_roots: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    durable::recover_stopped_scope_rebind(dir, local, current_binding, max_timeshift, retained_roots)
 }
 
 pub fn lock_empty_issuer(dir:&Path,origin:&str,binding:&str)->Result<Store,String>{

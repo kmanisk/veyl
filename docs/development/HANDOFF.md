@@ -1,5 +1,57 @@
 # Gateway Milestone 1 — Working Handoff
 
+## 2026-11-29 — Final 0.9 beta UI candidate
+
+Visual direction accepted; removed Local gateway header subtitle. Guarded build and exact ELF focused acceptance passed. Candidate `../release-ui-approved/veyl` SHA-256 `0b3b21de8f00a4771b91c1bf5db5b04a33b19d3ff3a77fbe805400d2fb4c5a62`. See STATUS and `../VERIFICATION-ui-approved.json`. Await explicit exact-candidate approval, then perform release preflight, native update with rollback, live verification and authorized promotion/publication. Do not modify BridgeDev or broaden scopes.
+
+## 2026-11-29 — Refined operator UI preview
+
+Open http://localhost:7333/dashboard (read-only synthetic preview). The latest design is source-only; do not mistake the previous compiled binary for this revision. See STATUS. Original v1 files and manifest are retained at `../ui-v1-snapshot`. Next: operator visual feedback; once accepted, guarded release build, full embedded browser regression and new exact-candidate receipt before any installation. Preserve BridgeDev.
+
+## 2026-11-29 — 0.9 dashboard/marketplace successor
+
+Test the read-only source preview: `python3 -B tests/dashboard_preview.py --port 7333` and open http://localhost:7333/dashboard. Exact compiled candidate is `../release-marketplace-scoped/veyl` (SHA-256 `d4517e61db3e6959ee4e582c50cc455af9038800a3a5d650067ac6b8496c2008`). See STATUS and `../VERIFICATION.json` for tests, pending gates and source identity. New provider entries are not automatic grants or installed dependencies. The first new verified recipe is Sequential Thinking; remaining runtime reviews, especially Playwright/ast-grep, need dedicated isolation and integration checks. Keep BridgeDev and production unchanged until exact operator acceptance.
+
+## 2026-11-29 — 0.9.0-beta ready for isolated operator evaluation
+
+See STATUS for exact binary, passing tests, and unresolved root-controller/model-provider gates. Pending operator approval: install the final candidate using the native updater; verify live TUI/service, OAuth clients, existing grants, and optional metadata reauthorization. Publish only the exact approved version; reserve stable 0.9.0 for hands-on acceptance. BridgeDev must remain untouched.
+
+## 2026-11-29 — parity-final installed locally
+
+Exact ELF `a8d57a263e9cfa76e5c2531f8ffbf8fcd2c5207b59eba8d83bc85e187b760b3d` installed and live verified. Receipt `../PARITY_FINAL_DEPLOYMENT_RECEIPT.json`; see STATUS. Next: operator explicitly selects TimeShift retention and provider workspace, configures with `--reauthorize`, pairs fresh ChatGPT plugin, verifies real tool discovery and reversible edit/rewind. Keep current OAuth registration until new connection verified. Do not alter BridgeDev. Local-only approval; no public release or version change.
+
+### Pre-install AGY candidate report
+
+Exact verified candidate executable: `~/.local/share/veyl-development/candidates/parity-workflow/release-parity-final/veyl` (`veyl 0.8.1-beta`, SHA-256 `a8d57a263e9cfa76e5c2531f8ffbf8fcd2c5207b59eba8d83bc85e187b760b3d`; source manifest `../SOURCE_SHA256SUMS-parity-final`). See `STATUS.md` and `docs/PARITY.md` for verified checks, `tests/oauth_scope_reauthorize.py` results, and exact parity scope. Deployed production (`eba483d1...`, PID 518405), `~/.local/state/veyl`, and BridgeDev (`PID 288570`) remain untouched pending explicit operator approval to upgrade via the native updater and perform the guided OAuth scope reauthorization and plugin switchover.
+
+## 2026-11-29 — scoped OAuth parity candidate deployed locally
+
+Approved exact ELF `eba483d137f15ff9988aa73c9986c81fb72084442be07579b15c0599f3cb246b` installed and verified. See STATUS and `../LOCAL_DEPLOYMENT_RECEIPT.json`. Existing permissions preserved. Do not retire BridgeDev until remaining scope reauthorization, connector schema refresh and independent migration acceptance are complete. No publication or version bump.
+
+### Pre-install checkpoint
+
+Exact pending ELF `~/.local/share/veyl-development/candidates/parity-workflow/release-scoped/veyl` SHA-256 `eba483d137f15ff9988aa73c9986c81fb72084442be07579b15c0599f3cb246b`. Tests and limitations in STATUS and `../VERIFICATION.json`. Current installed updater-fix remains in production. No automatic new grants. After exact approval, use native absolute-bundle updater and repeat live OAuth/static/provider checks; do not retire BridgeDev until independent acceptance and existing-pair scope reauthorization workflow are verified.
+
+
+## 2026-11-29 — locally deployed updater checkpoint
+
+Exact updater-fix ELF `d147da3176d1bc8450eff2089c430280be32852daf511238ba89971dc33f6629` installed with native updater and live verified; see STATUS and `../LOCAL_DEPLOYMENT_RECEIPT.json`. User approved local installation only. No canonical main promotion, version change or publication. Remaining work: scoped OAuth upstream workspace grants and release synchronization when authorized.
+
+### Pre-install verified updater checkpoint
+
+Pending exact acceptance: `~/.local/share/veyl-development/candidates/updater-fix/release-verified/veyl` (SHA-256 `d147da3176d1bc8450eff2089c430280be32852daf511238ba89971dc33f6629`). Unified and legacy updater real isolated lifecycle, rollback, and focused authorization/client/monitor regressions green; see STATUS. Do not install earlier `release/veyl` (failed readiness test). Current production unchanged. Exact operator approval, release version decision and post-install OAuth/Tailscale verification remain required. Upstream workspace delegation remains a separate security-sensitive checkpoint.
+
+
+## 2026-11-29 — client lifecycle checkpoint
+
+Pending tested candidate: `~/.local/share/veyl-development/candidates/client-lifecycle/source`; release ELF at sibling `release/veyl`, SHA-256 `048e7427c57e32ff51a21a287c9683d941baa7948769a761f5770f36ec51b5f0`. Production still runs prior one-line mode build; disabled legacy static ChatGPT was removed separately using this candidate's checked local command, without touching OAuth or restarting. See STATUS for exact checks. Preview the candidate help or dashboard with `tests/dashboard_preview.py`; browser tests exercised real disposable backend. Await explicit exact-candidate acceptance before install, publication or version bump. Fix the unified-service updater lifecycle in a separate security-reviewed checkpoint.
+
+
+## 2026-11-29 — one-line mode candidate
+
+The verified published r8 is installed and active; the one-line output fix is staged separately under `~/.local/share/veyl-development/candidates/mode-one-line/release/veyl` (SHA-256 `3eae5c6ff51721c816abfcef4a26849e17fe3f6ecc73868fbb54ac6b32387b4e`). Running this exact candidate with `mode` against the current registry printed `Yolo`; `mode list` remains detailed. Guarded release build, registry (2), authorization (9) and onboarding (6) passed. Do not promote the new candidate until the operator approves it. Do not overwrite the immutable v0.8.1-beta GitHub artifact or bump version without explicit instruction. The native updater's legacy unit detection remains defective on an active unified service; see STATUS and the retained r8 installation receipt before any future upgrade.
+
+
 ## 2026-11-29 — connect-r8-authorization verified handoff (ready for BridgeDev independent verification)
 
 Candidate source at `~/.local/share/veyl-development/candidates/connect-r8-authorization/source` (`0.8.1-beta`) is built, verified, and staged for ChatGPT/BridgeDev independent verification. Production (`0.8.1-beta` `connect-r3` in `veyl.service`), canonical `~/Projects/veyl`, `R7_BASELINE_SHA256SUMS`, original r7 evidence, external `bridge-*.py` harnesses, and locked lab pins are untouched.

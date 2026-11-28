@@ -16,7 +16,7 @@ use std::{
     io::{Read, stdin},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use sha2::{Digest, Sha256};
 
@@ -35,7 +35,7 @@ pub(super) struct Native {
     pub(super) bounded_workspace: bool,
     verifier: Option<[u8; 32]>,
     root: PathBuf,
-    durable_policy: Option<[u8; 32]>,
+    durable_policy: Option<Arc<Mutex<[u8; 32]>>>,
     durable_root: Option<(u64, u64)>,
     pub durable_state_dir: Option<PathBuf>,
 }
@@ -113,6 +113,9 @@ fn unified_oauth_tools(settings: &Configuration, scope: Scope, yolo: bool) -> (s
         }
         set
     };
+    if yolo && settings.oauth.as_ref().is_some_and(|o| o.yolo_timeshift_retention_count.is_some()) {
+        tools.extend([Tool::Rewind, Tool::RewindRestore, Tool::RewindClear]);
+    }
     if !yolo && !skills {
         tools.retain(|t| !matches!(t, Tool::SkillsList | Tool::SkillsRead));
     }
@@ -347,13 +350,13 @@ impl Native {
                         .map(|tool| tool.name())
                         .collect()
                 } else {
-                    Tool::ALL
-                        .into_iter()
-                        .filter(|tool| tool.in_yolo_preset(jobs, skills))
-                        .map(|tool| tool.name())
-                        .collect()
+                    unified_oauth_tools(settings, scope_struct, true).0.into_iter().map(|tool| tool.name()).collect()
                 };
                 yolo_tools.sort_unstable();
+                let workspace_grants = settings.oauth.as_ref().and_then(|o| o.yolo_workspace_roots.as_ref())
+                    .and_then(|raw| settings.upstreams.native_oauth_grants(Some(raw)).ok())
+                    .map(|grants| grants.workspace_metadata());
+                let timeshift = settings.oauth.as_ref().and_then(|o| o.yolo_timeshift_retention_count);
                 Some(serde_json::json!({
                     "root": self.root,
                     "mode": "yolo",
@@ -361,6 +364,8 @@ impl Native {
                     "native_host_access": true,
                     "network_enabled": true,
                     "tools": yolo_tools,
+                    "upstream_workspace_roots": workspace_grants,
+                    "timeshift_retention_count": timeshift,
                     "warning": "Commands run as the Veyl user and can access Veyl state and other data available to that user."
                 }))
             })
@@ -523,7 +528,7 @@ impl Native {
             bounded_workspace,
             verifier: Some(client.credential_digest()),
             root: client.root.clone(),
-            durable_policy,
+            durable_policy: durable_policy.map(|digest| Arc::new(Mutex::new(digest))),
             durable_root,
             durable_state_dir,
         })
@@ -600,17 +605,27 @@ impl Native {
             bounded_workspace: false,
             verifier: None,
             root: workspace.clone(),
-            durable_policy: Some(settings.oauth_binding_digest),
+            durable_policy: Some(Arc::new(Mutex::new(settings.oauth_binding_digest))),
             durable_root: Some(root_identity),
             durable_state_dir: Some(canonical),
         })
+    }
+
+    pub fn set_durable_policy(&self, digest: [u8; 32]) {
+        if let Some(lock) = &self.durable_policy {
+            *lock.lock().expect("policy digest") = digest;
+        }
     }
 
     pub fn unified_ready(&self, settings: &Configuration) -> bool {
         if !self.unified {
             return false;
         }
-        if self.durable_policy.is_some_and(|digest| digest != settings.oauth_binding_digest) {
+        if self
+            .durable_policy
+            .as_ref()
+            .is_some_and(|digest| *digest.lock().expect("policy digest") != settings.oauth_binding_digest)
+        {
             return false;
         }
         if let Some(expected) = self.durable_root {
@@ -634,7 +649,14 @@ impl Native {
         if self.unified {
             return None;
         }
-        if settings.tailnet.is_some() || self.durable_policy.is_some_and(|digest| digest!=settings.digest) { return None; }
+        if settings.tailnet.is_some()
+            || self
+                .durable_policy
+                .as_ref()
+                .is_some_and(|digest| *digest.lock().expect("policy digest") != settings.digest)
+        {
+            return None;
+        }
         if self.bounded_workspace && mcp_gateway::security::linux_fs::bounded_oauth_workspace(&self.root).is_err() { return None; }
         if let Some(expected) = self.durable_root {
             let metadata = std::fs::symlink_metadata(&self.root).ok()?;
@@ -688,15 +710,62 @@ impl Native {
                 |(_, profiles)| profiles.has_oauth_interactive(),
             ),
         };
-        let (tools, actions) = unified_oauth_tools(settings, scope, yolo);
+        let (mut tools, mut actions) = unified_oauth_tools(settings, scope, yolo);
+        let approved_timeshift = if yolo {
+            identity
+                .optional_scopes
+                .timeshift_retention_count
+                .zip(settings.oauth.as_ref().and_then(|o| o.yolo_timeshift_retention_count))
+                .map(|(approved, configured)| approved.min(configured))
+        } else {
+            None
+        };
+        if approved_timeshift.is_none() {
+            tools.retain(|t| !t.is_rewind());
+            actions = vec![Action::ListTools];
+            for tool in &tools {
+                let action = tool.action();
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
+            }
+        }
+        let approved_workspace_roots = if yolo {
+            settings
+                .oauth
+                .as_ref()
+                .and_then(|o| o.yolo_workspace_roots.as_ref())
+                .and_then(|raw| raw.as_object())
+                .and_then(|map| {
+                    let full = serde_json::Value::Object(map.clone());
+                    let grants = settings.upstreams.native_oauth_grants(Some(&full)).ok()?;
+                    let meta = grants.workspace_metadata();
+                    let filtered: serde_json::Map<String, serde_json::Value> = map
+                        .iter()
+                        .filter(|(id, _)| {
+                            meta.get(id.as_str()).is_some()
+                                && identity.optional_scopes.workspace_roots.get(id.as_str())
+                                    == meta.get(id.as_str())
+                        })
+                        .map(|(id, value)| (id.clone(), value.clone()))
+                        .collect();
+                    (!filtered.is_empty()).then_some(serde_json::Value::Object(filtered))
+                })
+        } else {
+            None
+        };
         let expires_at = identity.expires_at.max(now.saturating_add(1));
         Client::from_unified_oauth(
             self.server.local_client().to_owned(),
             self.root.clone(),
             actions,
             tools,
-            yolo,
-            expires_at,
+            super::admission::UnifiedOAuthGrant {
+                yolo,
+                expires_at,
+                approved_timeshift,
+                approved_workspace_roots: approved_workspace_roots.as_ref(),
+            },
             settings,
         )
     }

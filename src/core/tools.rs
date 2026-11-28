@@ -760,16 +760,27 @@ impl Tool {
             }),
             Self::EditFile => json!({
                 "name": "edit_file",
-                "description": "Apply exact string replacement to a file without requiring precomputed SHA-256",
+                "description": "Apply a single exact replacement or 1–64 sequential exact edits atomically to one file. Batch targets must be unique unless replace_all is true. Optional SHA-256 guard and dry_run preview of resulting checksum.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Relative file path"},
-                        "target": {"type": "string", "description": "Exact text to find and replace", "minLength": 1},
-                        "replacement": {"type": "string", "description": "New replacement text"},
-                        "replace_all": {"type": "boolean", "default": false}
+                        "path": {"type": "string", "description": "File path within current scope"},
+                        "target": {"type": "string", "minLength": 1},
+                        "replacement": {"type": "string"},
+                        "replace_all": {"type": "boolean", "default": false},
+                        "edits": {"type":"array","minItems":1,"maxItems":64,"items":{
+                            "type":"object","properties":{
+                                "old_text":{"type":"string","minLength":1},
+                                "new_text":{"type":"string"},
+                                "replace_all":{"type":"boolean","default":false}
+                            },"required":["old_text","new_text"],"additionalProperties":false
+                        }},
+                        "expected_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+                        "dry_run":{"type":"boolean","default":false}
                     },
-                    "required": ["path", "target", "replacement"],
+                    "required": ["path"],
+                    "oneOf":[{"required":["target","replacement"],"not":{"required":["edits"]}},
+                             {"required":["edits"],"not":{"anyOf":[{"required":["target"]},{"required":["replacement"]},{"required":["replace_all"]}]}}],
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true }

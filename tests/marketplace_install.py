@@ -161,7 +161,11 @@ class MarketplaceInstallerTests(unittest.TestCase):
         bad_origin = dict(self.headers, Origin="http://evil.example")
         self.assertEqual(self.f.request(self.f.admin, "POST", "/api/dashboard/marketplace/install", {"id": "rea", "confirm": True}, **bad_origin)[0], 403)
         # Disallow non-loopback HTTP & localhost hostname
-        for bad_url in ("http://example.com/evil.tgz", "http://localhost:8080/evil.tgz"):
+        for bad_url in ("http://example.com/evil.tgz", "http://localhost:8080/evil.tgz",
+                        "https://registry.npmjs.org@evil.example/pkg.tgz",
+                        "https://user@registry.npmjs.org/pkg.tgz",
+                        "https://evil.example/@scope/pkg.tgz",
+                        "https://registry.npmjs.org/@scope@evil.example/pkg.tgz"):
             st, _, body = self.f.request(
                 self.f.admin,
                 "POST",
@@ -172,6 +176,8 @@ class MarketplaceInstallerTests(unittest.TestCase):
             self.assertEqual(st, 200, body)
             op = self.wait_op(json.loads(body)["op_id"])
             self.assertEqual(op["phase"], "failed", op)
+            if "@" in bad_url:
+                self.assertEqual(op["error"], "Invalid artifact URL", op)
 
     def test_malicious_archives_hooks_integrity_rollback_and_cancellation(self):
         files: dict[str, bytes] = {}
@@ -500,6 +506,38 @@ class MarketplaceInstallerTests(unittest.TestCase):
         )
         self.assertEqual(st_cfg, 200, cb)
         self.assertEqual(json.loads(cb)["probe"]["health"], "ready")
+
+    def test_real_sequential_thinking_reviewed_recipe(self):
+        provider = "sequential-thinking"
+        tool = "sequentialthinking"
+        st, _, body = self.f.request(self.f.admin, "POST", "/api/dashboard/marketplace/install",
+            {"id":provider,"confirm":True}, **self.headers)
+        self.assertEqual(st, 200, body)
+        result = self.wait_op(json.loads(body)["op_id"], timeout=120)
+        self.assertEqual(result["phase"], "ready", result)
+        # YOLO intentionally discovers enabled upstreams. A Standard client
+        # without the explicit provider grant must remain denied.
+        qualified = provider + "__" + tool
+        primary = self.f.connect()
+        _, listing = self.f.rpc("tools/list", primary)
+        self.assertIn(qualified, [t["name"] for t in listing["result"]["tools"]])
+        session = self.f.connect(pf.OTHER_TOKEN)
+        _, listing = self.f.rpc("tools/list", session, pf.OTHER_TOKEN)
+        self.assertNotIn(qualified, [t["name"] for t in listing["result"]["tools"]])
+        denied = self.f.call(qualified, {}, session, pf.OTHER_TOKEN)
+        self.assertTrue(denied.get("isError"), denied)
+        st, _, body = self.f.request(self.f.admin, "POST", "/api/dashboard/clients/grants",
+            {"client":"secondary","allowed_server_tools":{provider:[tool]},"confirm":True}, **self.headers)
+        self.assertEqual(st, 200, body)
+        session = self.f.connect(pf.OTHER_TOKEN)
+        _, listing = self.f.rpc("tools/list", session, pf.OTHER_TOKEN)
+        schema = next(t for t in listing["result"]["tools"] if t["name"] == qualified)
+        self.assertIn("thought", schema["inputSchema"]["properties"])
+        result = self.f.call(qualified, {"thought":"Disposable Veyl installation test.",
+            "thoughtNumber":1,"totalThoughts":1,"nextThoughtNeeded":False}, session, pf.OTHER_TOKEN)
+        self.assertFalse(result.get("isError",False),result)
+        self.assertIn("thoughtNumber", json.dumps(result), result)
+        print("REAL_SEQUENTIAL_THINKING_GRANT_AND_CALL_PASS")
 
     def test_browser_marketplace_ui_and_live_preview_reload(self):
         import shutil

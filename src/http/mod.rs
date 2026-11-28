@@ -153,6 +153,43 @@ async fn handle_control_stream(
             Err(_) => (503, serde_json::json!({"error": "Global decision worker unavailable"})),
         };
         format!("{}\n", serde_json::json!({"status": status, "body": body}))
+    } else if parsed["action"] == "oauth_scope_reauthorize" {
+        let snapshot = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if parsed["confirm"] != true
+                || parsed["config"].as_str().map(std::path::Path::new) != Some(snapshot.policy.path())
+            {
+                return Err("OAuth scope reauthorization does not match the running policy".to_owned());
+            }
+            let expected_sha = parsed["expected_policy_sha256"]
+                .as_str()
+                .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| "Missing or invalid policy digest precondition".to_owned())?
+                .to_owned();
+            let raw_params = parsed["params"]
+                .as_array()
+                .ok_or_else(|| "Invalid OAuth scope parameters".to_owned())?;
+            let params: Vec<String> = raw_params
+                .iter()
+                .map(|value| value.as_str().map(ToOwned::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| "Invalid OAuth scope parameters".to_owned())?;
+            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+            snapshot.reauthorize_oauth_scopes(&param_refs, &expected_sha)
+        })
+        .await;
+        let (status, body) = match result {
+            Ok(Ok(())) => (
+                200,
+                serde_json::json!({
+                    "status": "reauthorized_requires_connect",
+                    "reauthorization_required": true
+                }),
+            ),
+            Ok(Err(error)) => (409, serde_json::json!({"error": error})),
+            Err(_) => (503, serde_json::json!({"error": "OAuth scope worker unavailable"})),
+        };
+        format!("{}\n", serde_json::json!({"status": status, "body": body}))
     } else if let Some(oauth) = &state.oauth {
         let payload = trimmed.as_bytes().to_vec();
         let state_ref = state.clone();
@@ -306,6 +343,104 @@ impl State {
             };
             oauth.server.apply_global_mode(target, recovering)
         })
+    }
+
+    fn reauthorize_oauth_scopes(&self, params: &[&str], expected_sha: &str) -> Result<(), String> {
+        let Some(oauth) = self.oauth.as_ref().filter(|oauth| oauth.unified) else {
+            return Err("Unified OAuth runtime unavailable".into());
+        };
+        let policy = operator::PolicyFile::lock(self.policy.path(), true)?;
+        if policy.pending_client()?.is_some() {
+            return Err("Resolve the interrupted policy transaction first".into());
+        }
+        let bytes = policy.bytes()?;
+        if operator::policy_sha256(&bytes) != expected_sha {
+            return Err("Policy changed before reauthorization was applied; retry".into());
+        }
+        let settings = admission::parse_clients(self.policy.path(), &bytes)?;
+        operator::verify_approvals(&settings)?;
+        if !oauth.unified_ready(&settings) {
+            return Err("Running OAuth state differs from policy; restart required".into());
+        }
+        let configured = settings
+            .oauth
+            .as_ref()
+            .filter(|o| o.enabled)
+            .ok_or("Configure unified OAuth first")?;
+        if configured.state_dir.canonicalize().ok().as_ref() != oauth.durable_state_dir.as_ref()
+            || oauth.server.local_client() != configured.local_client.as_str()
+        {
+            return Err("Running OAuth state differs from policy; restart required".into());
+        }
+        let crate::upstream::admin::PreparedOAuthScopeUpdate {
+            candidate,
+            next,
+            max_timeshift,
+            retained_roots,
+        } = crate::upstream::admin::prepare_oauth_scope_update(
+            self.policy.path(),
+            &bytes,
+            &settings,
+            params,
+        )?;
+        let (new_binding, _) = oauth::unified_state_binding(&next, self.policy.path())?;
+        let ledger = settings
+            .audit_log
+            .as_deref()
+            .ok_or("OAuth scope edits require audit logging")?;
+        let audit = mcp_gateway::security::audit::AuditSink::open_with_limits(
+            ledger,
+            settings.audit_limits,
+        )
+        .map_err(|_| "Audit unavailable")?;
+        let now = unix_seconds();
+        audit
+            .record_runtime_mode(
+                "local_operator",
+                params[0],
+                next.default_mode.as_str(),
+                AuditPhase::Intent,
+                now,
+            )
+            .map_err(|_| "Cannot persist OAuth scope intent")?;
+        policy
+            .begin(crate::upstream::admin::OAUTH_SCOPE_REBIND_MARKER)
+            .map_err(|_| "Cannot persist OAuth scope marker")?;
+        let publish_result = oauth.server.reauthorize_policy_scopes(
+            &new_binding,
+            max_timeshift,
+            &retained_roots,
+            || {
+                policy
+                    .replace(&candidate)
+                    .map_err(|_| "Cannot publish OAuth scope policy".to_owned())
+            },
+        );
+        if let Err(err) = publish_result {
+            let _ = audit.record_runtime_mode(
+                "local_operator",
+                params[0],
+                next.default_mode.as_str(),
+                AuditPhase::Uncertain,
+                now,
+            );
+            return Err(err);
+        }
+        audit
+            .record_runtime_mode(
+                "local_operator",
+                params[0],
+                next.default_mode.as_str(),
+                AuditPhase::Success,
+                now,
+            )
+            .map_err(|_| "Cannot record durable OAuth scope reauthorization")?;
+        policy
+            .finish()
+            .map_err(|_| "Cannot confirm OAuth scope reauthorization")?;
+        self.policy.accept_reauthorized_oauth_scopes(&policy)?;
+        oauth.set_durable_policy(next.oauth_binding_digest);
+        Ok(())
     }
 }
 
@@ -626,7 +761,7 @@ fn run_loop(
     #[cfg(target_os = "linux")]
     if !diagnostic_only {
         operator::verify_approvals(&config)?;
-        mutations.recover(&config.clients)?;
+        mutations.recover(&config.clients, config.workspace.as_deref())?;
     }
     #[cfg(target_os = "linux")]
     let jobs = config
@@ -751,6 +886,8 @@ fn run_loop(
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let tailscale_localapi_socket = funnel.as_ref().map(|plan| plan.socket().to_path_buf());
         let mut lease=if let Some(plan)=funnel {
             let std::net::SocketAddr::V4(target)=actual else {return Err("Expected IPv4 loopback".into());};
             if !state.mutations.record_runtime_mode("local_operator","oauth_funnel_up","standard",AuditPhase::Intent){
@@ -838,6 +975,7 @@ fn run_loop(
                 "mcp_listen": actual.to_string(),
                 "admin_listen": state.admin.as_ref().map(|a| a.addr.to_string()),
                 "tunnel_provider": tunnel_provider,
+                "tailscale_localapi_socket": tailscale_localapi_socket,
                 "public_mcp_url": public_mcp_url,
                 "issuer": issuer,
                 "started_unix_seconds": unix_seconds(),
@@ -1797,10 +1935,17 @@ fn dispatch_tools(
             // catalog. Discovery does not grant execution authority.
             let stable = oauth_identity.is_some_and(|id| id.persistent)
                 && state.oauth.as_ref().is_some_and(|o| o.unified);
+            let timeshift_authorized = oauth_identity
+                .is_some_and(|id| id.optional_scopes.timeshift_retention_count.is_some())
+                && settings
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|o| o.yolo_timeshift_retention_count.is_some());
             let mut tools: Vec<_> = Tool::ALL
                 .into_iter()
                 .filter(|tool| if stable {
                     tool.in_yolo_preset(settings.jobs.is_some(), settings.skills.is_some())
+                        || (tool.is_rewind() && timeshift_authorized)
                 } else {
                     permit_tool(*tool, client, state, settings, audited, now, oauth_identity.is_some()).is_ok()
                 })
@@ -2454,6 +2599,10 @@ fn privileged_tool(
                 _ => tool_text(true, "Jobs unavailable"),
             }
         }
+    } else if let Some(result) = oauth_owner.and_then(|owner|
+        oauth_timeshift_file(state, settings, client, owner, tool, args, now)
+    ) {
+        result
     } else {
         client_file_tool(state, settings, client, tool, args, now).unwrap_or_else(|| {
             tool_text(true, "Operation unavailable or outside an approved scope")
@@ -2475,6 +2624,49 @@ fn privileged_tool(
         );
     }
     result
+}
+
+/// Explicitly enabled OAuth TimeShift covers only native text mutations in the
+/// configured OAuth workspace. Use the grant-family owner, never the shared
+/// OAuth backing client identifier. Outside-workspace YOLO writes remain
+/// unchanged and untracked; rewind never falls back to broad native access.
+#[cfg(target_os = "linux")]
+fn oauth_timeshift_file(
+    state: &State, settings: &Configuration, client: &Client, owner: &str,
+    tool: Tool, args: Option<&Value>, now: u64,
+) -> Option<Value> {
+    let limit = oauth_timeshift_limit(client, settings)?;
+    if !matches!(tool, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile) && !tool.is_rewind() {
+        return None;
+    }
+    let deny = || Some(tool_text(true, "TimeShift requires the approved OAuth workspace"));
+    let Some(map) = args.and_then(Value::as_object) else { return deny(); };
+    let Some(path) = map.get("path").and_then(Value::as_str) else { return deny(); };
+    let absolute = client.root.join(path);
+    let Ok(relative) = absolute.strip_prefix(&client.root) else {
+        return if tool.is_rewind() { deny() } else { None };
+    };
+    if relative.as_os_str().is_empty()
+        || path.split('/').any(|p| p == "." || p == "..")
+        || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        || settings.validate_oauth_timeshift_scope(state.policy.path()).is_err()
+    {
+        return deny();
+    }
+    let Some(relative) = relative.to_str() else { return deny(); };
+    let Some(root) = client.mutation_root.as_ref().and_then(|r| r.strict_alias_scope().ok()) else { return deny(); };
+    let mut map = map.clone();
+    map.insert("path".into(), relative.into());
+    Some(state.mutations.call(tool, Some(&Value::Object(map)), &root, owner, now, (client.mode, Some(limit))))
+}
+
+#[cfg(target_os = "linux")]
+fn oauth_timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
+    if client.mode == ExecutionMode::Yolo && settings.managed
+        && client.tools.contains(&Tool::Rewind)
+        && client.tools.contains(&Tool::ReadFile) {
+        client.oauth_timeshift_retention
+    } else { None }
 }
 
 #[cfg(target_os = "linux")]
@@ -2617,7 +2809,9 @@ fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configu
     }
     if tool.is_rewind() {
         #[cfg(target_os = "linux")]
-        return timeshift_limit(client, settings).is_some()
+        return (timeshift_limit(client, settings).is_some()
+            || is_oauth && state.oauth.as_ref().is_some_and(|o| o.unified)
+                && oauth_timeshift_limit(client, settings).is_some())
             && state.mutations.available()
             && (tool == Tool::Rewind || client.tools.contains(&Tool::WriteFile));
         #[cfg(not(target_os = "linux"))]
