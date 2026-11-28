@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mcp_gateway::security::audit::AuditSink;
+use mcp_gateway::security::audit::{AuditPhase, AuditSink};
 use serde_json::Value;
 
 use crate::http::admission::{Configuration, parse_clients, parse_document};
@@ -227,17 +227,83 @@ pub(super) fn apply(path: &Path, id: &str, operation: Operation) -> Result<(), S
     commit(&policy, &document, &settings, id, false, state_event, &changes)
 }
 
-/// Persistently update `default_mode` and apply `mode` to every enabled static
-/// client in `path`. Disabled clients never regain access or become YOLO. Zero
-/// static clients succeeds cleanly while recording the audited default transition.
+const GLOBAL: &str = "@global-authorization";
+
+pub(super) fn global_recovery_pending(path: &Path) -> Result<bool, String> {
+    Ok(PolicyFile::lock(path, false)?
+        .pending_client()?
+        .is_some_and(|marker| marker == GLOBAL || marker.starts_with("@global-authorization:")))
+}
+
+fn last_interrupted_global_generation(audit_path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(audit_path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| {
+            let val = serde_json::from_str::<serde_json::Value>(&line).ok()?;
+            (val["tool"] == "global_authorization" && val["phase"] == "intent")
+                .then(|| val["policy_revision"].as_str().map(ToOwned::to_owned))
+                .flatten()
+        })
+        .last()
+}
+
 pub(crate) fn set_default_and_apply_all(path: &Path, mode: Mode) -> Result<(), String> {
+    apply_global(path, mode, false, None, &|settings, target, recovering| {
+        super::update_stopped_oauth(path, settings, target, recovering)
+    }).map(|_| ())
+}
+
+/// The policy lock is outermost. The callback may access the local OAuth
+/// store, but must never call the control socket or reacquire the policy lock.
+pub(crate) fn apply_global(
+    path: &Path,
+    mode: Mode,
+    recover_only: bool,
+    precondition: Option<(Option<&str>, &str)>,
+    update_oauth: &dyn Fn(&Configuration, Mode, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
     require_operator()?;
     let policy = PolicyFile::lock(path, true)?;
+    let pending = policy.pending_client()?;
+    let interrupted_from_marker = pending
+        .as_deref()
+        .and_then(|marker| marker.strip_prefix("@global-authorization:"))
+        .map(ToOwned::to_owned);
+    let recovering = pending.as_deref() == Some(GLOBAL) || interrupted_from_marker.is_some();
+    if recover_only && !recovering {
+        return Ok(false);
+    }
+    if recovering && mode != Mode::Standard {
+        return Err("Interrupted global authorization requires Standard recovery".into());
+    }
     let bytes = policy.bytes()?;
+    if !recovering
+        && let Some((expected_generation, expected_sha)) = precondition
+    {
+        let current_generation = policy.authorization_generation()?;
+        let current_sha = crate::http::operator::policy_sha256(&bytes);
+        if current_generation.as_deref() != expected_generation || current_sha != expected_sha {
+            return Err("Stale global authorization decision; inspect current mode and retry".into());
+        }
+    }
     let mut document = parse_document(&bytes)?;
     let settings = parse_clients(path, &bytes)?;
-    let pending = policy.pending_client()?;
-    let recovery = mode == Mode::Standard && matches!(pending.as_deref(), Some(BULK | MIGRATION));
+    let interrupted_generation = interrupted_from_marker.or_else(|| {
+        recovering
+            .then(|| {
+                settings
+                    .audit_log
+                    .as_deref()
+                    .and_then(last_interrupted_global_generation)
+                    .or_else(|| policy.authorization_generation().ok().flatten())
+            })
+            .flatten()
+    });
+    let recovery = recovering || mode == Mode::Standard
+        && matches!(pending.as_deref(), Some(BULK | MIGRATION));
     if pending.is_some() && !recovery {
         return Err("Interrupted policy update requires a local Standard reset".into());
     }
@@ -259,6 +325,7 @@ pub(crate) fn set_default_and_apply_all(path: &Path, mode: Mode) -> Result<(), S
         "standard"
     };
     document["default_mode"] = mode_str.into();
+    let generation = revision().map_err(|_| "Cannot allocate authorization generation")?;
     for (entry, client) in document["clients"]
         .as_array_mut()
         .ok_or("Invalid clients")?
@@ -269,32 +336,56 @@ pub(crate) fn set_default_and_apply_all(path: &Path, mode: Mode) -> Result<(), S
             changes.push(select(entry, client, mode)?);
         }
     }
-    commit(
-        &policy,
-        &document,
-        &settings,
-        pending.as_deref().unwrap_or(BULK),
-        migrated,
-        Some(("local_operator", "default_mode", mode_str)),
-        &changes,
-    )
-}
-
-/// Set the local preference for future OAuth approvals without changing grants.
-pub(crate) fn set_default(path: &Path, mode: Mode) -> Result<(), String> {
-    require_operator()?;
-    let policy = PolicyFile::lock(path, true)?;
-    let bytes = policy.bytes()?;
-    let mut document = parse_document(&bytes)?;
-    if document["policy_version"] != 4 || policy.pending_client()?.is_some() {
-        return Err("Finish local policy migration or recovery first".into());
+    let mut candidate = serde_json::to_vec_pretty(&document).map_err(|_| "Cannot encode policy")?;
+    candidate.push(b'\n');
+    if candidate.len() > 65_536 {
+        return Err("Credential configuration exceeds size limit".into());
     }
-    let settings = parse_clients(path, &bytes)?;
-    verify_approvals(&settings)?;
-    let mode = if mode == Mode::NativeYolo { "yolo" } else { "standard" };
-    document["default_mode"] = mode.into();
-    commit(&policy, &document, &settings, BULK, false,
-        Some(("local_operator", "default_mode", mode)), &[])
+    let next = parse_clients(path, &candidate)?;
+    let audit = audit(&settings)?;
+    let record_static = |phase| -> std::io::Result<()> {
+        if migrated {
+            audit.record_runtime_mode(
+                "local_operator",
+                mcp_gateway::security::audit::POLICY_SCHEMA_FOUR,
+                "standard", phase, now(),
+            )?;
+        }
+        for change in &changes {
+            audit.record_mode(
+                &change.id, change.previous, change.requested, &change.revision, phase, now(),
+            )?;
+        }
+        Ok(())
+    };
+    let record = |phase| {
+        audit.record_global_authorization(&generation, mode_str, interrupted_generation.as_deref(), phase, now())
+    };
+    record_static(AuditPhase::Intent).and_then(|()| record(AuditPhase::Intent)).map_err(|_| "Cannot persist global authorization intent")?;
+    if !recovering {
+        policy.begin(GLOBAL).map_err(|_| "Cannot persist global authorization marker")?;
+    }
+    use mcp_gateway::http_common::oauth_http::global_authorization_test_boundary as boundary;
+    let result = (|| {
+        boundary("pending");
+        let reauth = update_oauth(&settings, mode, recovering)?;
+        boundary("oauth");
+        policy.replace(&candidate).map_err(|_| "Cannot publish global policy")?;
+        boundary("policy");
+        policy.publish_authorization_generation(&generation)
+            .map_err(|_| "Cannot publish authorization generation")?;
+        boundary("generation");
+        record_static(AuditPhase::Success).map_err(|_| "Cannot record durable static authorization")?;
+        verify_approvals(&next)?;
+        record(AuditPhase::Success).map_err(|_| "Cannot record durable global authorization")?;
+        boundary("audited");
+        policy.finish().map_err(|_| "Cannot confirm global authorization completion")?;
+        Ok(reauth)
+    })();
+    if result.is_err() {
+        let _ = record(AuditPhase::Uncertain);
+    }
+    result
 }
 
 pub(crate) fn set_static_mode(path: &Path, id: &str, mode: Mode) -> Result<(), String> {

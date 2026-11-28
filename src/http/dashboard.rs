@@ -581,9 +581,10 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
             return forbidden();
         }
         let config = admin.config.clone();
+        let snapshot = state.clone();
         return match tokio::task::spawn_blocking(move || {
             use crate::http::operator::Mode;
-            use crate::mode_cli::transition::{revoke_static_client, set_default, set_static_mode};
+            use crate::mode_cli::transition::{revoke_static_client, set_static_mode};
 
             let mode = |value: &Value| match value.as_str() {
                 Some("standard") => Ok(Mode::Standard),
@@ -591,7 +592,14 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
                 _ => Err("Invalid permission mode"),
             };
             match body["action"].as_str() {
-                Some("default") => set_default(&config, mode(&body["mode"])?),
+                Some("default") => {
+                    let target = mode(&body["mode"])?;
+                    let precondition = body["expected_policy_sha256"].as_str().map(|sha| {
+                        let generation = body["expected_generation"].as_str().map(ToOwned::to_owned);
+                        (generation, sha.to_owned())
+                    });
+                    snapshot.apply_global_mode(target, precondition).map(|_| ())
+                },
                 Some("mode") => set_static_mode(&config, body["client"].as_str().ok_or("Missing client")?, mode(&body["mode"])?),
                 Some("revoke") => revoke_static_client(&config, body["client"].as_str().ok_or("Missing client")?),
                 _ => Err("Invalid client action".into()),

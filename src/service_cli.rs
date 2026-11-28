@@ -516,6 +516,7 @@ fn render_veyl(
 ) -> Result<String, String> {
     let exe_quoted = quote(executable)?;
     let mut exec = format!("{exe_quoted} serve");
+    let mut recover = format!("{exe_quoted} serve recover-shared-oauth");
     if let Some(addr) = listen {
         if *addr.ip() != Ipv4Addr::LOCALHOST {
             return Err("Service listener must bind to 127.0.0.1".into());
@@ -525,10 +526,11 @@ fn render_veyl(
     if let Some(sock) = funnel_socket {
         let sock_quoted = quote(sock)?;
         exec.push_str(&format!(" --funnel-socket {sock_quoted}"));
+        recover.push_str(&format!(" --funnel-socket {sock_quoted}"));
     }
     Ok(format!(
         "[Unit]\nDescription=Veyl unified MCP gateway\nStartLimitIntervalSec=60\nStartLimitBurst=3\n\n\
-         [Service]\nType=simple\nExecStart={exec}\n\
+         [Service]\nType=simple\nExecStart={exec}\nExecStopPost={recover}\n\
          Restart=on-failure\nRestartSec=2s\nTimeoutStopSec=20s\nKillMode=process\n\
          MemoryMax=512M\nTasksMax=128\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=full\n\
          UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH RUST_LOG\nStandardOutput=journal\nStandardError=journal\n\n\

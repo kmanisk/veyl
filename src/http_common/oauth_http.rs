@@ -3,7 +3,7 @@ mod durable;
 use crate::platform::private_store::Store;
 use crate::{
     core::{
-        credential::token_digest,
+        credential::{decode_sha256, token_digest},
         oauth::{ApprovedCode, AuthorizationRequest, ConnectionMode, Error, GrantStore, Tokens},
     },
     http_common::{
@@ -56,6 +56,7 @@ pub struct Identity {
     pub family: [u8; 32],
     pub mode: ConnectionMode,
     pub expires_at: u64,
+    pub persistent: bool,
 }
 
 impl PartialEq for Identity {
@@ -96,6 +97,7 @@ fn identity(state: &State, bearer: Option<&str>) -> Option<Identity> {
         family: id.family,
         mode,
         expires_at,
+        persistent: id.persistent,
     })
 }
 
@@ -116,10 +118,31 @@ pub enum IngressKind {
     CloudflareTunnel,
 }
 
+/// Discrete publication barriers for isolated crash and concurrency fixtures.
+#[doc(hidden)]
+pub fn global_authorization_test_boundary(_boundary: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("VEYL_TEST_GLOBAL_AUTH_BOUNDARY").ok().as_deref() == Some(_boundary)
+        && let Some(path) = std::env::var_os("VEYL_TEST_GLOBAL_AUTH_MARKER")
+    {
+        use std::io::Write;
+        let path = Path::new(&path);
+        // Create once so the queued competing decision cannot pause again.
+        if let Ok(mut marker) = std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+            && marker.write_all(_boundary.as_bytes()).is_ok()
+        {
+            while !path.with_extension("release").exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     shared: Arc<Shared>,
     authority: String,
+    origin: String,
     local_client: String,
     operator_digest: [u8; 32],
     ingress: IngressKind,
@@ -129,7 +152,10 @@ pub struct Server {
 // future cannot release a slot while its blocking transaction still runs.
 // This preserves serialization and commit-before-response without blocking
 // the async runtime on disk or on the state mutex.
+type PolicyAdmission = dyn Fn() -> Result<Box<dyn Send>, Error> + Send + Sync;
+
 struct Shared {
+    policy_admission: Option<Box<PolicyAdmission>>,
     state: Mutex<State>,
     public: Arc<Semaphore>,
     admin: Arc<Semaphore>,
@@ -163,6 +189,7 @@ impl Shared {
     ) -> Result<T, Error> {
         let shared = self.clone();
         self.blocking(admin, move || {
+            let _policy = shared.policy_admission.as_ref().map(|guard| guard()).transpose()?;
             let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
             if !state.clock_valid() {
                 return Err(Error::Unavailable);
@@ -173,7 +200,97 @@ impl Shared {
     }
 }
 
+fn apply_global_modes(
+    registry: &mut ClientRegistry,
+    grants: &mut GrantStore,
+    target: ConnectionMode,
+    now: Instant,
+) -> bool {
+    let mut reauth = false;
+    for (client, _) in registry.set_all_modes(target) {
+        if target == ConnectionMode::Yolo {
+            reauth |= grants.elevate_persistent_oauth_client(&client, now);
+        } else {
+            grants.downgrade_oauth_client(&client);
+        }
+    }
+    reauth
+}
+
 impl Server {
+    /// Unified runtimes use terminal onboarding and durable connections.
+    pub fn with_connection_codes(self) -> Self {
+        self.shared.lock().expect("new OAuth server").connection_codes = true;
+        self
+    }
+
+    pub fn with_policy_admission(
+        mut self,
+        guard: impl Fn() -> Result<Box<dyn Send>, Error> + Send + Sync + 'static,
+    ) -> Self {
+        Arc::get_mut(&mut self.shared).expect("new OAuth server").policy_admission = Some(Box::new(guard));
+        self
+    }
+
+    /// The native adapter holds the exclusive policy guard and durable
+    /// global marker throughout this update.
+    pub fn apply_global_mode(&self, target: ConnectionMode, recovering: bool) -> Result<bool, String> {
+        let mut state = self.shared.lock().map_err(|_| "OAuth state unavailable")?;
+        if state.durable.is_none() || !state.connection_codes {
+            return Err("Durable OAuth authorization unavailable".into());
+        }
+        if state.failed {
+            if !recovering || target != ConnectionMode::Standard {
+                return Err("Durable OAuth authorization unavailable".into());
+            }
+            let resource = Resource::new(&self.origin)
+                .map_err(|_| "Durable OAuth authorization unavailable".to_owned())?;
+            let durable = state
+                .durable
+                .as_mut()
+                .ok_or_else(|| "Durable OAuth authorization unavailable".to_owned())?;
+            let (mut registry, mut grants) = durable
+                .recover_global(resource, &self.local_client)
+                .map_err(|_| "Global OAuth publication requires Standard recovery".to_owned())?;
+            let now = Instant::now();
+            let reauth = apply_global_modes(&mut registry, &mut grants, ConnectionMode::Standard, now);
+            let epoch = durable
+                .begin("global_mode", now)
+                .map_err(|_| "Global OAuth publication requires Standard recovery".to_owned())?;
+            durable
+                .finish(
+                    Transition {
+                        operation: "global_mode",
+                        status: 200,
+                        client: None,
+                        now,
+                        epoch,
+                    },
+                    &registry,
+                    &grants,
+                )
+                .map_err(|_| "Global OAuth publication requires Standard recovery".to_owned())?;
+            state.registry = registry;
+            state.grants = grants;
+            state.deliveries.clear();
+            state.failed = false;
+            return Ok(reauth);
+        }
+        if !state.clock_valid() {
+            return Err("Durable OAuth authorization unavailable".into());
+        }
+        let mut reauth = false;
+        let response = state.transaction("global_mode", None, |s, now| {
+            reauth = apply_global_modes(&mut s.registry, &mut s.grants, target, now);
+            s.deliveries.clear();
+            json_reply(StatusCode::OK, json!({"ok": true}))
+        });
+        if response.status() != StatusCode::OK {
+            return Err("Global OAuth publication requires Standard recovery".into());
+        }
+        Ok(reauth)
+    }
+
     /// Only the isolated native foreground provider may select this
     /// ingress shape. Proxy metadata never supplies authentication.
     pub fn with_funnel_ingress(mut self) -> Self {
@@ -229,6 +346,18 @@ impl Server {
         yolo_scope: Option<Value>,
         default_mode: ConnectionMode,
     ) -> Reply {
+        self.local_consent_with_generation(body, eligible, native_scope, yolo_scope, default_mode, None)
+    }
+
+    pub fn local_consent_with_generation(
+        &self,
+        body: &[u8],
+        eligible: bool,
+        native_scope: Value,
+        yolo_scope: Option<Value>,
+        default_mode: ConnectionMode,
+        generation: Option<&str>,
+    ) -> Reply {
         let Ok(mut state) = self.shared.lock() else {
             return oauth_error(Error::Unavailable);
         };
@@ -245,10 +374,15 @@ impl Server {
             native_scope,
             yolo_scope.as_ref(),
             default_mode,
+            generation,
         )
     }
     pub fn local_client(&self) -> &str {
         &self.local_client
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     pub fn authority(&self) -> &str {
@@ -349,6 +483,7 @@ struct State {
     registry: ClientRegistry,
     grants: GrantStore,
     deliveries: BTreeMap<[u8; 32], Delivery>,
+    connection_codes: bool,
     operator: [u8; 32],
     local_client: String,
     public_budget: Budget,
@@ -567,16 +702,92 @@ fn callback(redirect: &str, state: Option<&str>, code: Option<&str>) -> Reply {
     response.headers_mut().insert(header::LOCATION, location);
     response
 }
-fn waiting(handle: &str) -> Reply {
+fn legacy_waiting(handle: &str) -> Reply {
     // Only validated, generated lowercase hex enters HTML. No script,
     // external assets, redirect supplied by the client, or admin action.
     reply(
         StatusCode::OK,
         "text/html; charset=utf-8",
         format!(
-            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Veyl authorization preview</title><h1>Local approval required</h1><p>Inspect and approve this request on the machine running Veyl. This page cannot grant access.</p><code id=\"request\">{handle}</code><p><a href=\"/oauth/authorize?request={handle}\">Check approval</a></p></html>"
+            "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Veyl authorization preview</title><h1>Local approval required</h1><p>Inspect and approve this request on the machine running Veyl. This page cannot grant access.</p><code id=\"request\">{handle}</code><p><a href=\"?request={handle}\">Check approval</a></p></html>"
         ),
     )
+}
+
+fn waiting(handle: &str, connection_codes: bool) -> Reply {
+    if !connection_codes {
+        return legacy_waiting(handle);
+    }
+    let proof = token_digest(handle).expect("only generated handles reach the connection page");
+    use std::fmt::Write as _;
+    let mut proof_hex = String::with_capacity(64);
+    for byte in proof {
+        let _ = write!(proof_hex, "{byte:02x}");
+    }
+    // Only generated lowercase hex enters this document. The script polls
+    // with its digest, so the CLI code stays out of continuation URLs.
+    let html = format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect Veyl</title>
+<style nonce="{proof_hex}">
+:root {{ color-scheme: light dark }}
+body {{ font: 1rem/1.55 system-ui, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1rem }}
+code {{ overflow-wrap: anywhere; user-select: all }}
+button {{ font: inherit; margin-top: .65rem }}
+</style></head><body>
+<main><h1>Connect Veyl</h1>
+<p>Run <code>veyl connect</code> in your local terminal, then paste this connection code.</p>
+<p><code id="request">{handle}</code><br><button id="copy" type="button">Copy code</button></p>
+<p id="status" role="status">Waiting for the terminal. This page will return you to your app.</p>
+<noscript><p><a href="?continue={proof_hex}">Continue after connecting in the terminal</a></p></noscript>
+</main>
+<script nonce="{proof_hex}">
+const poll = "{proof_hex}";
+const code = document.getElementById("request");
+const status = document.getElementById("status");
+document.getElementById("copy").addEventListener("click", async () => {{
+    try {{
+        await navigator.clipboard.writeText(code.textContent);
+        document.getElementById("copy").textContent = "Copied";
+    }} catch {{
+        const selection = window.getSelection();
+        selection.selectAllChildren(code);
+    }}
+}});
+const deadline = Date.now() + 300000;
+async function check() {{
+    if (Date.now() >= deadline) {{
+        status.textContent = "This code expired. Start the connection again in your app.";
+        return;
+    }}
+    try {{
+        const response = await fetch("?status=" + poll, {{ cache: "no-store", signal: AbortSignal.timeout(4500) }});
+        if (response.status === 200) {{
+            window.location.replace("?continue=" + poll);
+            return;
+        }}
+        if (response.status === 400) {{
+            status.textContent = "This code is no longer available. Start the connection again in your app.";
+            return;
+        }}
+    }} catch {{
+        // Temporary local or network failure can recover on the next poll.
+    }}
+    window.setTimeout(check, 3000);
+}}
+window.setTimeout(check, 1000);
+</script></body></html>"#
+    );
+    let mut response = reply(StatusCode::OK, "text/html; charset=utf-8", html);
+    let policy = format!(
+        "default-src 'none'; script-src 'nonce-{proof_hex}'; style-src 'nonce-{proof_hex}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_str(&policy).expect("valid generated CSP"),
+    );
+    response
 }
 
 // Registration and operator requests are flat objects. Reject repeated
@@ -687,26 +898,54 @@ fn register(state: &mut State, body: &[u8]) -> Reply {
     }
 }
 
+fn authorization_followup(state: &mut State, query: &str, now: Instant) -> Option<Reply> {
+    let (kind, _) = query.split_once('=')?;
+    if !matches!(kind, "request" | "status" | "continue") {
+        return None;
+    }
+    let fields = form(query.as_bytes());
+    let Some(value) = fields.as_ref().filter(|fields| fields.len() == 1)
+        .and_then(|fields| field(fields, kind))
+    else {
+        return Some(oauth_error(Error::InvalidRequest));
+    };
+    let digest = match kind {
+        "request" => token_digest(value),
+        "status" | "continue" if state.connection_codes => decode_sha256(value).ok(),
+        _ => return None,
+    };
+    let Some(digest) = digest else {
+        return Some(oauth_error(Error::InvalidRequest));
+    };
+    state.prune_deliveries(now);
+    let ready = state.deliveries.contains_key(&digest);
+    if kind != "status"
+        && let Some(delivery) = state.deliveries.remove(&digest)
+    {
+        return Some(delivery.decision.callback());
+    }
+    if kind == "status" && ready {
+        return Some(json_reply(StatusCode::OK, json!({"ready": true})));
+    }
+    if state.grants.pending_digest(&digest, now) {
+        return Some(match kind {
+            "request" => waiting(value, state.connection_codes),
+            "continue" => reply(
+                StatusCode::CONFLICT,
+                "text/plain; charset=utf-8",
+                "Finish in the terminal, then reload this page.",
+            ),
+            _ => reply(StatusCode::NO_CONTENT, "text/plain; charset=utf-8", ""),
+        });
+    }
+    Some(error(StatusCode::BAD_REQUEST, "invalid_or_expired_request"))
+}
+
 fn authorize(state: &mut State, query: &str, now: Instant) -> Reply {
     let Some(fields) = form(query.as_bytes()) else {
         return oauth_error(Error::InvalidRequest);
     };
     state.prune_deliveries(now);
-    if fields.len() == 1
-        && let Some(handle) = field(&fields, "request")
-    {
-        let Some(digest) = token_digest(handle) else {
-            return oauth_error(Error::InvalidRequest);
-        };
-        if let Some(delivery) = state.deliveries.remove(&digest) {
-            return delivery.decision.callback();
-        }
-        return if state.grants.pending(handle, now).is_ok() {
-            waiting(handle)
-        } else {
-            error(StatusCode::BAD_REQUEST, "invalid_or_expired_request")
-        };
-    }
     if !allowed(
         &fields,
         &[
@@ -718,6 +957,9 @@ fn authorize(state: &mut State, query: &str, now: Instant) -> Reply {
             "code_challenge",
             "code_challenge_method",
             "state",
+            // OIDC UI language hint (used by ChatGPT). Intentionally ignored:
+            // never participates in authorization, consent, or token binding.
+            "ui_locales",
         ],
     ) || field(&fields, "response_type") != Some("code")
     {
@@ -744,7 +986,7 @@ fn authorize(state: &mut State, query: &str, now: Instant) -> Reply {
     match request.and_then(|r| state.grants.begin(r, now)) {
         Ok(handle) => {
             audit("pending");
-            waiting(&handle)
+            waiting(&handle, state.connection_codes)
         }
         Err(e) => oauth_error(e),
     }
@@ -822,9 +1064,13 @@ fn token(state: &mut State, body: &[u8], now: Instant) -> Reply {
     }
 }
 
-fn scope_digest(scope: &Value) -> String {
+fn scope_digest(scope: &Value, generation: Option<&str>, handle: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(scope.to_string().as_bytes()))
+    let encoded = match generation {
+        Some(generation) => json!(["veyl-consent-v1", generation, handle, scope]).to_string(),
+        None => scope.to_string(),
+    };
+    format!("{:x}", Sha256::digest(encoded.as_bytes()))
 }
 
 // The new operator surface requires an exact reviewed binding. Legacy
@@ -836,6 +1082,7 @@ fn consent(
     native_scope: Value,
     yolo_scope: Option<&Value>,
     default_mode: ConnectionMode,
+    generation: Option<&str>,
 ) -> Reply {
     let supports_yolo = yolo_scope.is_some();
     let Some(values) = object(body) else {
@@ -878,65 +1125,6 @@ fn consent(
             }),
         );
     }
-    if action == "mode_all"
-        && values.len() == 3
-        && values.get("confirm") == Some(&json!(true))
-        && values
-            .keys()
-            .all(|k| matches!(k.as_str(), "action" | "mode" | "confirm"))
-    {
-        let Some(target_mode) = values
-            .get("mode")
-            .and_then(Value::as_str)
-            .and_then(ConnectionMode::parse)
-        else {
-            return oauth_error(Error::InvalidRequest);
-        };
-        if target_mode == ConnectionMode::Yolo && (!supports_yolo || !eligible) {
-            return error(StatusCode::FORBIDDEN, "yolo_authorization_unavailable");
-        }
-        return state.transaction("mode", None, |s, _now| {
-            let previous = s.registry.set_all_modes(target_mode);
-            let mut results = Vec::with_capacity(previous.len());
-            for (client, prev) in previous {
-                let mut reauth_required = false;
-                match target_mode {
-                    ConnectionMode::Yolo => {
-                        if prev != ConnectionMode::Yolo {
-                            s.grants.revoke_oauth_client(&client);
-                            s.deliveries.retain(|_, v| v.decision.client_id() != client);
-                            reauth_required = true;
-                        }
-                    }
-                    ConnectionMode::Standard => {
-                        s.grants.downgrade_oauth_client(&client);
-                    }
-                }
-                results.push(json!({
-                    "client_id": client,
-                    "previous_mode": prev.as_str(),
-                    "mode": target_mode.as_str(),
-                    "reauthorization_required": reauth_required,
-                }));
-            }
-            if let Err(e) = s.persist() {
-                return oauth_error(e);
-            }
-            audit(if target_mode == ConnectionMode::Yolo {
-                "mode_yolo"
-            } else {
-                "mode_standard"
-            });
-            json_reply(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "mode": target_mode.as_str(),
-                    "updated": results,
-                }),
-            )
-        });
-    }
     if action == "mode"
         && values.len() == 4
         && values.get("confirm") == Some(&json!(true))
@@ -962,7 +1150,7 @@ fn consent(
         if target_mode == ConnectionMode::Yolo && (!supports_yolo || !eligible) {
             return error(StatusCode::FORBIDDEN, "yolo_authorization_unavailable");
         }
-        return state.transaction("mode", Some(client.clone()), |s, _now| {
+        return state.transaction("mode", Some(client.clone()), |s, now| {
             let Some(previous) = s.registry.set_mode(&client, target_mode) else {
                 return oauth_error(Error::InvalidRequest);
             };
@@ -970,14 +1158,22 @@ fn consent(
             match target_mode {
                 ConnectionMode::Yolo => {
                     if previous != ConnectionMode::Yolo {
-                        s.grants.revoke_oauth_client(&client);
+                        reauth_required = if s.connection_codes {
+                            s.grants.elevate_persistent_oauth_client(&client, now)
+                        } else {
+                            s.grants.revoke_oauth_client(&client);
+                            true
+                        };
                         s.deliveries.retain(|_, v| v.decision.client_id() != client);
-                        reauth_required = true;
                     }
                 }
                 ConnectionMode::Standard => {
                     s.grants.downgrade_oauth_client(&client);
                 }
+            }
+            if s.connection_codes {
+                s.grants.invalidate_unredeemed(&client);
+                s.deliveries.retain(|_, v| v.decision.client_id() != client);
             }
             if let Err(e) = s.persist() {
                 return oauth_error(e);
@@ -1051,7 +1247,7 @@ fn consent(
                 _ => return error(StatusCode::FORBIDDEN, "yolo_authorization_unavailable"),
             },
         };
-        let scope_fingerprint = scope_digest(effective_scope);
+        let scope_fingerprint = scope_digest(effective_scope, generation, handle);
         return json_reply(
             StatusCode::OK,
             json!({
@@ -1064,6 +1260,7 @@ fn consent(
                 "mode": selected_mode.as_str(),
                 "default_mode": default_mode.as_str(),
                 "registered_mode": registration.mode().as_str(),
+                "explicit_mode": registration.has_explicit_mode(),
                 "supports_yolo": supports_yolo,
                 "eligible": eligible,
                 "native_scope": effective_scope,
@@ -1119,9 +1316,10 @@ fn consent(
             None => return error(StatusCode::FORBIDDEN, "yolo_authorization_unavailable"),
         },
     };
-    let scope_fingerprint = scope_digest(effective_scope);
+    let scope_fingerprint = scope_digest(effective_scope, generation, handle);
     if action == "approve"
-        && (selected_mode == ConnectionMode::Yolo
+        && (generation.is_some()
+            || selected_mode == ConnectionMode::Yolo
             || effective_scope["workspace_edit"] == true
             || effective_scope["workspace_jobs"] == true
             || effective_scope["workspace_interactive"] == true
@@ -1215,16 +1413,20 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
             if state.registry.get(&oauth_client_id).is_none() {
                 return oauth_error(Error::InvalidGrant);
             }
-            match state.grants.approve_local_with_mode(
+            match state.grants.approve_local_connection(
                 handle,
                 &state.local_client,
                 approved_mode,
                 now,
+                state.connection_codes,
             ) {
                 Ok(code) => {
                     state.registry.set_mode(&oauth_client_id, approved_mode);
                     if approved_mode == ConnectionMode::Standard {
                         state.grants.downgrade_oauth_client(&oauth_client_id);
+                        if state.connection_codes {
+                            state.grants.invalidate_pending(&oauth_client_id);
+                        }
                     }
                     if let Err(e) = state.persist() {
                         return oauth_error(e);
@@ -1441,6 +1643,9 @@ where
                     ),
                     Route::Authorize => {
                         let query = query.as_deref().unwrap_or("");
+                        if let Some(response) = authorization_followup(state, query, Instant::now()) {
+                            return response;
+                        }
                         let client = form(query.as_bytes()).and_then(|f| {
                             field(&f, "client_id")
                                 .filter(|id| state.registry.get(id).is_some())
@@ -1619,15 +1824,27 @@ pub fn switch_stopped_client_mode(
     client_id: &str,
     mode: ConnectionMode,
 ) -> Result<(ConnectionMode, bool), String> {
-    durable::switch_stopped_client_mode(dir, local, client_id, mode)
+    durable::switch_stopped_client_mode(dir, local, client_id, mode, None)
 }
 
-pub fn switch_all_stopped_clients_mode(
+pub fn switch_bound_stopped_client_mode(
+    dir: &Path,
+    local: &str,
+    client_id: &str,
+    mode: ConnectionMode,
+    binding: &str,
+) -> Result<(ConnectionMode, bool), String> {
+    durable::switch_stopped_client_mode(dir, local, client_id, mode, Some(binding))
+}
+
+pub fn switch_global_stopped_clients_mode(
     dir: &Path,
     local: &str,
     mode: ConnectionMode,
-) -> Result<Vec<(String, ConnectionMode, bool)>, String> {
-    durable::switch_all_stopped_clients_mode(dir, local, mode)
+    recovering: bool,
+    binding: &str,
+) -> Result<bool, String> {
+    durable::switch_global_stopped_clients_mode(dir, local, mode, recovering, binding)
 }
 
 pub fn rebind_migrated_state(
@@ -1638,6 +1855,14 @@ pub fn rebind_migrated_state(
     new_binding: &str,
 ) -> Result<String, String> {
     durable::rebind_migrated_state(source_dir, dest_dir, local, expected_old_bindings, new_binding)
+}
+
+pub fn lock_empty_issuer(dir:&Path,origin:&str,binding:&str)->Result<Store,String>{
+    durable::lock_empty_issuer(dir,origin,binding)
+}
+
+pub fn requires_persistent_connection_reader(dir: &Path) -> Result<bool, String> {
+    durable::requires_persistent_connection_reader(dir)
 }
 
 pub fn persisted_origin(dir: &Path) -> Result<String, String> {
@@ -1698,17 +1923,17 @@ fn open_inner(
                 GrantStore::default(),
             )
         };
-    let authority = origin
-        .strip_prefix("https://")
-        .ok_or("Invalid origin")?
-        .to_owned();
+    let uri: hyper::Uri = origin.parse().map_err(|_| "Invalid origin")?;
+    let authority = uri.authority().ok_or("Invalid origin")?.to_string();
     let shared = Arc::new(Shared {
+        policy_admission: None,
         public: Arc::new(Semaphore::new(8)),
         admin: Arc::new(Semaphore::new(4)),
         state: Mutex::new(State {
             registry,
             grants,
             deliveries: BTreeMap::new(),
+            connection_codes: false,
             operator,
             local_client: local_client.clone(),
             public_budget: Budget::new(),
@@ -1721,6 +1946,7 @@ fn open_inner(
     Ok(Server {
         shared,
         authority,
+        origin: origin.to_owned(),
         local_client,
         operator_digest: operator,
         ingress: IngressKind::Direct,

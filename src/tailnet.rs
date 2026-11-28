@@ -58,7 +58,7 @@ impl Settings {
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
-            || parsed.mcp_https_port < 1024
+            || (parsed.mcp_https_port < 1024 && !(parsed.mcp_https_port == 443 && parsed.funnel.is_none()))
             || parsed.admin_https_port < 1024
             || parsed.mcp_https_port == parsed.admin_https_port
         {
@@ -646,6 +646,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
         PolicyFile::preview(&path)?
     };
     verify_approvals(&settings)?;
+    if settings.tailnet.as_ref().is_some_and(|t|t.mcp_https_port==443) {
+        return Err("Shared OAuth routes are owned by the unified runtime; legacy Serve operations are not applicable".into());
+    }
     let receipt = PolicyFile::read_serve_receipt(&path)?
         .map(|bytes| {
             serde_json::from_slice::<Routes>(&bytes)

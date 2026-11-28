@@ -48,7 +48,7 @@ class RegistryCli(ManagedLogin):
         try:
             deadline = time.monotonic() + 5
             output = b""
-            while b"Type YOLO to confirm:" not in output:
+            while b"Enable? [y/N]" not in output:
                 remaining = deadline - time.monotonic()
                 self.assertGreater(remaining, 0)
                 self.assertTrue(select.select([master], [], [], remaining)[0])
@@ -67,6 +67,10 @@ class RegistryCli(ManagedLogin):
         self.assertIn("No clients configured", listing.stdout)
         self.mode("yolo", ok=False)
         self.terminal_mode("no", False)
+        for answer in ("y", "Y", "yes", "YES", "Yes", "yolo", "YOLO"):
+            self.terminal_mode(answer, True)
+            self.assertEqual(json.loads((self.base / ".local/state/veyl/clients.json").read_text())["default_mode"], "yolo")
+            self.mode("standard")
         self.terminal_mode("YOLO", True)
         cfg = self.base / ".local/state/veyl/clients.json"
         self.assertEqual(json.loads(cfg.read_text())["default_mode"], "yolo")

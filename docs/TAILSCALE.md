@@ -85,12 +85,26 @@ When using the unified gateway under `~/.local/state/veyl/`, `veyl up` (and
 or `veyl.service` process:
 
 - Tailscale Funnel (`--tailscale`, default when Tailscale is available) acquires an
-  owned foreground session lease and deletes only its own session on shutdown/SIGINT/SIGTERM.
+  owned foreground session lease on a dedicated port (`8443`/`10000`), or—when
+  configured with `--funnel-port 443`—manages CAS-protected shared HTTPS `/veyl-oauth/`
+  and RFC 8414/9728 OAuth discovery routes on `:443` alongside an unrelated `/`
+  service. Shared `:443` binds a non-ephemeral loopback listener and supervises a
+  socket-pinning guard (`--shared-route-guard`) plus `ExecStopPost` recovery
+  (`veyl serve recover-shared-oauth`) so `SIGINT`, `SIGTERM`, `SIGKILL`, or
+  reboot disables active `/veyl-oauth/` routes before the local port can be reused.
 - Explicit named Cloudflare Tunnels (`--cloudflare --cf-hostname HOST --cf-tunnel NAME --cf-credentials FILE`)
   run only with an operator-installed `cloudflared` binary and an explicit FQDN; ephemeral
   `.trycloudflare.com` quick tunnels are refused fail-closed, and `cloudflared` is never
   downloaded automatically.
 - Local-only mode (`--local`) binds loopback with no public ingress.
+
+### Connecting through a configured HTTPS endpoint
+
+Use the MCP URL printed by `veyl up`. The page ChatGPT opens displays a code
+to paste into `veyl connect` on the gateway host. The local dashboard is
+optional. Shared HTTPS keeps its existing hostname, path and provider
+routing. Keep using the same endpoint for clients that already connected.
+[ChatGPT connection guide](CHATGPT.md)
 
 ### Migrating a legacy split-port installation
 

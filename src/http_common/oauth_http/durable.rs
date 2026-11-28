@@ -41,6 +41,7 @@ fn operation_valid(operation: &str) -> bool {
             | "deny"
             | "revoke"
             | "mode"
+            | "global_mode"
             | "exchange"
             | "refresh"
             | "token"
@@ -189,6 +190,18 @@ pub fn active_family_guard_with_mode(
     }
 }
 
+pub(super) fn requires_persistent_connection_reader(dir: &Path) -> Result<bool, String> {
+    let store = Store::open_oauth_state_readonly(dir)?;
+    let Some(value) = store.read_optional()? else {
+        return Ok(false);
+    };
+    let snapshot = unseal(&value).map_err(|_| "Invalid OAuth state")?;
+    if snapshot.version != 1 || snapshot.interrupted.is_some() {
+        return Err("Interrupted or unsupported OAuth state".into());
+    }
+    Ok(snapshot.families.iter().any(Family::is_persistent))
+}
+
 /// Read non-secret connection summary from a stopped managed OAuth state directory.
 pub(super) fn inspect_stopped_state(dir: &Path) -> Result<Value, String> {
     let store = Store::open_oauth_state_readonly(dir)?;
@@ -236,6 +249,22 @@ pub(super) fn inspect_stopped_state(dir: &Path) -> Result<Value, String> {
     }))
 }
 
+/// Hold the old registry exclusively through an empty-issuer policy migration.
+pub(super) fn lock_empty_issuer(dir:&Path, origin:&str, binding:&str)->Result<Store,String>{
+    let store=Store::open_oauth_state(dir)?;
+    let snapshot=unseal(&store.read()?).map_err(|_|"Invalid OAuth state")?;
+    let resource=Resource::new(origin).map_err(|_|"Invalid old issuer")?;
+    let registry=ClientRegistry::restore(resource,&snapshot.registry)
+        .map_err(|_|"Invalid old OAuth registrations")?;
+    if snapshot.version!=1 || snapshot.binding!=binding || snapshot.interrupted.is_some()
+        || snapshot.saved_ms>wall_ms().map_err(|_|"OAuth clock unavailable")?
+        || snapshot.audit.len()>AUDIT_LIMIT || !valid_audit(&snapshot.audit,snapshot.saved_ms)
+        || !registry.clients().is_empty() || !snapshot.families.is_empty() {
+        return Err("Issuer migration requires a valid, completely empty stopped OAuth registry; no clients or token families may be discarded".into());
+    }
+    Ok(store)
+}
+
 /// Revoke a single OAuth client from a stopped managed profile cleanly.
 pub(super) fn revoke_stopped_client(
     dir: &Path,
@@ -256,7 +285,7 @@ pub(super) fn revoke_stopped_client(
         &snapshot.binding,
         None,
         false,
-        false,
+        None,
     )?;
     if registry.get(oauth_client).is_none() {
         return Ok(false);
@@ -283,13 +312,14 @@ pub(super) fn revoke_stopped_client(
 }
 
 /// Persistently switch one stopped OAuth client between Standard and YOLO.
-/// Escalation revokes existing Standard grants so the client must re-authorize.
+/// Escalation preserves redeemed persistent grants and revokes legacy grants.
 /// Downgrade immediately clamps existing grant families to Standard.
 pub(super) fn switch_stopped_client_mode(
     dir: &Path,
     local: &str,
     oauth_client: &str,
     target_mode: ConnectionMode,
+    binding: Option<&str>,
 ) -> Result<(ConnectionMode, bool), String> {
     let store = Store::open_oauth_state(dir)?;
     let snapshot = unseal(&store.read()?).map_err(|_| "Invalid OAuth state")?;
@@ -302,10 +332,10 @@ pub(super) fn switch_stopped_client_mode(
         store,
         resource,
         local,
-        &snapshot.binding,
+        binding.unwrap_or(&snapshot.binding),
         None,
         false,
-        false,
+        None,
     )?;
     let Some(previous) = registry.set_mode(oauth_client, target_mode) else {
         return Err("Unknown OAuth client".into());
@@ -314,8 +344,7 @@ pub(super) fn switch_stopped_client_mode(
     match target_mode {
         ConnectionMode::Yolo => {
             if previous != ConnectionMode::Yolo {
-                grants.revoke_oauth_client(oauth_client);
-                reauth_required = true;
+                reauth_required = grants.elevate_persistent_oauth_client(oauth_client, Instant::now());
             }
         }
         ConnectionMode::Standard => {
@@ -344,11 +373,16 @@ pub(super) fn switch_stopped_client_mode(
 
 /// Persistently switch every stopped OAuth registration between Standard and
 /// YOLO in a single durable transaction.
-pub(super) fn switch_all_stopped_clients_mode(
+pub(super) fn switch_global_stopped_clients_mode(
     dir: &Path,
     local: &str,
     target_mode: ConnectionMode,
-) -> Result<Vec<(String, ConnectionMode, bool)>, String> {
+    recovering: bool,
+    binding: &str,
+) -> Result<bool, String> {
+    if recovering && target_mode != ConnectionMode::Standard {
+        return Err("Global OAuth recovery requires Standard".into());
+    }
     let store = Store::open_oauth_state(dir)?;
     let snapshot = unseal(&store.read()?).map_err(|_| "Invalid OAuth state")?;
     let origin = snapshot.registry["resource"]
@@ -360,31 +394,15 @@ pub(super) fn switch_all_stopped_clients_mode(
         store,
         resource,
         local,
-        &snapshot.binding,
+        binding,
         None,
         false,
-        false,
+        recovering.then_some("global_mode"),
     )?;
-    let previous = registry.set_all_modes(target_mode);
-    let mut results = Vec::with_capacity(previous.len());
-    for (id, prev) in previous {
-        let mut reauth_required = false;
-        match target_mode {
-            ConnectionMode::Yolo => {
-                if prev != ConnectionMode::Yolo {
-                    grants.revoke_oauth_client(&id);
-                    reauth_required = true;
-                }
-            }
-            ConnectionMode::Standard => {
-                grants.downgrade_oauth_client(&id);
-            }
-        }
-        results.push((id, prev, reauth_required));
-    }
     let now = Instant::now();
+    let reauth = super::apply_global_modes(&mut registry, &mut grants, target_mode, now);
     let epoch = durable
-        .begin("mode", now)
+        .begin("global_mode", now)
         .map_err(|_| "Cannot publish bulk mode switch intent")?;
     durable
         .finish(
@@ -399,7 +417,7 @@ pub(super) fn switch_all_stopped_clients_mode(
             &grants,
         )
         .map_err(|_| "Cannot confirm durable bulk mode switch".to_owned())?;
-    Ok(results)
+    Ok(reauth)
 }
 
 /// Copy and re-bind a verified stopped OAuth durable state directory into a
@@ -466,7 +484,7 @@ pub(super) fn revoke_stopped_profile(dir: &Path, local: &str) -> Result<(), Stri
     let empty =
         ClientRegistry::new(Resource::new(origin).map_err(|_| "Invalid saved OAuth origin")?);
     let (mut durable, _registry, _grants) =
-        Durable::open_locked(store, resource, local, &snapshot.binding, None, false, true)?;
+        Durable::open_locked(store, resource, local, &snapshot.binding, None, false, Some("revoke"))?;
     let now = Instant::now();
     let epoch = durable
         .begin("revoke", now)
@@ -523,7 +541,7 @@ impl Durable {
             binding,
             legacy_binding,
             initialize,
-            false,
+            None,
         )
     }
 
@@ -534,8 +552,62 @@ impl Durable {
         binding: &str,
         legacy_binding: Option<&str>,
         initialize: bool,
-        recover_logout: bool,
+        recover_operation: Option<&str>,
     ) -> Result<(Self, ClientRegistry, GrantStore), String> {
+        let (previous, saved_ms, anchor, audit, registry, grants) = Self::load_locked(
+            &store,
+            resource,
+            local,
+            binding,
+            legacy_binding,
+            initialize,
+            recover_operation,
+        )?;
+        Ok((
+            Self {
+                store,
+                previous,
+                binding: binding.into(),
+                saved_ms,
+                anchor,
+                audit,
+            },
+            registry,
+            grants,
+        ))
+    }
+
+    pub(super) fn recover_global(
+        &mut self,
+        resource: Resource,
+        local: &str,
+    ) -> Result<(ClientRegistry, GrantStore), String> {
+        let (previous, saved_ms, anchor, audit, registry, grants) = Self::load_locked(
+            &self.store,
+            resource,
+            local,
+            &self.binding,
+            None,
+            false,
+            Some("global_mode"),
+        )?;
+        self.previous = previous;
+        self.saved_ms = saved_ms;
+        self.anchor = anchor;
+        self.audit = audit;
+        Ok((registry, grants))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_locked(
+        store: &Store,
+        resource: Resource,
+        local: &str,
+        binding: &str,
+        legacy_binding: Option<&str>,
+        initialize: bool,
+        recover_operation: Option<&str>,
+    ) -> Result<(Value, u64, (Instant, u64), Vec<Receipt>, ClientRegistry, GrantStore), String> {
         let now = Instant::now();
         let epoch = wall_ms().map_err(|_| "OAuth clock unavailable")?;
         if initialize {
@@ -568,9 +640,8 @@ impl Durable {
         if snapshot.version != 1
             || (snapshot.binding != binding && !legacy_match)
             || snapshot.saved_ms > epoch
-            // Only an explicit stopped-profile logout may complete an interrupted
-            // revoke. Normal startup must never recover an authorized family.
-            || (snapshot.interrupted.is_some() && !(recover_logout && snapshot.interrupted.as_deref() == Some("revoke")))
+            // Only an explicitly matched recovery may consume an interrupted store.
+            || (snapshot.interrupted.is_some() && snapshot.interrupted.as_deref() != recover_operation)
             || snapshot.audit.len() > AUDIT_LIMIT
             || !valid_audit(&snapshot.audit, snapshot.saved_ms)
         {
@@ -601,18 +672,7 @@ impl Durable {
             store.write(&sealed, false)?;
             previous = sealed;
         }
-        Ok((
-            Self {
-                store,
-                previous,
-                binding: binding.into(),
-                saved_ms: snapshot.saved_ms,
-                anchor: (now, epoch),
-                audit: snapshot.audit,
-            },
-            registry,
-            grants,
-        ))
+        Ok((previous, snapshot.saved_ms, (now, epoch), snapshot.audit, registry, grants))
     }
 
     // Fail closed on large clock steps in either direction (including
@@ -646,6 +706,9 @@ impl Durable {
             return Err(Error::Unavailable);
         }
         self.previous = marked;
+        if operation == "global_mode" {
+            super::global_authorization_test_boundary("oauth_intent");
+        }
         Ok(epoch)
     }
 
@@ -675,7 +738,7 @@ impl Durable {
         audit.push(Receipt {
             sequence,
             unix_ms: epoch,
-            operation: operation.into(),
+            operation: if operation == "global_mode" { "mode" } else { operation }.into(),
             status,
             client,
         });
@@ -1019,7 +1082,7 @@ mod tests {
         );
         // Downgrade immediately rejects required_yolo=true while allowing standard checks.
         let (prev, reauth) =
-            switch_stopped_client_mode(&state_dir, local, &client_id, ConnectionMode::Standard)
+            switch_stopped_client_mode(&state_dir, local, &client_id, ConnectionMode::Standard, None)
                 .unwrap();
         assert_eq!(prev, ConnectionMode::Yolo);
         assert!(!reauth);
@@ -1034,7 +1097,7 @@ mod tests {
 
         // Escalation revokes existing Standard family so fresh OAuth auth is required.
         let (prev, reauth) =
-            switch_stopped_client_mode(&state_dir, local, &client_id, ConnectionMode::Yolo)
+            switch_stopped_client_mode(&state_dir, local, &client_id, ConnectionMode::Yolo, None)
                 .unwrap();
         assert_eq!(prev, ConnectionMode::Standard);
         assert!(reauth);

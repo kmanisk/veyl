@@ -515,7 +515,8 @@ impl View {
             4 => self.filtered("skills").get(self.selected).cloned(),
             5 => self.filtered("servers").get(self.selected).cloned(),
             GOALS => self.goal_rows().get(self.selected).cloned(),
-            _ => Some(self.value.clone()),
+            0 | 6 => None, // Health and Integrations are informational views.
+            _ => None,
         }
     }
     fn open_details(&mut self, monitor: &Monitor) {
@@ -1413,7 +1414,11 @@ impl View {
             for i in 0..space {
                 if let Some((text, color)) = rows.get(start + i) {
                     panel_line(&mut out, |out| {
-                        record_row(out, text, inner, color, start + i == self.selected)
+                        if matches!(self.tab, 0 | 6) {
+                            row(out, text, inner, color);
+                        } else {
+                            record_row(out, text, inner, color, start + i == self.selected);
+                        }
                     });
                 } else {
                     panel_line(&mut out, |out| {
@@ -1432,7 +1437,13 @@ impl View {
             }
             border(&mut out, w, false);
             let status = if let Some(id) = &self.confirm {
-                if let Some(action) = id.strip_prefix("client:") {
+                if let Some(action) = id.strip_prefix("global:") {
+                    if action == "yolo" {
+                        "Enable full Linux user access for all clients? [y/N]".into()
+                    } else {
+                        "Switch all clients to Standard? [y/N]".into()
+                    }
+                } else if let Some(action) = id.strip_prefix("client:") {
                     if action == "yolo" {
                         "Grant native host-user YOLO? y confirms / n returns".into()
                     } else {
@@ -1457,6 +1468,8 @@ impl View {
                 }
             } else if let Some(id) = &self.logs {
                 format!("Job {id} | Esc returns to jobs")
+            } else if matches!(self.tab, 0 | 6) {
+                "Read-only overview".into()
             } else {
                 format!(
                     "{} records | selected {}{}",
@@ -1483,6 +1496,8 @@ impl View {
                     } else {
                         "[j/k] Scroll  [Esc] Back  [q] Quit"
                     }
+                } else if matches!(self.tab, 0 | 6) {
+                    "[Tab] View  [j/k] Scroll"
                 } else if w < 64 {
                     "Tab View  j/k Move  Enter Info  / Filter  s Sort"
                 } else {
@@ -1500,7 +1515,7 @@ impl View {
                     match self.tab {
                         3 => "t Capture  f Funnel  a Audit  r Ref  q Quit",
                         GOALS => "P Pause  R Resume  C Cancel  r Ref  q Quit",
-                        1 => "Y YOLO  S Standard  X Revoke  r Ref  q Quit",
+                        1 => "Y All YOLO  S All Standard  X Revoke  r Ref  q Quit",
                         5 => "p Probe  r Ref  q Quit",
                         2 => "p Client l Logs n Next x Cancel t Trace r Ref q Quit",
                         _ => "r Ref  q Quit",
@@ -1510,7 +1525,7 @@ impl View {
                 } else if self.tab == GOALS {
                     "[P] Pause  [R] Resume  [C] Cancel  [r] Refresh  [q] Quit"
                 } else if self.tab == 1 {
-                    "[Y] YOLO  [S] Standard  [X] Revoke  [r] Refresh"
+                    "[Y] All YOLO  [S] All Standard  [X] Revoke  [r] Refresh"
                 } else if self.tab == 5 {
                     "[p] Probe provider  [r] Refresh  [q] Quit"
                 } else if self.tab == 2 {
@@ -1609,6 +1624,7 @@ pub(super) fn run(monitor: &Monitor, client: Option<String>) -> Result<(), Strin
                                     }
                                 } else if v.details.is_none()
                                     && v.logs.is_none()
+                                    && !matches!(v.tab, 0 | 6)
                                     && (7..screen.size().1.saturating_sub(4)).contains(&y)
                                 {
                                     let space = screen.size().1.saturating_sub(11);
@@ -1650,8 +1666,21 @@ pub(super) fn run(monitor: &Monitor, client: Option<String>) -> Result<(), Strin
                 return Ok(());
             }
             if let Some(id) = v.confirm.take() {
+                if let Some(action) = id.strip_prefix("global:") {
+                    if matches!(key, b'y' | b'Y') {
+                        match monitor.request("clients/mode", Some(json!({"action":"default","mode":action,"confirm":true}))) {
+                            Ok(_) => {
+                                v.next_oauth_sample = None;
+                                v.notice = if action == "yolo" { "YOLO activated".into() } else { "Standard activated".into() };
+                            }
+                            Err(error) => v.notice = error,
+                        }
+                    }
+                    next = Instant::now() + Duration::from_millis(250);
+                    continue;
+                }
                 if let Some(action) = id.strip_prefix("client:") {
-                    if key == b'y' {
+                    if matches!(key, b'y' | b'Y') {
                         v.client_action(monitor, action);
                     }
                     next = Instant::now() + Duration::from_millis(250);
@@ -1751,19 +1780,16 @@ pub(super) fn run(monitor: &Monitor, client: Option<String>) -> Result<(), Strin
                         (v.selected + dimensions.1 / 2).min(v.rows().len().saturating_sub(1))
                 }
                 21 => v.selected = v.selected.saturating_sub(dimensions.1 / 2),
-                b's' if v.details.is_none() && v.logs.is_none() => {
+                b's' if !matches!(v.tab, 0 | 6) && v.details.is_none() && v.logs.is_none() => {
                     v.sort_ascending = !v.sort_ascending;
                     v.selected = 0;
                 }
-                b'Y' | b'S' | b'X'
-                    if v.tab == 1 && v.details.is_none() && v.selected_record().is_some() =>
-                {
-                    let action = match key {
-                        b'Y' => "yolo",
-                        b'S' => "standard",
-                        _ => "revoke",
-                    };
-                    v.confirm = Some(format!("client:{action}"));
+                b'Y' | b'S' if v.tab == 1 && v.details.is_none() => {
+                    let action = if key == b'Y' { "yolo" } else { "standard" };
+                    v.confirm = Some(format!("global:{action}"));
+                }
+                b'X' if v.tab == 1 && v.details.is_none() && v.selected_record().is_some() => {
+                    v.confirm = Some("client:revoke".into());
                 }
                 b'p' if v.tab == 5 && v.details.is_none() => v.probe(monitor),
                 b'P' | b'R' if v.tab == GOALS && v.details.is_none() => {

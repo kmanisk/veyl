@@ -190,6 +190,7 @@ pub struct AccessIdentity<'a> {
     pub family: [u8; 32],
     pub mode: ConnectionMode,
     pub access_remaining: Duration,
+    pub persistent: bool,
 }
 
 enum Stage {
@@ -201,6 +202,7 @@ enum Stage {
         code: Digest32,
         local_client: String,
         mode: ConnectionMode,
+        persistent: bool,
         until: Instant,
     },
     Active {
@@ -211,7 +213,7 @@ enum Stage {
         refresh: Digest32,
         spent_refresh: Vec<Digest32>,
         access_until: Instant,
-        family_until: Instant,
+        family_until: Option<Instant>,
     },
 }
 
@@ -221,10 +223,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn expires(&self) -> Instant {
+    fn live(&self, now: Instant) -> bool {
         match &self.stage {
-            Stage::Pending { until, .. } | Stage::Approved { until, .. } => *until,
-            Stage::Active { family_until, .. } => *family_until,
+            Stage::Pending { until, .. } | Stage::Approved { until, .. } => now < *until,
+            Stage::Active { family_until, .. } => family_until.is_none_or(|until| now < until),
         }
     }
 
@@ -258,7 +260,7 @@ pub struct GrantStore {
 
 impl GrantStore {
     fn prune(&mut self, now: Instant) {
-        self.entries.retain(|entry| now < entry.expires());
+        self.entries.retain(|entry| entry.live(now));
     }
 
     fn fresh(&self) -> Result<(String, Digest32), Error> {
@@ -276,9 +278,18 @@ impl GrantStore {
 
     fn pending_index(&self, handle: &str) -> Result<usize, Error> {
         let digest = token_digest(handle).ok_or(Error::InvalidGrant)?;
+        self.pending_digest_index(&digest).ok_or(Error::InvalidGrant)
+    }
+
+    fn pending_digest_index(&self, digest: &Digest32) -> Option<usize> {
         self.entries.iter().position(|entry| {
-            matches!(&entry.stage, Stage::Pending { handle, .. } if same(handle, &digest))
-        }).ok_or(Error::InvalidGrant)
+            matches!(&entry.stage, Stage::Pending { handle, .. } if same(handle, digest))
+        })
+    }
+
+    pub(crate) fn pending_digest(&self, digest: &Digest32, now: Instant) -> bool {
+        self.pending_digest_index(digest)
+            .is_some_and(|index| self.entries[index].live(now))
     }
 
     pub fn begin(&mut self, request: AuthorizationRequest, now: Instant) -> Result<String, Error> {
@@ -300,7 +311,7 @@ impl GrantStore {
     /// For the authenticated local approval UI, not an unauthenticated route.
     pub fn pending(&self, handle: &str, now: Instant) -> Result<&AuthorizationRequest, Error> {
         let entry = &self.entries[self.pending_index(handle)?];
-        if now >= entry.expires() {
+        if !entry.live(now) {
             return Err(Error::InvalidGrant);
         }
         Ok(&entry.request)
@@ -324,6 +335,17 @@ impl GrantStore {
         mode: ConnectionMode,
         now: Instant,
     ) -> Result<ApprovedCode, Error> {
+        self.approve_local_connection(handle, local_client, mode, now, false)
+    }
+
+    pub(crate) fn approve_local_connection(
+        &mut self,
+        handle: &str,
+        local_client: &str,
+        mode: ConnectionMode,
+        now: Instant,
+        persistent: bool,
+    ) -> Result<ApprovedCode, Error> {
         self.prune(now);
         if !bounded(local_client, 128) {
             return Err(Error::InvalidRequest);
@@ -335,6 +357,7 @@ impl GrantStore {
             code,
             local_client: local_client.into(),
             mode,
+            persistent,
             until: now + CODE_TTL,
         };
         Ok(ApprovedCode {
@@ -357,14 +380,15 @@ impl GrantStore {
     fn issue(
         &self,
         now: Instant,
-        family_until: Instant,
+        family_until: Option<Instant>,
     ) -> Result<(Tokens, Digest32, Digest32, Instant), Error> {
         let (access_token, access) = self.fresh()?;
         let (refresh_token, refresh) = self.fresh()?;
         if same(&access, &refresh) {
             return Err(Error::Unavailable);
         }
-        let access_until = (now + ACCESS_TTL).min(family_until);
+        let until = now + ACCESS_TTL;
+        let access_until = family_until.map_or(until, |family| until.min(family));
         Ok((
             Tokens {
                 access_token,
@@ -407,6 +431,7 @@ impl GrantStore {
             code,
             local_client,
             mode,
+            persistent,
             ..
         } = &self.entries[index].stage
         else {
@@ -415,7 +440,7 @@ impl GrantStore {
         let code = *code;
         let local_client = local_client.clone();
         let mode = *mode;
-        let family_until = now + FAMILY_TTL;
+        let family_until = (!persistent).then_some(now + FAMILY_TTL);
         let (tokens, access, refresh, access_until) = self.issue(now, family_until)?;
         self.entries[index].stage = Stage::Active {
             code,
@@ -458,8 +483,11 @@ impl GrantStore {
         else {
             return Err(Error::InvalidGrant);
         };
-        if !same(refresh, &digest) || spent_refresh.len() >= MAX_ROTATIONS {
-            // A replay or excessive rotations forces fresh local approval.
+        if !same(refresh, &digest)
+            || (family_until.is_some() && spent_refresh.len() >= MAX_ROTATIONS)
+        {
+            // Known replay invalidates the family. Legacy sessions also retain
+            // their original absolute lifetime and rotation ceiling.
             self.entries.swap_remove(index);
             return Err(Error::InvalidGrant);
         }
@@ -469,11 +497,15 @@ impl GrantStore {
             refresh,
             spent_refresh,
             access_until,
+            family_until,
             ..
         } = &mut self.entries[index].stage
         else {
             return Err(Error::InvalidGrant);
         };
+        if family_until.is_none() && spent_refresh.len() == MAX_ROTATIONS {
+            spent_refresh.remove(0);
+        }
         spent_refresh.push(*refresh);
         *access = new_access;
         *refresh = new_refresh;
@@ -504,16 +536,18 @@ impl GrantStore {
             else {
                 return None;
             };
-            (now < *access_until && now < *family_until && same(access, &digest)).then_some(
+            (now < *access_until
+                && family_until.is_none_or(|until| now < until)
+                && same(access, &digest))
+            .then_some(
                 AccessIdentity {
                     local_client,
                     oauth_client: &entry.request.binding.client_id,
                     resource: &entry.request.binding.resource,
                     family: *code,
                     mode: *mode,
-                    access_remaining: (*access_until)
-                        .min(*family_until)
-                        .saturating_duration_since(now),
+                    access_remaining: access_until.saturating_duration_since(now),
+                    persistent: family_until.is_none(),
                 },
             )
         })
@@ -534,8 +568,45 @@ impl GrantStore {
             .retain(|entry| entry.request.binding.client_id != client_id);
     }
 
+    pub(crate) fn invalidate_unredeemed(&mut self, client_id: &str) {
+        self.entries.retain(|entry| {
+            entry.request.binding.client_id != client_id || matches!(entry.stage, Stage::Active { .. })
+        });
+    }
+
+    pub(crate) fn invalidate_pending(&mut self, client_id: &str) {
+        self.entries.retain(|entry| {
+            entry.request.binding.client_id != client_id || !matches!(entry.stage, Stage::Pending { .. })
+        });
+    }
+
+    /// Explicit local mode escalation for already redeemed persistent connections.
+    /// Pending codes and legacy expiring grants never gain native authority.
+    /// Return whether any legacy active family had to be revoked.
+    pub(crate) fn elevate_persistent_oauth_client(&mut self, client_id: &str, now: Instant) -> bool {
+        self.prune(now);
+        let mut reauth = false;
+        self.entries.retain_mut(|entry| {
+            if entry.request.binding.client_id != client_id {
+                return true;
+            }
+            match &mut entry.stage {
+                Stage::Active { mode, family_until: None, .. } => {
+                    *mode = ConnectionMode::Yolo;
+                    true
+                }
+                Stage::Active { .. } => {
+                    reauth = true;
+                    false
+                }
+                _ => false,
+            }
+        });
+        reauth
+    }
+
     /// Immediately downgrade any approved or active grant families for `client_id`
-    /// back to Standard so existing tokens can never re-elevate without fresh auth.
+    /// back to Standard. Persistent grants may later be elevated only by an explicit local mode switch.
     pub fn downgrade_oauth_client(&mut self, client_id: &str) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
@@ -565,7 +636,7 @@ impl GrantStore {
                 match &entry.stage {
                     Stage::Active {
                         mode, family_until, ..
-                    } if now < *family_until => Some(*mode),
+                    } if family_until.is_none_or(|until| now < until) => Some(*mode),
                     _ => None,
                 }
             })

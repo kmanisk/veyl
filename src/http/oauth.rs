@@ -179,11 +179,42 @@ pub(crate) fn compute_unified_binding(
     )
 }
 
+pub(crate) fn unified_state_binding(
+    settings: &Configuration,
+    config_path: &Path,
+) -> Result<(String, (u64, u64)), String> {
+    let oauth = settings.oauth.as_ref().ok_or("Unified OAuth settings missing")?;
+    let workspace = settings.workspace.as_ref().ok_or("Unified OAuth workspace missing")?;
+    let root_meta = std::fs::symlink_metadata(workspace).map_err(|_| "Root unavailable")?;
+    if !root_meta.is_dir() {
+        return Err("Root unavailable".into());
+    }
+    let root_fd = open_absolute_dir(workspace).map_err(|_| "Root unavailable")?;
+    let root_stat = rustix::fs::fstat(&root_fd).map_err(|_| "Root unavailable")?;
+    if (root_stat.st_dev, root_stat.st_ino) != (root_meta.dev(), root_meta.ino()) {
+        return Err("Root unavailable".into());
+    }
+    let durable_id = DurableObjectId::probe(&root_fd, &root_stat)
+        .map_err(|_| "Root filesystem identity unavailable")?;
+    let config_canonical = config_path.canonicalize().map_err(|_| "Policy unavailable")?;
+    let binding = compute_unified_binding(
+        &config_canonical,
+        &settings.oauth_binding_digest,
+        &oauth.local_client,
+        workspace,
+        &durable_id,
+    );
+    Ok((binding, (root_meta.dev(), root_meta.ino())))
+}
+
 impl Native {
     pub fn consent(&self, state: &State, bytes: &[u8]) -> Reply {
         // Keep the native shared policy lock through the actual approval
         // transaction. Failure to read policy must not block revocation.
         let current = state.policy.read().ok();
+        if current.is_none() && self.unified {
+            return simple(StatusCode::SERVICE_UNAVAILABLE, "Authorization state unavailable");
+        }
         let selected = current.as_ref().and_then(|(_, settings)| {
             self.client_index(settings, unix_seconds())
                 .map(|i| &settings.clients[i])
@@ -191,10 +222,17 @@ impl Native {
         let unified_ok = current
             .as_ref()
             .is_some_and(|(_, settings)| self.unified_ready(settings));
-        let profiles = current
+        let (profiles, interactive) = current
             .as_ref()
             .and_then(|(_, settings)| settings.jobs.as_ref())
-            .and_then(|(_, profiles)| profiles.oauth_summary(self.workspace_interactive).ok());
+            .map_or((None, false), |(_, profiles)| {
+                if self.unified {
+                    let (summary, interactive) = profiles.unified_oauth_summary(self.workspace_interactive);
+                    (Some(summary), interactive)
+                } else {
+                    (profiles.oauth_summary(self.workspace_interactive).ok(), self.workspace_interactive)
+                }
+            });
         let providers = if let Some(client) = selected {
             current
                 .as_ref()
@@ -209,13 +247,13 @@ impl Native {
         };
         let eligible = (selected.is_some() || unified_ok)
             && state.mutations.available()
-            && (!self.workspace_jobs
+            && (self.unified || !self.workspace_jobs
                 || profiles.is_some()
                     && state
                         .jobs
                         .as_ref()
                         .is_some_and(crate::jobs::Jobs::oauth_launch_available))
-            && (!self.workspace_interactive
+            && (self.unified || !self.workspace_interactive
                 || state
                     .jobs
                     .as_ref()
@@ -227,7 +265,7 @@ impl Native {
             jobs: self.workspace_jobs,
             upstreams: self.workspace_upstreams,
             commands: self.workspace_commands,
-            interactive: self.workspace_interactive,
+            interactive,
         };
         let tools = if let Some(client) = selected {
             let mut names: Vec<_> = client.tools.iter().map(|t| t.name()).collect();
@@ -264,7 +302,7 @@ impl Native {
                 "wait_seconds_max": 2, "ephemeral_worktree": false, "interactive": false
             });
         }
-        if self.workspace_interactive {
+        if interactive {
             scope["workspace_interactive"] = serde_json::json!(true);
             scope["interactive_session_scope"] = serde_json::json!({
                 "stdin": true, "pty": true, "resize": true, "offline": true,
@@ -332,8 +370,16 @@ impl Native {
         let default_mode = current
             .as_ref()
             .map_or(ConnectionMode::Standard, |(_, s)| s.default_mode);
-        self.server
-            .local_consent_with_default(bytes, eligible, scope, yolo_scope, default_mode)
+        let generation = match current.as_ref().filter(|_| self.unified) {
+            Some((policy, _)) => match policy.authorization_generation() {
+                Ok(value) => Some(value.unwrap_or_else(|| "legacy".to_owned())),
+                Err(_) => return simple(StatusCode::SERVICE_UNAVAILABLE, "Authorization generation unavailable"),
+            },
+            None => None,
+        };
+        self.server.local_consent_with_generation(
+            bytes, eligible, scope, yolo_scope, default_mode, generation.as_deref(),
+        )
     }
     pub fn open(origin: &str, settings: &Configuration, config_path: &Path, automated: Option<serde_json::Value>, funnel:bool) -> Result<Self, String> {
         // Public ingress is selected only by automated onboarding after
@@ -513,25 +559,7 @@ impl Native {
             }
         }
         let canonical = dir.canonicalize().map_err(|_| "State directory unavailable")?;
-        let root_meta = std::fs::symlink_metadata(workspace).map_err(|_| "Root unavailable")?;
-        if !root_meta.is_dir() {
-            return Err("Root unavailable".into());
-        }
-        let root_fd = open_absolute_dir(workspace).map_err(|_| "Root unavailable")?;
-        let root_stat = rustix::fs::fstat(&root_fd).map_err(|_| "Root unavailable")?;
-        if (root_stat.st_dev, root_stat.st_ino) != (root_meta.dev(), root_meta.ino()) {
-            return Err("Root unavailable".into());
-        }
-        let durable_id = DurableObjectId::probe(&root_fd, &root_stat)
-            .map_err(|_| "Root filesystem identity unavailable")?;
-        let config_canonical = config_path.canonicalize().map_err(|_| "Policy unavailable")?;
-        let binding = compute_unified_binding(
-            &config_canonical,
-            &settings.oauth_binding_digest,
-            &oauth_cfg.local_client,
-            workspace,
-            &durable_id,
-        );
+        let (binding, root_identity) = unified_state_binding(settings, config_path)?;
         let operator = mcp_gateway::core::session::random_id::<32>()
             .map_err(|_| "Secure randomness unavailable")?;
         let config_val = serde_json::json!({
@@ -546,6 +574,12 @@ impl Native {
             None,
             initialize,
         )?;
+        let policy_path = config_path.to_owned();
+        let server = server.with_connection_codes().with_policy_admission(move || {
+            use mcp_gateway::core::oauth::Error;
+            let guard = super::operator::PolicyFile::try_admit(&policy_path).map_err(|_| Error::Unavailable)?;
+            Ok(Box::new(guard))
+        });
         let server = match ingress {
             oauth_http::IngressKind::TailscaleFunnel => server.with_funnel_ingress(),
             oauth_http::IngressKind::CloudflareTunnel => server.with_cloudflare_ingress(),
@@ -567,7 +601,7 @@ impl Native {
             verifier: None,
             root: workspace.clone(),
             durable_policy: Some(settings.oauth_binding_digest),
-            durable_root: Some((root_meta.dev(), root_meta.ino())),
+            durable_root: Some(root_identity),
             durable_state_dir: Some(canonical),
         })
     }
@@ -650,7 +684,9 @@ impl Native {
             jobs: self.workspace_jobs,
             upstreams: self.workspace_upstreams,
             commands: self.workspace_commands,
-            interactive: self.workspace_interactive,
+            interactive: self.workspace_interactive && settings.jobs.as_ref().is_some_and(
+                |(_, profiles)| profiles.has_oauth_interactive(),
+            ),
         };
         let (tools, actions) = unified_oauth_tools(settings, scope, yolo);
         let expires_at = identity.expires_at.max(now.saturating_add(1));

@@ -29,6 +29,11 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
+    if args == ["--oauth-persistent-format"] {
+        println!("{}", update_cli::OAUTH_PERSISTENT_FORMAT);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "update") {
         return update_cli::run(&args[1..]);
     }
@@ -72,8 +77,13 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             .map_err(|_| "job resource ceilings unavailable".into());
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|arg| arg == "yolo") {
-        return mode_cli::legacy(&args[1..]);
+    if args.first().is_some_and(|arg| arg == "yolo" || arg == "standard") {
+        // Historical yolo subcommands retain their existing parser.
+        if args[0] == "yolo" && args.get(1).is_some_and(|a|
+            matches!(a.to_str(), Some("enable" | "disable" | "reset" | "status" | "set"))) {
+            return mode_cli::legacy(&args[1..]);
+        }
+        return mode_cli::run(&args);
     }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "goal") {
@@ -127,6 +137,13 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     if args.len() == 1 && args[0] == "--git-tool-worker" {
         return jobs::git_tool_worker()
             .map_err(|_| "Git tool worker confinement unavailable".into());
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--shared-route-guard")
+    {
+        return crate::tailnet::oauth_provider::shared_guard_main(&args[1..]);
     }
     #[cfg(target_os = "linux")]
     if args

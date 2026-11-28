@@ -19,7 +19,8 @@ pub(crate) struct Family {
     refresh: String,
     spent: Vec<String>,
     access_until_ms: u64,
-    family_until_ms: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    family_until_ms: Option<u64>,
 }
 
 impl Family {
@@ -33,7 +34,7 @@ impl Family {
         self.client == oauth_client
             && self.local_client == local_client
             && self.access_until_ms > now_ms
-            && self.family_until_ms > now_ms
+            && self.family_until_ms.is_none_or(|until| until > now_ms)
             && decode(&self.code).is_ok_and(|code| same(&code, expected_code))
     }
 
@@ -49,8 +50,12 @@ impl Family {
         self.mode
     }
 
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.family_until_ms.is_none()
+    }
+
     pub(crate) fn is_unexpired(&self, now_ms: u64) -> bool {
-        self.family_until_ms > now_ms && self.access_until_ms > now_ms
+        self.family_until_ms.is_none_or(|until| until > now_ms)
     }
 }
 
@@ -87,7 +92,7 @@ impl GrantStore {
                 else {
                     return None;
                 };
-                if *family_until <= now {
+                if family_until.is_some_and(|until| until <= now) {
                     return None;
                 }
                 Some((|| {
@@ -103,7 +108,9 @@ impl GrantStore {
                         refresh: encode(refresh),
                         spent: spent_refresh.iter().map(encode).collect(),
                         access_until_ms: deadline(*access_until, now, epoch_ms)?,
-                        family_until_ms: deadline(*family_until, now, epoch_ms)?,
+                        family_until_ms: family_until
+                            .map(|until| deadline(until, now, epoch_ms))
+                            .transpose()?,
                     })
                 })())
             })
@@ -128,9 +135,11 @@ impl GrantStore {
                 || !bounded(local, 128)
                 || !validate(&family.client, &family.redirect, &family.resource)
                 || family.spent.len() > MAX_ROTATIONS
-                || family.family_until_ms < saved_ms
-                || family.family_until_ms - saved_ms > FAMILY_TTL.as_millis() as u64
-                || family.access_until_ms > family.family_until_ms
+                || family.family_until_ms.is_some_and(|until| {
+                    until < saved_ms
+                        || until - saved_ms > FAMILY_TTL.as_millis() as u64
+                        || family.access_until_ms > until
+                })
                 || family.access_until_ms.saturating_sub(saved_ms) > ACCESS_TTL.as_millis() as u64
             {
                 return Err(Error::InvalidRequest);
@@ -153,12 +162,13 @@ impl GrantStore {
                 }
             }
             let binding = Binding::new(&family.client, &family.redirect, &family.resource)?;
-            if family.family_until_ms <= epoch_ms {
+            if family.family_until_ms.is_some_and(|until| until <= epoch_ms) {
                 continue;
             }
-            let family_until = now
-                .checked_add(Duration::from_millis(family.family_until_ms - epoch_ms))
-                .ok_or(Error::InvalidRequest)?;
+            let family_until = family.family_until_ms.map(|until| {
+                now.checked_add(Duration::from_millis(until - epoch_ms))
+                    .ok_or(Error::InvalidRequest)
+            }).transpose()?;
             let access_until = now
                 .checked_add(Duration::from_millis(
                     family.access_until_ms.saturating_sub(epoch_ms),
@@ -241,6 +251,48 @@ mod tests {
         assert!(resumed.snapshot(t, 1_001_000).unwrap().is_empty());
     }
     #[test]
+    fn persistent_connection_renews_after_long_gap_and_bounded_rotation_history() {
+        let now = Instant::now();
+        let mut store = GrantStore::default();
+        let pending = store.begin(
+            AuthorizationRequest::new(binding(), C, "S256", None).unwrap(), now,
+        ).unwrap();
+        let digest = token_digest(&pending).unwrap();
+        assert!(store.pending_digest(&digest, now));
+        assert!(!store.pending_digest(&digest, now + PENDING_TTL));
+        let code = store.approve_local_connection(
+            &pending, "local", ConnectionMode::Yolo, now, true,
+        ).unwrap().code;
+        assert!(!store.pending_digest(&digest, now));
+        assert!(store.approve_local(&pending, "local", now).is_err());
+        let issued = store.exchange(&code, &binding(), V, now).unwrap();
+        let family = store.authenticate(&issued.access_token, R, now).unwrap().family;
+        let original = issued.refresh_token.clone();
+        let epoch = 1_000_000;
+        let snapshot = store.snapshot(now, epoch).unwrap();
+        let mut malformed = serde_json::to_value(&snapshot[0]).unwrap();
+        malformed.as_object_mut().unwrap().remove("family_until_ms");
+        assert!(serde_json::from_value::<Family>(malformed).is_err());
+        assert!(snapshot[0].is_persistent());
+        let after = epoch + (FAMILY_TTL.as_millis() as u64) * 90;
+        let mut restored = GrantStore::restore(snapshot, epoch, after, now, "local", valid).unwrap();
+        assert!(restored.authenticate(&issued.access_token, R, now).is_none());
+        let mut tokens = issued;
+        let mut recent = String::new();
+        for _ in 0..=MAX_ROTATIONS {
+            recent = tokens.refresh_token;
+            tokens = restored.refresh(&recent, "client", R, now).unwrap();
+        }
+        let active = restored.authenticate(&tokens.access_token, R, now).unwrap();
+        assert_eq!(active.family, family);
+        assert_eq!(active.mode, ConnectionMode::Yolo);
+        assert!(restored.refresh(&original, "client", R, now).is_err());
+        assert!(restored.authenticate(&tokens.access_token, R, now).is_some());
+        assert!(restored.refresh(&recent, "client", R, now).is_err());
+        assert!(restored.authenticate(&tokens.access_token, R, now).is_none());
+    }
+
+    #[test]
     fn restore_checks_expiry_clock_binding_and_duplicate_digests() {
         let t = Instant::now();
         let mut s = GrantStore::default();
@@ -255,7 +307,7 @@ mod tests {
         malformed[0].refresh = malformed[0].access.clone();
         assert!(GrantStore::restore(malformed, 1_000_000, 1_000_000, t, "local", valid).is_err());
         let mut malformed = snap();
-        malformed[0].family_until_ms += 1;
+        *malformed[0].family_until_ms.as_mut().unwrap() += 1;
         assert!(GrantStore::restore(malformed, 1_000_000, 1_000_000, t, "local", valid).is_err());
         let mut expired =
             GrantStore::restore(snap(), 1_000_000, 1_900_000, t, "local", valid).unwrap();

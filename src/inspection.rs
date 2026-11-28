@@ -160,11 +160,34 @@ fn inspect(
             &reserved,
         );
     }
-    let root = client
+    let workspace_root = client
         .mutation_root
         .as_ref()
         .ok_or("Workspace unavailable")?;
-    let relative = match args.get("path") {
+    // Native YOLO permits explicit host paths. Pin the selected directory
+    // (or a file's parent) and retain the existing protected-path filters.
+    // Standard continues using only its original workspace descriptor.
+    let absolute = args.get("path").and_then(Value::as_str)
+        .filter(|raw| Path::new(raw).is_absolute());
+    let native_path = if let Some(raw) = absolute {
+        if client.mode != mcp_gateway::security::policy::ExecutionMode::Yolo
+            || raw.len() >= 1024 || raw.as_bytes().contains(&0)
+            || Path::new(raw).components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Use a root-relative path in Standard; native paths must be valid absolute paths".into());
+        }
+        let target = Path::new(raw);
+        let (anchor, relative) = if tool == Tool::FileInfo && target.file_name().is_some() {
+            (target.parent().ok_or("Invalid host path")?, PathBuf::from(target.file_name().unwrap()))
+        } else {
+            (target, PathBuf::new())
+        };
+        Some((MutationRoot::open_host_parent(anchor).map_err(|_| "Host path unavailable")?, relative))
+    } else { None };
+    let root = native_path.as_ref().map(|(root, _)| root).unwrap_or(workspace_root);
+    let relative = if let Some((_, relative)) = &native_path {
+        relative.as_path()
+    } else { match args.get("path") {
         None => Path::new(""),
         Some(value) => {
             let raw = value
@@ -184,7 +207,10 @@ fn inspect(
                 Path::new(raw)
             }
         }
-    };
+    }};
+    let display_path = |path: &Path| if native_path.is_some() {
+        root.path().join(path)
+    } else { path.to_path_buf() };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let reserved = |path: &Path| {
         let full = root.path().join(path);
@@ -245,7 +271,7 @@ fn inspect(
             }
         }
         return Ok(json!({
-            "path": relative.to_string_lossy(),
+            "path": display_path(relative),
             "exists": true,
             "type": ftype,
             "size_bytes": stat.st_size.max(0) as u64,
@@ -257,13 +283,17 @@ fn inspect(
     let directory = open_beneath_dir(root.directory(), relative)
         .map_err(|_| "Directory unavailable or outside workspace")?;
     if matches!(tool, Tool::ProjectContext | Tool::SystemContext) {
-        return context::inspect(
+        let mut result = context::inspect(
             &directory,
             relative,
             args,
             tool == Tool::SystemContext,
             &reserved,
-        );
+        )?;
+        if native_path.is_some() {
+            result["path_base"] = json!(root.path());
+        }
+        return Ok(result);
     }
     let mut walk = Walk {
         reserved: &reserved,
@@ -326,7 +356,7 @@ fn inspect(
                 };
                 entries.push(json!({
                     "name": name_str,
-                    "path": full_rel.to_string_lossy(),
+                    "path": display_path(&full_rel),
                     "type": ftype,
                     "size_bytes": size,
                     "mtime_unix": mtime,
@@ -354,7 +384,7 @@ fn inspect(
                 };
                 entries.push(json!({
                     "name": name,
-                    "path": path.to_string_lossy(),
+                    "path": display_path(path),
                     "type": ftype,
                     "size_bytes": size,
                 }));
@@ -363,7 +393,7 @@ fn inspect(
             .map_err(|e| e.to_string())?;
         }
         return Ok(json!({
-            "path": relative.to_string_lossy(),
+            "path": display_path(relative),
             "entries": entries,
             "count": entries.len(),
             "truncated": entries.len() >= max_items || walk.truncated,
@@ -448,6 +478,10 @@ fn inspect(
         let mut tree =
             tree_node(&directory, relative, 0, max_depth, &mut walk).map_err(|e| e.to_string())?;
         tree["truncated"]=json!(walk.truncated);
+        if native_path.is_some() {
+            tree["path"] = json!(display_path(relative));
+            tree["name"] = json!(root.path().file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "/".into()));
+        }
         return Ok(tree);
     }
     if tool == Tool::SearchFiles {
@@ -471,7 +505,7 @@ fn inspect(
         let complete = walk.visit(&directory, relative, false, 0, &mut |path, entry| {
             if matches.len() >= 100 || budget == 0 { return Ok(false); }
             if !content && path.file_name().is_some_and(|name| name.to_string_lossy().contains(query)) {
-                matches.push(json!({"path":path}));
+                matches.push(json!({"path":display_path(path)}));
             }
             if content && let Entry::File(file, len) = entry && len <= 65_536 && len <= budget {
                 budget -= len;
@@ -481,7 +515,7 @@ fn inspect(
                     && let Ok(text) = std::str::from_utf8(&bytes)
                 {
                     for (idx, line) in text.lines().enumerate().filter(|(_,l)|l.contains(query)) {
-                        matches.push(json!({"path":path,"line":idx+1,"excerpt":line.chars().take(200).collect::<String>()}));
+                        matches.push(json!({"path":display_path(path),"line":idx+1,"excerpt":line.chars().take(200).collect::<String>()}));
                         if matches.len() == 100 || serde_json::to_vec(&matches)?.len() >= 40_000 { return Ok(false); }
                     }
                 }
@@ -504,7 +538,11 @@ fn inspect(
     let _permit = GIT_WORKER
         .try_lock()
         .map_err(|_| "A Git inspection is already running")?;
-    git_snapshot(directory, relative, operation, &mut walk)
+    let mut result = git_snapshot(directory, relative, operation, &mut walk)?;
+    if native_path.is_some() {
+        result["path_base"] = json!(root.path());
+    }
+    Ok(result)
 }
 
 enum Entry {

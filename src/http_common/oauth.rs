@@ -64,23 +64,34 @@ fn https_uri(value: &str) -> Option<Uri> {
 }
 
 /// Explicitly configured public HTTPS origin, never inferred from Host.
-/// One dedicated root origin in this checkpoint; shared /veyl mounts
-/// remain on the existing legacy adapter.
+/// Root origins and the explicitly reserved shared OAuth mount are supported.
+/// Arbitrary issuer paths remain rejected.
+pub const SHARED_OAUTH_PATH: &str = "/veyl-oauth";
+
 pub struct Resource {
     origin: String,
     resource: String,
+    authority: String,
+    prefix: String,
 }
 
 impl Resource {
     pub fn new(origin: &str) -> Result<Self, Error> {
         let uri = https_uri(origin).ok_or(Error::InvalidRequest)?;
         let authority = uri.authority().ok_or(Error::InvalidRequest)?;
-        if origin != format!("https://{authority}") {
+        let base = format!("https://{authority}");
+        let prefix = if origin == base {
+            ""
+        } else if authority.port().is_none() && origin == format!("{base}{SHARED_OAUTH_PATH}") {
+            SHARED_OAUTH_PATH
+        } else {
             return Err(Error::InvalidRequest);
-        }
+        };
         Ok(Self {
             origin: origin.into(),
             resource: format!("{origin}/mcp"),
+            authority: authority.to_string(),
+            prefix: prefix.into(),
         })
     }
 
@@ -115,8 +126,8 @@ impl Resource {
 
     pub fn challenge(&self) -> String {
         format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"{SCOPE}\"",
-            self.origin
+            "Bearer resource_metadata=\"https://{}/.well-known/oauth-protected-resource{}/mcp\", scope=\"{SCOPE}\"",
+            self.authority, self.prefix
         )
     }
 }
@@ -488,6 +499,18 @@ mod tests {
             "https://node.example\r\nX: a",
         ] {
             assert!(Resource::new(origin).is_err(), "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn shared_issuer_uses_rfc8414_and_rfc9728_paths() {
+        let resource = Resource::new("https://node.example/veyl-oauth").unwrap();
+        assert_eq!(resource.resource(), "https://node.example/veyl-oauth/mcp");
+        assert_eq!(resource.authorization_metadata()["issuer"], "https://node.example/veyl-oauth");
+        assert_eq!(resource.authorization_metadata()["registration_endpoint"], "https://node.example/veyl-oauth/oauth/register");
+        assert_eq!(resource.challenge(), "Bearer resource_metadata=\"https://node.example/.well-known/oauth-protected-resource/veyl-oauth/mcp\", scope=\"mcp\"");
+        for bad in ["https://node.example:10000/veyl-oauth", "https://node.example/veyl-oauth/", "https://node.example/veyl-oauth/../", "https://node.example/veyl-oauth?x=1"] {
+            assert!(Resource::new(bad).is_err(), "{bad}");
         }
     }
 

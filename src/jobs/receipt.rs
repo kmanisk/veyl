@@ -33,6 +33,8 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<super::session::OAuthBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_policy: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_launch: Option<super::session::LaunchAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_authority: Option<super::session::NativeAuthority>,

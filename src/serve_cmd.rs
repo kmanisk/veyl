@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,12 +18,13 @@ use crate::http::operator::{PolicyFile, parse_document, verify_approvals};
 use crate::http::{UnifiedRuntimeOptions, UnifiedTunnelLaunch};
 use crate::unified;
 
-const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --cloudflare] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer] [--no-ui] [--local] [--listen 127.0.0.1:PORT] [--funnel-port 8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
-                       Initialize unified ~/.local/state/veyl state (or resume existing state), configure the tunnel, print the HTTPS /mcp URL and local approval link, and run the gateway.";
+const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --cloudflare] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer | --migrate-empty-oauth-issuer] [--open-ui] [--local] [--listen 127.0.0.1:PORT] [--funnel-port 443|8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
+                       Initialize unified ~/.local/state/veyl state (or resume existing state), configure the tunnel, print the public MCP URL, and run the gateway.";
 const DOWN_HELP: &str = "Usage: veyl down\nGracefully stop the running unified Veyl gateway (foreground serve or veyl.service) and tear down only its owned tunnel.";
 const STATUS_HELP: &str = "Usage: veyl status [--config PATH] [--json]\nDisplay unified registry state, default_mode, active runtime/service, tunnel, static clients, and OAuth registrations.";
 const CLIENTS_HELP: &str = "Usage: veyl clients [list | revoke <ID_OR_NAME>] [--yes] [--config PATH]\nList static and OAuth clients or immediately revoke one client cleanly.";
-const SERVE_HELP: &str = "Usage: veyl serve [--config PATH] [--listen 127.0.0.1:PORT] [--tailscale | --cloudflare | --local] [--funnel-port 8443|10000] [--funnel-socket PATH] [--open-ui]\n\
+const SERVE_HELP: &str = "Usage: veyl serve [--config PATH] [--listen 127.0.0.1:PORT] [--tailscale | --cloudflare | --local] [--funnel-port 443|8443|10000] [--funnel-socket PATH] [--open-ui]\n\
+                          veyl serve recover-shared-oauth [--config PATH] [--funnel-socket PATH]\n\
                           veyl serve plan --config PATH [--listen 127.0.0.1:PORT] [--live] [--state-file PATH] [--wait-seconds N]\n\
                           Run the single unified Veyl gateway runtime in the foreground (invoked by `veyl up` and `veyl.service`).";
 
@@ -32,9 +33,9 @@ fn confirm_yolo(yes: bool) -> Result<(), String> {
         return Ok(());
     }
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err("YOLO requires typed local confirmation ('YOLO') or --yes; refusing non-interactive elevation".into());
+        return Err("YOLO requires local confirmation or --yes".into());
     }
-    eprint!("YOLO sets default_mode=yolo (grants native host-user access when approved). Type YOLO to confirm: ");
+    eprint!("YOLO allows full Linux user access. Enable? [y/N] ");
     io::stderr()
         .flush()
         .map_err(|_| "Cannot display confirmation")?;
@@ -42,7 +43,7 @@ fn confirm_yolo(yes: bool) -> Result<(), String> {
     io::stdin()
         .read_line(&mut answer)
         .map_err(|_| "Cannot read confirmation")?;
-    if answer.trim() != "YOLO" {
+    if !crate::mode_cli::affirmative(&answer) {
         return Err("Cancelled; no mode or state changed".into());
     }
     Ok(())
@@ -69,53 +70,41 @@ fn confirm_revoke(label: &str, yes: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn select_workspace(default: PathBuf, state_dir: &Path) -> Result<PathBuf, String> {
-    let normalize = |candidate: PathBuf| -> Result<PathBuf, String> {
-        let canon = candidate
-            .canonicalize()
-            .map_err(|_| format!("Workspace unavailable: {}", candidate.display()))?;
-        open_operator_dir(&canon).map_err(|_| "Workspace must be an existing owner-accessible directory")?;
-        if canon.starts_with(state_dir) || state_dir.starts_with(&canon) || !canon.is_dir() {
-            return Err("Choose an existing workspace separate from ~/.local/state/veyl".into());
-        }
-        Ok(canon)
-    };
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return normalize(default);
+fn select_workspace(candidate: PathBuf, state_dir: &Path) -> Result<PathBuf, String> {
+    let canon = candidate
+        .canonicalize()
+        .map_err(|_| format!("Workspace unavailable: {}", candidate.display()))?;
+    open_operator_dir(&canon).map_err(|_| "Workspace must be an existing owner-accessible directory")?;
+    if canon.starts_with(state_dir) || state_dir.starts_with(&canon) || !canon.is_dir() {
+        return Err("Choose an existing workspace separate from ~/.local/state/veyl".into());
     }
-    loop {
-        eprintln!("Workspace directory [default: {}]:", default.display());
-        eprint!("Path (Enter for default): ");
-        io::stderr()
-            .flush()
-            .map_err(|_| "Cannot display workspace prompt")?;
-        let mut line = String::new();
-        if io::stdin()
-            .read_line(&mut line)
-            .map_err(|_| "Cannot read workspace selection")?
-            == 0
-        {
-            return normalize(default);
-        }
-        let chosen = line.trim();
-        let candidate = if chosen.is_empty() {
-            default.clone()
-        } else {
-            let p = PathBuf::from(chosen);
-            if !p.is_absolute() {
-                eprintln!("Use an absolute directory path.");
-                continue;
-            }
-            p
-        };
-        match normalize(candidate) {
-            Ok(canon) => return Ok(canon),
-            Err(err) => eprintln!("{err}"),
-        }
-    }
+    Ok(canon)
 }
 
 pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
+    if args.first().and_then(|a| a.to_str()) == Some("recover-shared-oauth") {
+        let mut cfg = None;
+        let mut sock = None;
+        let mut iter = args[1..].iter();
+        while let Some(arg) = iter.next() {
+            match arg.to_str() {
+                Some("--config") if cfg.is_none() => {
+                    cfg = Some(PathBuf::from(iter.next().ok_or(SERVE_HELP)?));
+                }
+                Some("--funnel-socket") if sock.is_none() => {
+                    sock = Some(PathBuf::from(iter.next().ok_or(SERVE_HELP)?));
+                }
+                _ => return Err(SERVE_HELP.into()),
+            }
+        }
+        let path = match cfg {
+            Some(path) => path,
+            None => unified::config_path(&unified::home_dir()?),
+        };
+        let recovered = crate::tailnet::oauth_provider::recover_shared(&path, sock.as_deref())?;
+        println!("SHARED_OAUTH_RECOVERED={recovered}");
+        return Ok(());
+    }
     if args.first().and_then(|a| a.to_str()).is_some_and(|sub| {
         matches!(
             sub,
@@ -168,8 +157,8 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
                     .next()
                     .and_then(|v| v.to_str())
                     .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|p| matches!(p, 8443 | 10000))
-                    .ok_or("Funnel port must be 8443 or 10000")?;
+                    .filter(|p| matches!(p, 443 | 8443 | 10000))
+                    .ok_or("Funnel port must be 443, 8443 or 10000")?;
                 funnel_port = Some(port);
             }
             Some("--funnel-socket") if funnel_socket.is_none() => {
@@ -195,6 +184,11 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         return Err("Legacy ~/.veyl-login session is active; stop it before starting veyl serve".into());
     }
 
+    let recovery_path = config_override.clone().unwrap_or_else(|| unified::config_path(&home));
+    if recovery_path.exists() {
+        let _runtime = unified::acquire_serve_lock(&home)?;
+        crate::mode_cli::recover_global_mode(&recovery_path)?;
+    }
     let cfg_path = if let Some(explicit) = config_override {
         explicit
     } else {
@@ -206,6 +200,7 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
     };
 
     let _serve_lock = unified::acquire_serve_lock(&home)?;
+    crate::mode_cli::recover_global_mode(&cfg_path)?;
     let (control, _socket_cleanup) = unified::bind_control_socket(&home)?;
 
     let policy = PolicyFile::lock(&cfg_path, false)?;
@@ -234,10 +229,13 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         .as_ref()
         .is_some_and(|o| o.enabled && !o.state_dir.join("oauth-state.json").exists());
 
+    let is_shared_443 = funnel_port == Some(443)
+        || (funnel_port.is_none() && settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443));
     let listen = listen_override.unwrap_or_else(|| {
         // Preserve the conventional local endpoint for migrated static clients.
         // OAuth-only profiles need no fixed local MCP port.
         if !settings.clients.is_empty()
+            || settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443)
             || (settings.oauth.is_none() && settings.tailnet.is_none() && settings.cloudflare.is_none())
         {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7331)
@@ -245,6 +243,9 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
         }
     });
+    if !force_local && is_shared_443 {
+        crate::tailnet::oauth_provider::validate_shared_port(listen.port())?;
+    }
 
     let systemd_unit = std::env::var_os("INVOCATION_ID").is_some();
     crate::http::run_unified(UnifiedRuntimeOptions {
@@ -257,6 +258,89 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         status_path: unified::runtime_status_path(&home),
         systemd_unit,
     })
+}
+
+/// Archive the empty prior issuer by switching the authoritative policy to a
+/// new private state directory. The old sealed state and policy are retained.
+fn migrate_empty_shared_issuer(home:&Path, cfg:&Path, socket:Option<PathBuf>)->Result<(),String>{
+    use mcp_gateway::security::{durable_id::DurableObjectId,linux_fs::{open_absolute_dir,publish_new}};
+    use rustix::fs::{self,Mode};
+    let _guard=unified::acquire_serve_lock(home)?;
+    let plan=crate::tailnet::oauth_provider::Plan::detect(socket.clone(),Some(443))?;
+    let policy=PolicyFile::lock(cfg,true)?;
+    let bytes=policy.bytes()?;
+    let old=parse_clients(cfg,&bytes)?;
+    verify_approvals(&old)?;
+    let tail=old.tailnet.as_ref().filter(|t|matches!(t.mcp_https_port,8443|10000)&&t.funnel.is_none()&&!t.shared_funnel)
+        .ok_or("Migration requires the existing dedicated OAuth Funnel profile")?;
+    let oauth=old.oauth.as_ref().filter(|o|o.enabled).ok_or("Missing enabled OAuth profile")?;
+    let origin=format!("https://{}:{}",tail.hostname,tail.mcp_https_port);
+    if plan.origin()!=format!("https://{}/veyl-oauth",tail.hostname) {
+        return Err("Shared route hostname differs from saved issuer".into());
+    }
+    let workspace=old.workspace.as_ref().ok_or("Missing workspace")?;
+    let root=open_absolute_dir(workspace).map_err(|_|"Workspace unavailable")?;
+    let stat=fs::fstat(&root).map_err(|_|"Workspace identity unavailable")?;
+    let id=DurableObjectId::probe(&root,&stat).map_err(|_|"Workspace identity unavailable")?;
+    let canonical=cfg.canonicalize().map_err(|_|"Policy unavailable")?;
+    let binding=crate::http::oauth::compute_unified_binding(&canonical,&old.oauth_binding_digest,&oauth.local_client,workspace,&id);
+    let _old_registry=oauth_http::lock_empty_issuer(&oauth.state_dir,&origin,&binding)?;
+    let state=unified::state_root(home);
+    if state.join(".migration-pending").symlink_metadata().is_ok() {
+        let _ = crate::tailnet::oauth_provider::recover_shared(cfg, socket.as_deref());
+        return Err("Interrupted unified migration pending; recover state before migrating issuer".into());
+    }
+    let dir=open_operator_dir(&state).map_err(|_|"Private state unavailable")?;
+    let name="oauth-shared-443";
+    let new_state=state.join(name);
+    let mut doc=parse_document(&bytes)?;
+    doc["tailscale_serve"]["mcp_https_port"]=json!(443);
+    doc["oauth"]["state_dir"]=json!(new_state);
+    let mut encoded=serde_json::to_vec_pretty(&doc).map_err(|_|"Cannot encode migrated policy")?;
+    encoded.push(b'\n');
+    let _=parse_clients(cfg,&encoded)?;
+    let audit=AuditSink::open_with_limits(old.audit_log.as_deref().ok_or("Missing audit ledger")?,old.audit_limits)
+        .map_err(|_|"Cannot open audit ledger")?;
+    let backup = state.join("clients.pre-shared-oauth.json");
+    match std::fs::symlink_metadata(&backup) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.permissions().mode() & 0o777 != 0o600
+                || std::fs::read(&backup).ok().as_deref() != Some(bytes.as_slice())
+            {
+                return Err("Cannot retain prior policy; existing backup is never overwritten".into());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            publish_new(&dir,std::ffi::OsStr::new("clients.pre-shared-oauth.json"),&bytes)
+                .map_err(|_|"Cannot retain prior policy; existing backup is never overwritten")?;
+        }
+        Err(_) => return Err("Cannot inspect prior policy backup".into()),
+    }
+    match std::fs::symlink_metadata(&new_state) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.permissions().mode() & 0o777 != 0o700
+                || std::fs::read_dir(&new_state).map_or(true, |mut d| d.next().is_some())
+            {
+                return Err("Cannot reuse shared issuer state directory; inspect existing directory".into());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::mkdirat(&dir,name,Mode::from_raw_mode(0o700)).map_err(|_|"Cannot create fresh shared issuer state; inspect existing directory")?;
+            fs::fsync(&dir).map_err(|_|"Cannot sync new issuer directory")?;
+        }
+        Err(_) => return Err("Cannot inspect shared issuer state directory".into()),
+    }
+    policy.commit_edit(&doc,"@shared-oauth-issuer",|phase|{
+        audit.record_runtime_mode("local_operator","shared_oauth_issuer_migration","standard",phase,
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
+    })?;
+    println!("Previous OAuth issuer and policy retained; a fresh shared issuer requires new local approval.");
+    Ok(())
 }
 
 pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
@@ -276,7 +360,8 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     let mut yes = false;
     let mut service = false;
     let mut adopt_oauth_issuer = false;
-    let mut no_ui = false;
+    let mut migrate_empty_issuer = false;
+    let mut open_ui = false;
     let mut listen: Option<SocketAddrV4> = None;
     let mut funnel_port = None;
     let mut funnel_socket = None;
@@ -299,7 +384,9 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
             Some("--yes" | "--confirm-native") => yes = true,
             Some("--service") => service = true,
             Some("--adopt-oauth-issuer") if !adopt_oauth_issuer => adopt_oauth_issuer = true,
-            Some("--no-ui") => no_ui = true,
+            Some("--migrate-empty-oauth-issuer") if !migrate_empty_issuer => migrate_empty_issuer = true,
+            Some("--open-ui") => open_ui = true,
+            Some("--no-ui") => open_ui = false,
             Some("--listen") if listen.is_none() => {
                 let raw = options.next().and_then(|v| v.to_str()).ok_or(UP_HELP)?;
                 listen = Some(raw.parse::<SocketAddrV4>().map_err(|_| "Invalid IPv4 127.0.0.1 listener")?);
@@ -309,8 +396,8 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                     .next()
                     .and_then(|v| v.to_str())
                     .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|p| matches!(p, 8443 | 10000))
-                    .ok_or("Funnel port must be 8443 or 10000")?;
+                    .filter(|p| matches!(p, 443 | 8443 | 10000))
+                    .ok_or("Funnel port must be 443, 8443 or 10000")?;
                 funnel_port = Some(port);
             }
             Some("--funnel-socket") if funnel_socket.is_none() => {
@@ -344,6 +431,14 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     {
         return Err("--adopt-oauth-issuer retains the saved Tailscale origin; do not override the provider or port".into());
     }
+    if migrate_empty_issuer && (adopt_oauth_issuer || funnel_port != Some(443) || use_cloudflare || local_only || yolo) {
+        return Err("Use --migrate-empty-oauth-issuer with --funnel-port 443 alone; do not change permission mode or provider concurrently".into());
+    }
+    if !local_only && funnel_port == Some(443)
+        && let Some(addr) = listen
+    {
+        crate::tailnet::oauth_provider::validate_shared_port(addr.port())?;
+    }
     if yolo {
         confirm_yolo(yes)?;
     }
@@ -359,9 +454,18 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
         return Err("Veyl gateway is already running; inspect with 'veyl status' or stop with 'veyl down'".into());
     }
 
-    let reconcile_status = unified::ensure_reconciled_with_issuer(&home, adopt_oauth_issuer)?;
     let cfg_path = unified::config_path(&home);
+    if cfg_path.exists() {
+        let _runtime = unified::acquire_serve_lock(&home)?;
+        crate::mode_cli::recover_global_mode(&cfg_path)?;
+    }
+    let reconcile_status = unified::ensure_reconciled_with_issuer(&home, adopt_oauth_issuer).inspect_err(|_| {
+        let _ = crate::tailnet::oauth_provider::recover_shared(&cfg_path, funnel_socket.as_deref());
+    })?;
     let state_dir = unified::state_root(&home);
+    if migrate_empty_issuer {
+        migrate_empty_shared_issuer(&home, &cfg_path, funnel_socket.clone())?;
+    }
 
     let cf_from_flags = if use_cloudflare || cf_hostname.is_some() || cf_tunnel.is_some() || cf_credentials.is_some() {
         let host = cf_hostname.ok_or(
@@ -434,7 +538,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
             let plan = crate::tailnet::oauth_provider::Plan::detect(funnel_socket.clone(), funnel_port)?;
             let uri: hyper::Uri = plan.origin().parse().map_err(|_| "Invalid Tailscale origin")?;
             let host = uri.host().unwrap_or_default().to_owned();
-            let port = uri.port_u16().unwrap_or(8443);
+            let port = uri.port_u16().unwrap_or(443);
             let admin_port = if port == 9443 { 10443 } else { 9443 };
             doc["tailscale_serve"] = json!({
                 "hostname": host,
@@ -446,9 +550,6 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 "state_dir": oauth_dir,
                 "local_client": "veyl-oauth",
             });
-        }
-        if yolo {
-            doc["default_mode"] = json!("yolo");
         }
         let mut encoded = serde_json::to_vec_pretty(&doc).map_err(|_| "Cannot serialize policy")?;
         encoded.push(b'\n');
@@ -478,12 +579,21 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
         if existing.workspace.as_deref() != Some(chosen.as_path()) {
             return Err("Unified workspace already configured; resume without conflicting --root or update explicitly".into());
         }
-    } else if yolo {
-        crate::mode_cli::run(&["yolo".into(), "--yes".into()])?;
+    }
+    if yolo {
+        // The same global transition also handles an existing registry
+        // requiring bootstrap, without changing the public URL output format.
+        let reauth = crate::mode_cli::apply_global_mode(&home, &cfg_path, crate::http::operator::Mode::NativeYolo)?;
+        if reauth {
+            eprintln!("Legacy OAuth connections need reauthorization.");
+        }
     }
 
     // Print expected endpoints clearly before starting runtime/service.
     let current = PolicyFile::preview(&cfg_path)?;
+    if funnel_port.is_some_and(|p| current.tailnet.as_ref().is_none_or(|t|t.mcp_https_port!=p)) {
+        return Err("Configured Funnel port differs; migrate the saved issuer explicitly rather than overriding it".into());
+    }
     if !local_only {
         if let Some(cf) = &current.cloudflare {
             println!("PUBLIC_MCP_URL={}/mcp", cf.origin());
@@ -494,12 +604,8 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
             println!("PUBLIC_MCP_URL={}/mcp", plan.origin());
         }
     }
-    if let Some(admin) = current.admin_listen {
-        if admin.port() != 0 {
-            println!("LOCAL_APPROVAL_URL=http://{}/dashboard", admin);
-        } else {
-            println!("LOCAL_APPROVAL_URL=http://127.0.0.1:<ephemeral>/dashboard");
-        }
+    if !local_only && current.oauth.as_ref().is_some_and(|oauth| oauth.enabled) {
+        println!("Pair using veyl connect.");
     }
 
     if service {
@@ -528,7 +634,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     if let Some(sock) = funnel_socket {
         serve_args.extend(["--funnel-socket".into(), sock.into_os_string()]);
     }
-    if !no_ui {
+    if open_ui {
         serve_args.push("--open-ui".into());
     }
     serve(&serve_args)
@@ -543,13 +649,20 @@ pub(crate) fn down(args: &[OsString]) -> Result<(), String> {
         return Err(DOWN_HELP.into());
     }
     let home = unified::home_dir()?;
+    let cfg = unified::config_path(&home);
     if crate::service_cli::veyl_unit_is_active(&home)? {
         crate::service_cli::run(&["stop".into()])?;
+        let _ = crate::tailnet::oauth_provider::recover_shared(&cfg, None);
         println!("Veyl service stopped cleanly.");
         return Ok(());
     }
     if unified::shutdown_live_foreground(&home)? {
+        let _ = crate::tailnet::oauth_provider::recover_shared(&cfg, None);
         println!("Veyl gateway stopped cleanly.");
+        return Ok(());
+    }
+    if crate::tailnet::oauth_provider::recover_shared(&cfg, None)? {
+        println!("Stale shared OAuth Tailscale route disabled.");
         return Ok(());
     }
     println!("Veyl gateway is not running.");
@@ -658,18 +771,17 @@ pub(crate) fn status(args: &[OsString]) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return Ok(());
     }
-    println!("State root: {}", unified::state_root(&home).display());
-    println!("Default mode: {}", settings.default_mode.as_str());
-    if let Some(ws) = &settings.workspace {
-        println!("Workspace: {}", ws.display());
+    println!("Veyl: {}", out["runtime"].as_str().unwrap_or("stopped"));
+    println!("Mode: {}", settings.default_mode.as_str());
+    println!("Clients: {} static, {} OAuth ({} connected)",
+        settings.clients.len(), oauth_regs.len(),
+        oauth_regs.iter().filter(|r| r["active_families"].as_u64().unwrap_or(0) > 0).count());
+    if !audit_ok {
+        println!("Warning: audit verification failed");
     }
-    println!("Runtime: {}", out["runtime"].as_str().unwrap_or("stopped"));
     if let Some(info) = &runtime_info {
         if let Some(mcp) = info["mcp_listen"].as_str() {
-            println!("MCP listen: {mcp}");
-        }
-        if let Some(admin) = info["admin_listen"].as_str() {
-            println!("Dashboard: http://{admin}/dashboard");
+            println!("Local MCP: {mcp}");
         }
         if let Some(url) = info["public_mcp_url"].as_str() {
             println!(
@@ -680,25 +792,6 @@ pub(crate) fn status(args: &[OsString]) -> Result<(), String> {
     }
     if legacy_unit_active {
         println!("Warning: legacy mcp-gateway.service is active");
-    }
-    println!("Static clients ({}):", settings.clients.len());
-    for c in &settings.clients {
-        println!(
-            "  {}  mode={}  {}",
-            c.id,
-            c.mode.public_label(),
-            if c.is_disabled() { "disabled" } else { "enabled" }
-        );
-    }
-    println!("OAuth clients ({}):", oauth_regs.len());
-    for r in &oauth_regs {
-        println!(
-            "  {}  mode={}  active_families={}  name={}",
-            r["client_id"].as_str().unwrap_or("?"),
-            r["mode"].as_str().unwrap_or("standard"),
-            r["active_families"].as_u64().unwrap_or(0),
-            r["client_name"].as_str().unwrap_or("Unnamed"),
-        );
     }
     Ok(())
 }
@@ -824,10 +917,11 @@ pub(crate) fn clients(args: &[OsString]) -> Result<(), String> {
                     return Err("Failed revoking live OAuth client".into());
                 }
             } else {
-                let oauth = settings
-                    .oauth
-                    .as_ref()
-                    .ok_or("OAuth state not configured")?;
+                let _runtime = unified::acquire_serve_lock(&home)?;
+                let policy = PolicyFile::lock(&cfg, false)?;
+                let settings = policy.snapshot()?;
+                verify_approvals(&settings)?;
+                let oauth = settings.oauth.as_ref().ok_or("OAuth state not configured")?;
                 if !oauth_http::revoke_stopped_client(&oauth.state_dir, &oauth.local_client, &cid)? {
                     return Err(format!("Unknown OAuth client: {cid}"));
                 }

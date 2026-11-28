@@ -1,23 +1,50 @@
 # Connect ChatGPT to Veyl through Tailscale Funnel
 
-## Direct OAuth (unified `veyl up` / `veyl serve`)
+## Connect with one code
 
-Create a custom MCP connection in ChatGPT where supported by the account
-and client. Use the HTTPS `/mcp` URL printed by `veyl up` (or low-level
-`veyl oauth setup --funnel`), OAuth dynamic client registration, scope `mcp`,
-and PKCE S256. Approve each exact connection locally in the dashboard
-(where `default_mode` preselects `standard` or `yolo` without auto-approving).
-Use a dedicated synthetic read-only workspace first, and a separate bounded
-tmpfs profile for write/command testing in Standard mode.
-The standalone Plugin Creator experiment is optional and deferred; it
-created a desktop-oriented package, not a verified web OAuth connection.
-The direct creation form previously failed before successful registration.
-Do not infer a platform-wide outage or confirmed incompatibility from
-that error. See [direct remote plan](development/DIRECT_REMOTE_PLAN.md)
-for live acceptance. ChatGPT account write capability and Android use
-are unverified; test each rather than inferring them from the creation UI.
+1. From the workspace you want to share, run `veyl up`. Veyl reuses your
+   saved workspace and HTTPS endpoint on later starts. You can select a
+   workspace on first run with `--root PATH`.
+2. In ChatGPT, add a custom MCP plugin using the `PUBLIC_MCP_URL` printed
+   by Veyl. For a shared HTTPS :443 installation, the URL is
+   `https://<host>/veyl-oauth/mcp`. Select OAuth if ChatGPT asks, then
+   start the tool scan or connection.
+3. The Veyl authorization page opened by ChatGPT displays a code. Run
+   `veyl connect` in another terminal and paste the code at the prompt.
+   `veyl connect CODE` also works. The prompt keeps it out of shell history.
+4. The page returns to ChatGPT automatically. The connection can now
+   discover and call its authorized tools.
 
-## Existing bearer / secret-path compatibility (0.5.0-beta)
+A code expires after five minutes and can be used once. Start the
+connection again if the code expires or Veyl restarts before the exchange.
+New connections use the configured default mode. Standard keeps access
+scoped. If the default is YOLO, confirm with `y`, `yes` or `yolo`
+(case-insensitive) before granting Linux user access. The terminal shows
+the callback host. Only enter a code from the connection you started.
+
+OAuth discovery, dynamic client registration and PKCE run automatically.
+The connection remains authorized across gateway restarts while the client
+retains its refresh credentials. Locally confirmed `veyl yolo` and
+`veyl standard` update all enabled clients and paired persistent connections without another
+browser login. The core tool catalog stays stable; authorization is checked
+at call time. Use `system_info` to inspect the effective mode, workspace
+and authorized tools. Native YOLO `run_command` accepts a command or argv
+and uses the same supervised runner as `exec_command`; Standard only
+accepts approved profiles. Native read-only inspection accepts explicit
+absolute paths, retaining protected-path filters. Older expiring OAuth grants
+still require reauthorization on elevation. Refresh ChatGPT's plugin catalog
+once after upgrading from an older release; direct upstream tool catalogs
+may also need refreshing when providers or grants change. Use `veyl clients list` to find the client
+and `veyl clients revoke ID` to disconnect it. Older connections retain
+their existing authorization and token lifetime. The local dashboard
+remains available for optional grant inspection and legacy approval.
+
+ChatGPT supports OAuth for authenticated custom MCP servers. It opens the
+authorization page as part of the connection. Account and workspace
+settings control custom plugin and tool availability.
+[OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
+
+## Existing bearer and secret-path compatibility
 
 Veyl's public MCP route is opt-in. Use a dedicated Veyl client and
 credential. Keep the dashboard on private Tailscale Serve. Funnel

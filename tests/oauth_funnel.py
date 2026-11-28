@@ -139,6 +139,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if s.reject_post or self.headers.get("If-Match")!=f'"{s.revision}"':
                 self.send_json(412,{})
                 return
+            if getattr(s, "allow_shared", False):
+                paths = {"/veyl-oauth/", "/veyl-oauth/.well-known/veyl-serve",
+                         "/.well-known/oauth-protected-resource/veyl-oauth/mcp",
+                         "/.well-known/oauth-authorization-server/veyl-oauth"}
+                prior = copy.deepcopy(data)
+                expected = copy.deepcopy(s.state)
+                for state in (prior, expected):
+                    handlers = state["Web"][HOST+":443"]["Handlers"]
+                    for path in paths:
+                        handlers.pop(path, None)
+                if prior != expected:
+                    self.send_json(400,{})
+                    return
+                s.state=data
+                s.revision+=1
+                self.send_json(200,{})
+                return
             added=set(data.get("Foreground",{}))-set(s.state.get("Foreground",{}))
             if len(added)!=1 or not added.issubset(s.sessions):
                 self.send_json(400,{})

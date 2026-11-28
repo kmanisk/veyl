@@ -80,10 +80,7 @@ impl Jobs {
             {
                 return Err(invalid());
             }
-            use std::os::unix::fs::MetadataExt;
-            if !oauth_yolo && !std::fs::metadata(&profile.executable)
-                .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o6022 == 0)
-            {
+            if !oauth_yolo && !profile.oauth_safe(interactive_allowed) {
                 return Err(invalid());
             }
             if !oauth_yolo {
@@ -223,6 +220,7 @@ impl Jobs {
             root: root.path().to_owned(),
             session,
             oauth: oauth_binding,
+            oauth_policy: policy.oauth.map(|oauth| oauth.config.to_owned()),
             oauth_launch: policy.session.and_then(super::session::LaunchAuthority::new),
             native_authority: policy.native_authority.map(super::session::NativeAuthority::new),
             cwd: root.path().to_owned(),
@@ -284,6 +282,7 @@ impl Jobs {
             nonce: receipt.launch_nonce.clone(),
             session: receipt.session.clone(),
             oauth: receipt.oauth.clone(),
+            oauth_policy: receipt.oauth_policy.clone(),
             scoped: scope.is_some(),
             native_home: policy.full.then(|| std::env::var_os("HOME")).flatten().map(Into::into),
             yolo: receipt.yolo,

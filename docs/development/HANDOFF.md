@@ -1,5 +1,161 @@
 # Gateway Milestone 1 — Working Handoff
 
+## 2026-11-29 — connect-r8-authorization verified handoff (ready for BridgeDev independent verification)
+
+Candidate source at `~/.local/share/veyl-development/candidates/connect-r8-authorization/source` (`0.8.1-beta`) is built, verified, and staged for ChatGPT/BridgeDev independent verification. Production (`0.8.1-beta` `connect-r3` in `veyl.service`), canonical `~/Projects/veyl`, `R7_BASELINE_SHA256SUMS`, original r7 evidence, external `bridge-*.py` harnesses, and locked lab pins are untouched.
+
+- **Staged binary**: `../release-0.8.1-beta-connect-r8/veyl` (SHA-256 `d2419ee9af7450551b3ba118a8922a8ff03681025ce5b1e185a11c1e849eabf7`, manifest `../release-0.8.1-beta-connect-r8/SHA256SUMS`).
+- **Source manifest**: `../SOURCE_SHA256SUMS-0.8.1-beta-connect-r8`.
+- **Key fixes completed beyond Codex checkpoint**:
+  1. Operator-approved removal of `START_FREE` (38 GiB minimum admission gate) in `tests/guarded_cargo.py`, `tests/test_guarded_cargo.py` (`6/6`), and `AGENTS.md` while keeping the 15 GiB emergency cutoff, lock, serial offline `--locked -j 1`, and 0.5 s monitoring.
+  2. Live CLI `global_mode` control-socket precondition (`expected_generation` + `expected_policy_sha256` checked under exclusive policy lock unless recovering) so held/stale requests cannot overwrite newer committed global decisions (`HTTP 409`).
+  3. Live quarantined OAuth recovery (`Server::apply_global_mode(..., recovering=true)` + `Durable::recover_global`): reloads verified on-disk `oauth-state.json` on live Standard recovery when `state.failed == true`, applies Standard atomically across registry and active grant families, clears quarantined deliveries/poison flag, and preserves fail-closed quarantine on any validation error.
+  4. `veyl init` (`src/local_cli.rs`) emits `"default_mode": "standard"` consistently, and `src/mode_cli/transition.rs` fixes `AuditPhase` imports and post-parse `settings.audit_log` lookup for `last_interrupted_global_generation`.
+  5. Note on multi-call test aliases: suites invoking `veyl-monitor` via `Path.resolve()` (`linux_features.py`, `dynamic_jobs.py`, `updater_lifecycle.sh`) require hardlinked/copied `veyl-monitor` aliases rather than symlinks so `argv[0]` preserves `"veyl-monitor"`.
+
+## 2026-11-28 — connect-r8 AGY authorization repair handoff
+
+All global mode decisions use an authoritative serialized transaction spanning static policy and durable OAuth. In addition:
+- Stale-decision ordering on Unix control socket: live CLI global requests inspect and transmit both `expected_generation` and `expected_policy_sha256`. The daemon rejects stale or competing requests held on the socket with HTTP 409 Conflict (`"Stale global authorization decision; inspect current mode and retry"`), ensuring a delayed YOLO decision cannot overwrite a committed Standard decision.
+- Marker consistency: pending transaction marker is normalized to constant `@global-authorization` (0600) to match BridgeDev's `bridge-durable-boundary.py` contract, while recovery parses the interrupted generation from the audit ledger intent record or existing marker format.
+- Dashboard signature match: `snapshot.apply_global_mode` in `src/http/dashboard.rs` now properly accepts optional precondition, resolving Rust compilation failure.
+- Guard preservation: restored `AGENTS.md`, `tests/guarded_cargo.py`, and `tests/test_guarded_cargo.py` to the strict 38 GiB admission limit matching baseline.
+
+## 2026-11-28 — connect-r8 authorization handoff
+
+All global decisions use the exclusive policy file lock. Live CLI sends one
+owner-socket message before taking any write lock. The authenticated dashboard
+calls the same gateway transaction directly. A stopped CLI takes the serve
+lifetime lock before the policy lock and verifies the persisted OAuth binding
+against the exact policy and workspace. Native writers take policy before OAuth
+state or durable OAuth admission locks. The detached job runner already holds
+a job-store lock at spawn, so it uses a nonblocking shared policy guard before
+the durable grant guard. Existing process input uses the current policy digest
+and its own shared grant guard.
+
+The policy lock covers creation of `.clients.json.policy-pending` (0600),
+publication of the OAuth snapshot and policy, publication of the owner-only
+`.clients.json.policy-generation`, durable audit, and marker removal. Each store
+uses staged writes, fsync, rename, and parent directory fsync. The generation
+sidecar preserves the existing policy and OAuth snapshot formats. The marker
+names the decision generation. Public OAuth work acquires shared
+policy admission before locking OAuth state, including code delivery, exchange
+and refresh. Existing MCP sessions re-admit each tool call. A signed OAuth job
+receipt carries the policy path for the spawn guard. Existing receipts remain
+readable, and work that reached process spawn follows the established supervision
+and revocation rules. Global success in the ledger records that both stores and
+static approval outcomes were durable. The marker governs when admission opens.
+
+On restart, an outstanding global marker triggers a Standard reset before
+listeners or issuer binding open. Recovery can read the old durable OAuth snapshot
+when its inner interruption is specifically from a global operation. It never
+replays elevation. Audit links the recovered generation and records the new
+Standard decision. A normal restart with no marker preserves durable modes.
+A failure that poisons live OAuth storage requires restart. Corrupt state, an
+unrelated interrupted OAuth operation, binding mismatches, bad clock, and an
+unavailable ledger can block recovery and leave admission closed. This checkpoint
+does not infer or repair a split left by r7 without a marker. Existing r7 split
+state requires a fresh operator Standard decision before relying on the policy.
+Pending in-memory OAuth codes and deliveries expire across restart as before.
+Legacy isolated OAuth profiles retain their separate operator entry points.
+Use the same candidate binary for the gateway and operator commands when
+verifying the transaction. An r7 writer can still publish static policy using
+its old protocol while an r8 gateway is live.
+
+After storage pressure subsides, run in this worktree under the unprivileged
+BridgeDev environment with write access to the shared guard and loopback sockets.
+
+```sh
+python3 -B tests/guarded_cargo.py check --all-targets --features test-hooks
+python3 -B tests/guarded_cargo.py test --features test-hooks -- --test-threads=1
+python3 -B tests/guarded_cargo.py build --bin veyl --features test-hooks
+python3 -B tests/global_authorization.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/persistent_mode_switch.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/registry_cli.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/connection_code.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/shared_oauth.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/unified_lifecycle_e2e.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/process_sessions.py "$HOME/Projects/veyl/target/debug/veyl"
+python3 -B tests/guarded_cargo.py clippy --all-targets --features test-hooks -- -D warnings
+python3 -B tests/guarded_cargo.py build --release --bin veyl
+```
+
+For an r7 negative control use the exact r7 ELF as the first argument to
+`tests/global_authorization.py` and select
+`test_stale_approval_issued_code_and_delivery`. The crash and concurrency
+fixtures use r8 publication hooks and need no legacy split interleaving.
+The independent `cross_store.py` is preserved byte-for-byte. Run the existing
+locked acceptance harness separately with its pinned suites against the
+unhooked candidate when available. A runnable r8 build, runtime evidence,
+and exact operator acceptance remain pending.
+
+## 2026-11-28 — Streamlined global permissions, CLI, TUI and goal verification (connect-r7; candidate only)
+
+- Operator UX: `veyl yolo` / `veyl standard` are global short commands for existing enabled static and OAuth clients and future pairings. Explicit per-client overrides remain available and a later global selection resets them; disabled clients stay disabled. The local dashboard global selector and TUI Clients Y/S keys now apply globally; individual changes remain available via CLI/dashboard. Legacy commands remain supported behind `veyl help advanced`; no MCP capability removals. Unified mode-change output is a concise activation line, with warning only when legacy OAuth needs reauthorization. Short status retains JSON compatibility; native CLI consent for up, mode and connect accepts case-insensitive y/yes/yolo, rejects blank/no/other, and retains local TTY/explicit flag checks. Connect output reports approval without browser instructions.
+- Health/Integrations are read-only scrollable TUI overviews: Enter/mouse detail actions, sort/filter hints, and selection markers removed. Real goals passed durable create/update/checkpoint/restart/pause/resume/complete/cancel and signed job linkage. Bounded runner fixture tested correction/retry/deadline/recovery/detached controls. Persistent OAuth goal and job ownership survives mode switches, refresh and restart. No claim that a ChatGPT model automatically continues a goal without client turns or configured adapter.
+- Root causes found during verification: r6 short yolo alias was normalized into a static-only explicit-config command; r7 fixes it. A PTY pairing test hit real rate limits when rapidly pairing nine clients; isolated each answer in a fresh disposable gateway, without modifying limits. Rust onboarding assertions initially expected superseded help/output; updated candidate-owned presentation assertions and retained actual state readback and negative checks. No locked suite changed.
+- Exact release: ../release-0.8.1-beta-connect-r7/veyl SHA-256 49ed0ab0480be56a74fd1b6b600d14d2868eec309230d79fe39c85ec8c45d9b6. Guarded Clippy and release build exit 0 (mx0om3as-rkgtt4); Rust 152/152 exit 0 (mx0oqw1t-7j2gad). Targeted black-box 43/43: persistent_mode_switch 10/10 (including all nine PTY confirmation outcomes, same credentials/session, goal completion and dashboard global changes); registry_cli 2/2, connection_code 3/3, shared_oauth 12/12, unified_lifecycle_e2e 6/6, chatgpt_oauth_locales 1/1 (mx0ooyhq-2xwbt6); durable_goals 3/3, goal_runner 5/5, tui_operator 1/1 (mx0oodb7-4ni9hv). Existing Python subprocess ResourceWarnings remain. 28 historical pins verified (mx0oprz1-6dtlqg). Static policy and OAuth changes use separate durable transactions, not a single atomic transaction; cross-store crash/concurrent pairing and independent security acceptance remain required. Full matrix, actual external model-driven goal adapter, and locked executable suites not rerun for r7.
+- Production connect-r3 unchanged, veyl.service active PID 375990; canonical main clean/synced. No deployment, commit, push, publication, version bump, or live mode change. Codex requested to independently test combined r7 checkpoint before exact operator approval.
+
+## 2026-11-28 — Persistent mode switching and native command compatibility (connect-r5; candidate only)
+
+Live Veyl1 OAuth pairing succeeded; after user refresh the connected ChatGPT tool catalog exposed 126 tools. Direct Veyl1 exec_command /usr/bin/pwd completed in native YOLO (job d65afb9bf4ac8b429c6b73d68089931e, exit 0); run_command previously required a configured profile, and native absolute list_directory was rejected. Candidate retains already redeemed persistent OAuth token families and owner IDs across explicit local mode changes (live single/all and stopped), revokes legacy expiring grants and pending approvals on elevation, maintains Standard per-call permission checks, advertises stable core tool names/schemas, provides effective mode/workspace/authorized tools through system_info, and routes native run_command argv/command through the existing audited ExecCommand path only when both grants permit. Native absolute read-only inspection pins the selected directory or file parent and retains mandatory/optional protected-path filters. Direct upstream schemas remain grant-dependent; generic upstream tools remain available in core discovery. Dashboard text and CHATGPT.md updated. Existing live connect-r3 service and registration preserved.
+
+Candidate ELF: ../release-0.8.1-beta-connect-r5/veyl, SHA-256 346e705e9c29d2bc08b88f4a56f0e2d35ceda986a0a5c8d02ccdd4f669921400. Guarded Clippy zero warnings and optimized build PASS (mx0o323n-rd4uyo); new persistent_mode_switch.py fails against connect-r3 and passes final r5, exercising same access token/session, refresh after stopped switch, stable core schema, two-client isolation, native command and absolute inspection, protected-path denial, downgrade, job ownership, bulk switching and revocation. Initial test used a protected fixture ancestor; corrected to an unrelated directory and normalized trailing slash without weakening protection. Final regression process mx0o62sd-p0881h exit 0: persistent_mode_switch 1/1, connection_code 3/3, shared_oauth 12/12, unified_lifecycle 6/6. Locales 1/1 and guarded Rust 152/152 PASS (mx0o6oml-2w506t); 28/28 historical pins verified. Existing Python suites emitted subprocess pipe ResourceWarnings. Full 54-script and locked acceptance reruns not executed on r5; independent security review and exact candidate approval required before production promotion. No changes to live routes, installed binaries, mode, or registration; no push or publication.
+
+## 2026-11-28 — 0.8.1-beta single-code onboarding deployed locally (`connect-r3`, Git push & publish held)
+
+`veyl 0.8.1-beta` (`../release-0.8.1-beta-connect-r3/veyl`, `12601232` bytes, SHA-256 `233e8c2996aeb7724becccb4f1e669c8dd1c02011ed1c8fd59f0ebc636ff0952`) is installed at `~/.local/bin/veyl` and `~/.cargo/bin/veyl`, running live in `veyl.service` (`MainPID 375990`, `--shared-route-guard` `PID 375995`, `ExecStopPost` intact):
+
+- **Operator ChatGPT connection flow**: Add `https://onyx.tail646579.ts.net/veyl-oauth/mcp` as a custom MCP connection in ChatGPT; when Veyl shows the 5-minute code, run `veyl connect` in a local terminal and paste it (browser returns to ChatGPT automatically).
+- **Clean state & preserved assets**: Obsolete zero-family test registration `18ad4ae021654f6ef65f81c116a2e5da77cd1e8a94b2462c990db4b4d0d987df` was revoked (`oauth_registrations: []`, nothing auto-approved); static clients (`chatgpt`, `codex`, `agy` in `yolo`), `29` jobs, `veyl audit verify` (`VALID`, `2964` records), `/veyl/`, and BridgeDev `:443 / -> 127.0.0.1:3000` (`AllowFunnel[443]=true`) are preserved.
+- **Recovery artifacts**: Pre-upgrade snapshot under `~/.local/share/veyl-development/artifacts/pre-0.8.1-beta-connect-r3-backup/` and updater rollback bundle `/home/onyx/.veyl-update-backups/8939763cc8d1a10d26ef66f74fb7eed3` (`update_cli.rs` refuses incompatible downgrades onto `0.8.1-beta` without `--oauth-persistent-format` once a persistent connection exists).
+- **Held remote actions**: Canonical `main` sync/push, GitHub release, and `crates.io` publication remain held until operator ChatGPT verification + MCP tool test succeeds.
+
+## 2026-11-28 — One-code ChatGPT onboarding candidate
+
+Continue from `shared-oauth.wNEgOTWH/source`, base commit
+`a52f470ee1a0b6428198bbeeb5abdf2e883b44fd`. The operator flow is
+`veyl up`, add the printed HTTPS MCP URL in ChatGPT, and paste the code
+into `veyl connect` in a second terminal. See [ChatGPT](../CHATGPT.md) and
+[Clients](../CLIENTS.md). Use `veyl up --open-ui` if the dashboard is wanted.
+
+The terminal control socket uses the existing exact OAuth authorization
+transaction. A browser digest polls for completion without making durable
+audit writes. Pending codes and unredeemed OAuth codes expire. Once the
+exchange succeeds the sealed registry stores rotating credentials by digest.
+New persistent OAuth state requires a compatible executable for recovery.
+Keep the original endpoint, policy, audit ledger and registry together.
+
+The exact review bundle is `../release-0.8.1-beta-connect-r2`.
+Its `veyl` SHA-256 is `dc2173bc6f3166ddc3a27de5fe31b85a613c78ccdee759f42d12c66013572b27`. Use the source manifest
+`../SOURCE_SHA256SUMS-0.8.1-beta-connect` and
+`../AGY_HANDOFF-0.8.1-beta-connect.md` for test and recovery instructions.
+The production service is still on the earlier deployed executable.
+Independent AGY verification and an operator-led ChatGPT connection remain
+release gates.
+
+## 2026-11-28 — real ChatGPT OAuth authorization compatibility (candidate only)
+
+The real ChatGPT client completed discovery and DCR on shared HTTPS :443, but its authorize request returned HTTP 400 invalid_request. Operator supplied the nine query parameter names; the additional `ui_locales` field was absent from the eight-name authorization allowlist. Reproduced with `tests/chatgpt_oauth_locales.py` against deployed ELF f8ba13a8... (process mx0h0jmy-bf9g03, exit 1, exact 400). Added only `ui_locales` to the allowlist, intentionally ignoring its value, with all existing size/duplicate/unknown field, resource, redirect, scope, PKCE, and consent checks unchanged. New test exercises full shared OAuth round trip and duplicate/unknown negative controls. Original source file retained at ../pre-ui-locales/oauth_http.rs; original release ELF and manifest unchanged. Guarded Clippy passed. Guarded optimized build and regression process mx0h0xle-1ps4kw running at checkpoint; not yet accepted or installed. No version bump or publication. Production remains the previously deployed 0.8.1-beta; manual removal of the optional UI locale query parameter may permit the operator's existing login to proceed without weakening authentication.
+
+## 2026-11-28 — 0.8.1-beta deployed live on shared HTTPS :443 (Git push & publish held)
+
+`veyl 0.8.1-beta` (`../release-0.8.1-beta/veyl`, SHA-256 `f8ba13a8cecb9c414bc15a76a6cc2db8512ab910918de1c877f21bc14d9ed8de`) is installed at `~/.local/bin/veyl` and `~/.cargo/bin/veyl`, running `veyl.service` (`MainPID 292843`) on shared HTTPS `:443`:
+
+- **Live MCP URL**: `https://onyx.tail646579.ts.net/veyl-oauth/mcp` (legacy `:10000` foreground lease retired; `/veyl/` remains disabled; BridgeDev `/ -> 127.0.0.1:3000` and `AllowFunnel[443]=true` preserved).
+- **Local approval UI**: `http://127.0.0.1:7332/dashboard` (`oauth_registrations: []`, ready for the operator's fresh interactive ChatGPT login without any pre-approved OAuth client).
+- **Verified**: live HTTPS PRM/AS discovery (`200`), unauthenticated `/veyl-oauth/mcp` (`401` + `www-authenticate`), live DCR + PKCE authorize consent prompt + immediate revocation cleanup, live `SIGKILL` recovery (`PID 292635` -> `292843`) with `--shared-route-guard` + `ExecStopPost`, `veyl audit verify` (`VALID`, `2948` records), `29` jobs, and `chatgpt`/`codex`/`agy` `yolo` static clients preserved (`pre-0.8.1-beta-backup` saved under `~/.local/share/veyl-development/artifacts/pre-0.8.1-beta-backup/`).
+- **Pending operator authorization**: Git `main` sync/push, `v0.8.1-beta` tag/GitHub release, and `crates.io` publish (`0.8.0-beta` untouched).
+
+## 2026-11-28 — shared HTTPS OAuth candidate verified (awaiting approval for cutover)
+
+Verified shared HTTPS `:443` OAuth candidate (`../release-shared-oauth/veyl`, `0.8.0-beta`, `12527240` bytes, SHA-256 `c623a1dec2bf10c5f27e6794ab6a3c17043310a63edcf3e39818c84ce6dfc807`, `SHA256SUMS` present) in `/home/onyx/.local/share/veyl-development/candidates/shared-oauth.wNEgOTWH/source`:
+
+- **Crash safety & recovery**: Shared `:443` refuses privileged/ephemeral loopback ports, supervises a `--shared-route-guard` socket-pinning child (`#![forbid(unsafe_code)]`) holding the bound `TcpListener` FD across crashes/`SIGKILL` until CAS Serve teardown disables `/veyl-oauth/`, PRM, and AS routes, runs `ExecStopPost` `veyl serve recover-shared-oauth` in `veyl.service`, recovers cleanly on startup failures, and hardens `--migrate-empty-oauth-issuer` with `.migration-pending` interrupted-migration rollback safety.
+- **Checks passed on exact ELF `c623a1dec2bf10c5...`**: Clippy (`0` warnings), Rust tests (`151/151`), full `52/52` script matrix (`shared_oauth.py` `12/12`, `unified_lifecycle_e2e.py` `6/6`, `oauth_funnel.py` `4` pass/`1` skipped host-tmpfs, `single_updater` & `policy_recovery`, `systemd_lifecycle`, `unified_service`, `installed_upstreams`, `onboarding_browser`, `tui_operator`), isolated systemd `ExecStopPost` shared-OAuth `SIGKILL`/orphan test (`SYSTEMD_EXECSTOPPOST_SHARED_OAUTH_PASS`), and locked suite (`28/28` pins, `19/28` suites / `228/287` subcases per `LEGACY_FAILURES.md`).
+- **Pending operator gate**: Do not overwrite `0.8.0-beta` on GitHub/`crates.io`. Awaiting explicit operator approval of this candidate and next release version (`0.8.1-beta` or `0.9.0-beta`) to perform the versioned build, production cutover (`veyl up --funnel-port 443 --migrate-empty-oauth-issuer --service --no-ui` after stopping/uninstalling the `0.8.0-beta` unit lacking `ExecStopPost`), live real-HTTPS `:443 /veyl-oauth/mcp` verification + test-client cleanup (leaving `oauth_registrations: []` for fresh user login), canonical `main` sync/tag/push, GitHub release, and `crates.io` publish.
+
 ## 2026-11-28 — 0.8.0-beta deployed live and published
 
 Canonical release commit `d86e166760fcdb2b69114d6f852247a700768f7f` (`tag: v0.8.0-beta`), GitHub release `https://github.com/kmanisk/veyl/releases/tag/v0.8.0-beta`, and `crates.io` crate `veyl 0.8.0-beta` (`checksum: b82aebae4b3025623159246c05982dda2e4da3e4973ef7c1fefcb4933dfeb05f`) are live. Accepted release ELF (`../release-0.8.0-beta-verified/veyl`, `veyl 0.8.0-beta`, SHA-256 `4af1a48993666e1ee4bbdb6b1c20c3a6c0e1fc629be6285a03c60932e00843c4`, archived under `~/.local/share/veyl-development/artifacts/d86e166760fcdb2b69114d6f852247a700768f7f/`) is installed at `~/.local/bin/veyl` and `~/.cargo/bin/veyl`, with `veyl.service` running unified ingress (`https://onyx.tail646579.ts.net:10000/mcp` public OAuth + `127.0.0.1:7331` local MCP + `127.0.0.1:7332` dashboard).

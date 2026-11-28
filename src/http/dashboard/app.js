@@ -771,10 +771,10 @@ async function changeClient(action, client, mode, oauth = false) {
   const message = action === "revoke"
     ? "Revoke access for " + client + "?"
     : action === "default"
-      ? "Use " + label + " as the default for new OAuth approvals? Existing grants stay in place."
+      ? "Switch all enabled clients and new connections to " + label + "?"
       : "Change " + client + " to " + label + "?";
   const warning = mode === "yolo"
-    ? "\n\nNative YOLO grants host-user access, including Veyl state. OAuth clients must still complete local consent."
+    ? "\n\nYOLO allows full Linux user access. Existing persistent clients stay paired."
     : "";
   if (!window.confirm(message + warning)) return;
   if (oauth) await request("oauth", {action, client_id:client, ...(mode && {mode}), confirm:true});
@@ -1605,7 +1605,7 @@ async function loadOAuth() {
   if (generation !== oauthGeneration || byId("dashboard").hidden) return;
   const list = byId("oauth-registrations");
   list.replaceChildren();
-  add(list,"p","Default approval mode for new OAuth clients: " + (result.default_mode === "yolo" ? "YOLO (preselected; explicit confirmation still required)" : "Standard (workspace-scoped)"));
+  add(list,"p","Global mode: " + (result.default_mode === "yolo" ? "YOLO (preselected; explicit confirmation still required)" : "Standard (workspace-scoped)"));
   if (!result.registrations.length) add(list,"p","No registered OAuth clients.");
   for (const registration of result.registrations) {
     const card = add(list,"div","");
@@ -1623,7 +1623,7 @@ async function loadOAuth() {
       toYolo.type = "button";
       toYolo.disabled = !result.eligible;
       toYolo.onclick = async () => {
-        if (!window.confirm("Switch OAuth client " + registration.client_id + " to YOLO?\n\nExisting Standard tokens will be revoked immediately and the remote client must re-authorize with YOLO consent. Native commands can access Veyl state and any data available to the gateway user.")) return;
+        if (!window.confirm("Switch OAuth client " + registration.client_id + " to YOLO?\n\nExisting persistent connections will acquire native access immediately; older expiring grants require reauthorization. Native commands can access Veyl state and any data available to the gateway user.")) return;
         toYolo.disabled = true;
         try {
           const switched = await request("oauth",{action:"mode",client_id:registration.client_id,mode:"yolo",confirm:true});
@@ -1631,7 +1631,7 @@ async function loadOAuth() {
           byId("oauth-review").replaceChildren();
           byId("oauth-message").textContent = switched.reauthorization_required
             ? "Switched to YOLO. Existing grants revoked; fresh OAuth authorization is required."
-            : "Switched to YOLO.";
+            : "Switched to YOLO. Persistent connections remain paired.";
           await loadOAuth();
         } catch(error) { byId("oauth-message").textContent=error.message; }
         finally { toYolo.disabled=false; }
@@ -1738,7 +1738,7 @@ function renderOAuthReview(handle, info, generation) {
         oauthGeneration++;
         review.replaceChildren();
         byId("oauth-handle").value="";
-        byId("oauth-message").textContent=action==="approve"?"Approved ("+selectedMode+"). Return to the authorization page and check approval.":"Denied.";
+        byId("oauth-message").textContent=action==="approve"?"Approved ("+selectedMode+"). Return to the authorization page.":"Denied.";
         await loadOAuth();
       } catch(error) {
         if (generation===oauthGeneration) {

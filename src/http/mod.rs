@@ -116,7 +116,44 @@ async fn handle_control_stream(
         let _ = shutdown.try_send(());
         return;
     }
-    let response_line = if let Some(oauth) = &state.oauth {
+    let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Null);
+    let response_line = if parsed["action"] == "global_mode" {
+        let snapshot = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            use operator::Mode;
+            if parsed["confirm"] != true
+                || parsed["config"].as_str().map(std::path::Path::new) != Some(snapshot.policy.path())
+            {
+                return Err("Global decision does not match the running policy".to_owned());
+            }
+            let expected_generation = match &parsed["expected_generation"] {
+                Value::Null => None,
+                Value::String(value)
+                    if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    Some(value.clone())
+                }
+                _ => return Err("Invalid global authorization generation precondition".to_owned()),
+            };
+            let expected_sha = parsed["expected_policy_sha256"]
+                .as_str()
+                .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| "Missing or invalid global policy digest precondition".to_owned())?
+                .to_owned();
+            let mode = match parsed["mode"].as_str() {
+                Some("standard") => Mode::Standard,
+                Some("yolo") => Mode::NativeYolo,
+                _ => return Err("Invalid global mode".to_owned()),
+            };
+            snapshot.apply_global_mode(mode, Some((expected_generation, expected_sha)))
+        }).await;
+        let (status, body) = match result {
+            Ok(Ok(reauth)) => (200, serde_json::json!({"reauthorization_required": reauth})),
+            Ok(Err(error)) => (409, serde_json::json!({"error": error})),
+            Err(_) => (503, serde_json::json!({"error": "Global decision worker unavailable"})),
+        };
+        format!("{}\n", serde_json::json!({"status": status, "body": body}))
+    } else if let Some(oauth) = &state.oauth {
         let payload = trimmed.as_bytes().to_vec();
         let state_ref = state.clone();
         let oauth_server = oauth.server.clone();
@@ -147,33 +184,31 @@ async fn handle_control_stream(
             }
             _ => "{\"status\":503,\"body\":{\"error\":\"temporarily_unavailable\"}}\n".into(),
         }
+    } else if parsed["action"] == "list" {
+        let default_mode = state
+            .policy
+            .read()
+            .ok()
+            .map(|(_, s)| s.default_mode.as_str())
+            .unwrap_or("standard");
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "status": 200,
+                "body": {
+                    "local_client": "veyl-oauth",
+                    "eligible": false,
+                    "supports_yolo": false,
+                    "default_mode": default_mode,
+                    "registrations": []
+                }
+            })
+        )
     } else {
-        let parsed: Value = serde_json::from_slice(trimmed.as_bytes()).unwrap_or(Value::Null);
-        if parsed.get("action").and_then(Value::as_str) == Some("list") {
-            let default_mode = state
-                .policy
-                .read()
-                .ok()
-                .map(|(_, s)| s.default_mode.as_str())
-                .unwrap_or("standard");
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "status": 200,
-                    "body": {
-                        "local_client": "veyl-oauth",
-                        "eligible": false,
-                        "supports_yolo": false,
-                        "default_mode": default_mode,
-                        "registrations": []
-                    }
-                })
-            )
-        } else {
-            "{\"status\":503,\"body\":{\"error\":\"oauth_unavailable\"}}\n".into()
-        }
+        "{\"status\":503,\"body\":{\"error\":\"oauth_unavailable\"}}\n".into()
     };
     let bytes = response_line.as_bytes();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut written = 0;
     while written < bytes.len() {
         match tokio::time::timeout_at(deadline, stream.writable()).await {
@@ -230,6 +265,48 @@ struct State {
     tool_workers: Arc<Semaphore>,
     #[cfg(target_os = "linux")]
     upstream_requests: upstream_requests::Requests,
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    fn apply_global_mode(
+        &self,
+        mode: operator::Mode,
+        precondition: Option<(Option<String>, String)>,
+    ) -> Result<bool, String> {
+        let precondition_ref = precondition
+            .as_ref()
+            .map(|(generation, digest)| (generation.as_deref(), digest.as_str()));
+        crate::mode_cli::transition::apply_global(
+            self.policy.path(),
+            mode,
+            false,
+            precondition_ref,
+            &|settings, mode, recovering| {
+            use mcp_gateway::core::oauth::ConnectionMode;
+            let Some(oauth) = self.oauth.as_ref().filter(|oauth| oauth.unified) else {
+                return crate::mode_cli::update_stopped_oauth(self.policy.path(), settings, mode, recovering);
+            };
+            if settings.oauth.as_ref().is_none_or(|configured| {
+                configured.state_dir.canonicalize().ok().as_ref() != oauth.durable_state_dir.as_ref()
+                    || oauth.server.local_client() != configured.local_client.as_str()
+            }) {
+                return Err("Running OAuth state differs from policy; restart required".into());
+            }
+            let target = if mode == operator::Mode::NativeYolo {
+                if !oauth.unified_ready(settings)
+                    || !self.mutations.available()
+                    || !self.jobs.as_ref().is_some_and(crate::jobs::Jobs::available)
+                {
+                    return Err("Native OAuth authorization unavailable".into());
+                }
+                ConnectionMode::Yolo
+            } else {
+                ConnectionMode::Standard
+            };
+            oauth.server.apply_global_mode(target, recovering)
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -363,7 +440,26 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
     if options.listen.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
         return Err("HTTP service may only listen on 127.0.0.1".into());
     }
-    let (policy, config) = operator::PolicyCache::open(&options.path)?;
+    let (policy, config) = match operator::PolicyCache::open(&options.path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let UnifiedTunnelLaunch::Tailscale { socket, .. } = &options.tunnel {
+                let _ = crate::tailnet::oauth_provider::recover_shared(&options.path, socket.as_deref());
+            }
+            return Err(err);
+        }
+    };
+    let tailscale_socket_hint = match &options.tunnel {
+        UnifiedTunnelLaunch::Tailscale { socket, .. } => socket.clone(),
+        _ => None,
+    };
+    let recover_on_err = |err: String| -> String {
+        let _ = crate::tailnet::oauth_provider::recover_shared(
+            &options.path,
+            tailscale_socket_hint.as_deref(),
+        );
+        err
+    };
     enum TunnelCfg {
         None,
         Tailscale(crate::tailnet::oauth_provider::Plan),
@@ -373,7 +469,8 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
         UnifiedTunnelLaunch::None => TunnelCfg::None,
         UnifiedTunnelLaunch::Tailscale { socket, port } => {
             let port = port.or_else(|| config.tailnet.as_ref().map(|t| t.mcp_https_port));
-            let plan = crate::tailnet::oauth_provider::Plan::detect(socket, port)?;
+            let plan = crate::tailnet::oauth_provider::Plan::detect(socket, port)
+                .map_err(recover_on_err)?;
             TunnelCfg::Tailscale(plan)
         }
         UnifiedTunnelLaunch::Cloudflare => {
@@ -404,11 +501,12 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
                 && !options.initialize_oauth
                 && o.state_dir.join("oauth-state.json").exists()
             {
-                let saved = mcp_gateway::http_common::oauth_http::persisted_origin(&o.state_dir)?;
+                let saved = mcp_gateway::http_common::oauth_http::persisted_origin(&o.state_dir)
+                    .map_err(recover_on_err)?;
                 if saved != origin {
-                    return Err(format!(
+                    return Err(recover_on_err(format!(
                         "OAuth issuer conflict: persisted origin is {saved}, detected Tailscale origin is {origin}"
-                    ));
+                    )));
                 }
             }
             (
@@ -444,7 +542,8 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
             &options.path,
             *ingress,
             options.initialize_oauth,
-        )?)
+        )
+        .map_err(recover_on_err)?)
     } else {
         None
     };
@@ -458,7 +557,7 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
     });
     run_loop(
         options.listen,
-        options.path,
+        options.path.clone(),
         true,
         options.open_ui,
         funnel,
@@ -469,6 +568,7 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
         oauth,
         Some((options.status_path, options.systemd_unit)),
     )
+    .map_err(recover_on_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -561,6 +661,13 @@ fn run_loop(
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|_| "cannot register SIGINT handler")?;
+        #[cfg(target_os = "linux")]
+        if funnel.as_ref().is_some_and(|p| p.port() == 443) {
+            let std::net::SocketAddr::V4(v4) = addr else {
+                return Err("Expected IPv4 loopback".into());
+            };
+            crate::tailnet::oauth_provider::validate_shared_port(v4.port())?;
+        }
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|_| "cannot bind requested loopback address")?;
@@ -649,7 +756,7 @@ fn run_loop(
             if !state.mutations.record_runtime_mode("local_operator","oauth_funnel_up","standard",AuditPhase::Intent){
                 return Err("Funnel audit unavailable".into());
             }
-            let lease=match plan.up(target).await {
+            let lease=match plan.up(target,&path,&listener).await {
                 Ok(lease)=>lease,
                 Err(err)=>{
                     let _=state.mutations.record_runtime_mode("local_operator","oauth_funnel_up","standard",AuditPhase::Uncertain);
@@ -657,6 +764,7 @@ fn run_loop(
                 }
             };
             if !state.mutations.record_runtime_mode("local_operator","oauth_funnel_up","standard",AuditPhase::Success){
+                let _ = lease.down().await;
                 return Err("Funnel activation receipt unavailable".into());
             }
             let mcp_url = format!("{}/mcp", plan.origin());
@@ -724,7 +832,7 @@ fn run_loop(
             let issuer = state
                 .oauth
                 .as_ref()
-                .map(|o| format!("https://{}", o.server.authority()));
+                .map(|o| o.server.origin().to_owned());
             let payload = serde_json::json!({
                 "pid": std::process::id(),
                 "mcp_listen": actual.to_string(),
@@ -953,7 +1061,7 @@ fn run_loop(
         drop(cf_closed);
         if let Some((lease, _, _)) = lease {
             if !state.mutations.record_runtime_mode("local_operator","oauth_funnel_down","standard",AuditPhase::Intent){
-                // Dropping the watcher still removes the foreground route.
+                let _ = lease.down().await;
                 return Err("Funnel shutdown audit unavailable".into());
             }
             if let Err(err)=lease.down().await {
@@ -1685,9 +1793,17 @@ fn dispatch_tools(
                 return Vec::new();
             }
             let now = unix_seconds();
+            // Persistent unified OAuth connections advertise the stable core
+            // catalog. Discovery does not grant execution authority.
+            let stable = oauth_identity.is_some_and(|id| id.persistent)
+                && state.oauth.as_ref().is_some_and(|o| o.unified);
             let mut tools: Vec<_> = Tool::ALL
                 .into_iter()
-                .filter(|tool| permit_tool(*tool, client, state, settings, audited, now, oauth_identity.is_some()).is_ok())
+                .filter(|tool| if stable {
+                    tool.in_yolo_preset(settings.jobs.is_some(), settings.skills.is_some())
+                } else {
+                    permit_tool(*tool, client, state, settings, audited, now, oauth_identity.is_some()).is_ok()
+                })
                 .map(|tool| {
                     let mut schema = tool.schema();
                     #[cfg(target_os = "linux")]
@@ -1697,7 +1813,7 @@ fn dispatch_tools(
                     }
                     #[cfg(target_os = "linux")]
                     if oauth_owner.is_some()
-                        && client.mode != ExecutionMode::Yolo
+                        && !stable && client.mode != ExecutionMode::Yolo
                         && matches!(tool, Tool::ExecCommand | Tool::TaskRun)
                     {
                         schema["description"]=serde_json::json!("Execute explicitly granted arbitrary code in the offline, writable workspace sandbox. Returns a durable job ID; poll job_status/job_logs for completion.");
@@ -1710,20 +1826,25 @@ fn dispatch_tools(
                     #[cfg(target_os = "linux")]
                     if matches!(tool, Tool::TaskRun | Tool::ProcessStart) {
                         schema["inputSchema"]["properties"]["timeout_seconds"]["maximum"] =
-                            serde_json::json!(client.job_runtime_limit_seconds);
+                            serde_json::json!(if stable { 86400 } else { client.job_runtime_limit_seconds });
                     }
                     #[cfg(target_os = "linux")]
-                    if client.mode == ExecutionMode::Yolo {
+                    if stable || client.mode == ExecutionMode::Yolo {
                         let native = match tool {
                             Tool::ExecCommand | Tool::TaskRun => Some("Start a native host-user command. Omit timeout_seconds to use the local policy deadline, if configured. Use the returned job ID for logs and cancellation."),
                             Tool::ProcessStart => Some("Start a native pipe or PTY session using shell, pty, or a configured interactive profile."),
                             _ => None,
                         };
                         if let Some(description) = native {
-                            schema["description"] = description.into();
+                            schema["description"] = if stable {
+                                match tool {
+                                    Tool::ExecCommand | Tool::TaskRun => "Run a supervised command in the current authorized execution mode: native host-user execution in YOLO, explicitly granted workspace sandbox in Standard. Poll the job ID for long-running work.",
+                                    _ => "Start a supervised pipe or PTY session when permitted by the current mode.",
+                                }.into()
+                            } else { description.into() };
                             let properties = &mut schema["inputSchema"]["properties"];
                             properties["timeout_seconds"] = serde_json::json!({
-                                "type":"integer", "minimum":1, "maximum":client.job_runtime_limit_seconds
+                                "type":"integer", "minimum":1, "maximum":if stable { 86400 } else { client.job_runtime_limit_seconds }
                             });
                             if tool == Tool::ExecCommand {
                                 let task = Tool::TaskRun.schema();
@@ -1736,6 +1857,29 @@ fn dispatch_tools(
                                     "type":"string", "description":"Host path, absolute or relative to the approved default workspace"
                                 });
                             }
+                        }
+                    }
+                    if stable || client.mode == ExecutionMode::Yolo {
+                        if matches!(tool, Tool::ReadFile | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo | Tool::SearchFiles | Tool::GitInspect | Tool::ProjectContext | Tool::SystemContext) {
+                            schema["inputSchema"]["properties"]["path"]["description"] =
+                                serde_json::json!("Workspace-relative path, or an absolute host path in native YOLO mode");
+                        }
+                        if stable && tool == Tool::SystemInfo {
+                            schema["description"] = "Report effective permission mode, approved workspace and authorized core tools. Host diagnostics are included only if authorized.".into();
+                        }
+                        if tool == Tool::RunCommand {
+                            let dynamic = Tool::ExecCommand.schema();
+                            for key in ["command", "cwd", "request_id", "timeout_seconds"] {
+                                schema["inputSchema"]["properties"][key] =
+                                    dynamic["inputSchema"]["properties"][key].clone();
+                            }
+                            schema["inputSchema"]["properties"]["timeout_seconds"] =
+                                serde_json::json!({"type":"integer","minimum":1,"maximum":if stable {86400} else {client.job_runtime_limit_seconds}});
+                            schema["description"] = "Run a named profile, or in native YOLO execute argv or a shell command as a supervised job. Standard only accepts permitted profiles.".into();
+                        }
+                        if stable {
+                            let description = schema["description"].as_str().unwrap_or_default();
+                            schema["description"] = format!("{description} Availability and execution scope depend on current local permissions; use system_info for effective mode.").into();
                         }
                     }
                     schema
@@ -1771,6 +1915,51 @@ fn dispatch_tools(
             let audited = audit("policy.checked");
             let is_oauth = oauth_identity.is_some();
             let permits = |tool| permit_tool(tool, client, state, settings, audited, now, is_oauth);
+            let stable = oauth_identity.is_some_and(|id| id.persistent)
+                && state.oauth.as_ref().is_some_and(|o| o.unified);
+            if stable && tool == Some(Tool::SystemInfo) {
+                if args.is_some_and(|a| !a.as_object().is_some_and(serde_json::Map::is_empty))
+                    || !authorized(client, Action::ListTools, state, audited, now)
+                    || !state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Intent)
+                {
+                    return Some(tool_text(true, "Connection information unavailable"));
+                }
+                let mut allowed: Vec<_> = Tool::ALL.into_iter()
+                    .filter(|t| *t == Tool::SystemInfo || permits(*t).is_ok()).map(|t| t.name()).collect();
+                allowed.sort_unstable();
+                let mut info = if permits(Tool::SystemInfo).is_ok() {
+                    crate::inspection::system(client.mutation_root.as_ref())
+                } else {
+                    serde_json::json!({})
+                };
+                info["effective_mode"] = client.mode.public_label().into();
+                info["workspace"] = serde_json::json!(client.root);
+                info["authorized_tools"] = serde_json::json!(allowed);
+                info["persistent_connection"] = true.into();
+                if let Some((_, profiles)) = settings.jobs.as_ref()
+                    && permits(Tool::JobStart).is_ok()
+                {
+                    let (safe, _) = profiles.unified_oauth_summary(
+                        state.oauth.as_ref().is_some_and(|o| o.workspace_interactive));
+                    info["standard_job_profiles"] = serde_json::json!(
+                        safe.as_object().map(|p| p.keys().collect::<Vec<_>>()).unwrap_or_default());
+                }
+                if !state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Success) {
+                    return Some(tool_text(true, "Audit outcome unavailable"));
+                }
+                return Some(tool_text(false, &info.to_string()));
+            }
+            // Native alias uses the same supervised execution path and requires
+            // both grants. Standard and named profile semantics are unchanged.
+            let tool = if tool == Some(Tool::RunCommand)
+                && client.mode == ExecutionMode::Yolo
+                && args.is_some_and(|a| a.get("profile").is_none() && (a.get("argv").is_some() || a.get("command").is_some()))
+            {
+                if permits(Tool::RunCommand).is_err() {
+                    return Some(tool_text(true, "Not authorized or capability unavailable"));
+                }
+                Some(Tool::ExecCommand)
+            } else { tool };
             #[cfg(target_os = "linux")]
             if tool == Some(Tool::UpstreamsList) {
                 if permits(Tool::UpstreamsList).is_err()
@@ -2047,6 +2236,7 @@ fn dispatch_tools(
                                 digest: &settings.digest,
                                 expires_at: identity.expires_at.min(client.expires_at),
                                 oauth: Some(OAuthSessionAuthorization {
+                                    config: state.policy.path(),
                                     state_dir,
                                     oauth_client: &identity.oauth_client,
                                     local_client: &identity.local_client,
@@ -2072,6 +2262,7 @@ fn dispatch_tools(
                             .as_ref()
                             .and_then(|o| o.durable_state_dir.as_deref())
                             .map(|state_dir| OAuthSessionAuthorization {
+                                config: state.policy.path(),
                                 state_dir,
                                 oauth_client: &identity.oauth_client,
                                 local_client: &identity.local_client,
@@ -2218,6 +2409,7 @@ fn privileged_tool(
                             .as_ref()
                             .and_then(|o| o.durable_state_dir.as_deref())
                             .map(|state_dir| OAuthSessionAuthorization {
+                                config: state.policy.path(),
                                 state_dir,
                                 oauth_client: &identity.oauth_client,
                                 local_client: &identity.local_client,

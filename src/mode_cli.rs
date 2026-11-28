@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::http::admission::Client;
 use crate::http::operator::{Mode, PolicyFile, verify_approvals};
 
-const USAGE: &str = "Usage: veyl mode [list] [--config PATH]\n       veyl mode standard|yolo [CLIENT | --all] [--config PATH] [--yes | --confirm-native]\n       veyl mode get|enable|disable [CLIENT] [--config PATH]\n       veyl mode migrate --config PATH\nWithout a client, mode selection updates default_mode and applies to all enabled clients (static and OAuth) in ~/.local/state/veyl. Targeted selection updates only the specified client (by exact ID or unambiguous name). YOLO requires local typed confirmation ('YOLO') or --yes and runs commands with the gateway user's OS access.";
+const USAGE: &str = "Usage: veyl mode [list] [--config PATH]\n       veyl mode standard|yolo [CLIENT | --all] [--config PATH] [--yes | --confirm-native]\n       veyl mode get|enable|disable [CLIENT] [--config PATH]\n       veyl mode migrate --config PATH\nWithout a client, mode selection updates default_mode and applies to all enabled clients (static and OAuth) in ~/.local/state/veyl. Targeted selection updates only the specified client (by exact ID or unambiguous name). YOLO requires local confirmation (y/yes/yolo) or --yes and runs commands with the gateway user's OS access.";
 const LEGACY_USAGE: &str = "Compatibility: veyl yolo disable|reset|status --client ID --config PATH. See veyl mode --help.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,16 @@ fn dispatch(args: &[OsString], legacy: bool) -> Result<(), String> {
         return transition::migrate(&config);
     }
     if let Operation::SelectAll(mode) = operation {
-        transition::set_default_and_apply_all(&config, mode)?;
+        let home = crate::unified::home_dir()?;
+        let unified_oauth = {
+            let policy = PolicyFile::lock(&config, false)?;
+            crate::http::admission::parse_clients(&config, &policy.bytes()?)?.oauth.is_some()
+        };
+        if config == crate::unified::config_path(&home) || unified_oauth {
+            apply_global_mode(&home, &config, mode)?;
+        } else {
+            transition::set_default_and_apply_all(&config, mode)?;
+        }
         let settings = settings(&config)?;
         println!("default_mode={}", settings.default_mode.as_str());
         for client in &settings.clients {
@@ -130,94 +139,132 @@ fn resolve_unified_target(
 
 fn switch_unified_oauth_mode(
     home: &Path,
-    settings: &crate::http::admission::Configuration,
-    target_id: Option<&str>,
-    target_mode: mcp_gateway::core::oauth::ConnectionMode,
-) -> Result<Vec<(String, String, bool)>, String> {
+    cfg: &Path,
+    cid: &str,
+    target: mcp_gateway::core::oauth::ConnectionMode,
+) -> Result<bool, String> {
     use mcp_gateway::{core::oauth::ConnectionMode, http_common::oauth_http};
-    use serde_json::json;
+    if crate::unified::is_serve_live(home)? {
+        let (status, body) = crate::unified::send_control_command(home, &serde_json::json!({
+            "action": "mode", "client_id": cid, "mode": target.as_str(), "confirm": true
+        }))?;
+        if status != 200 {
+            return Err(format!("OAuth mode update rejected: {}", body["error"].as_str().unwrap_or("unavailable")));
+        }
+        return Ok(body["reauthorization_required"].as_bool().unwrap_or(false));
+    }
 
-    let Some(oauth) = &settings.oauth else {
-        return Ok(Vec::new());
+    let _runtime = crate::unified::acquire_serve_lock(home)?;
+    let policy = PolicyFile::lock(cfg, false)?;
+    let settings = policy.snapshot()?;
+    verify_approvals(&settings)?;
+    let oauth = settings.oauth.as_ref().ok_or("OAuth is unavailable")?;
+    if target == ConnectionMode::Yolo && (!oauth.enabled || !settings.managed || settings.jobs.is_none()) {
+        return Err("YOLO override requires enabled OAuth and managed job configuration".into());
+    }
+    let (binding, _) = crate::http::oauth::unified_state_binding(&settings, cfg)?;
+    let (_, reauth) = oauth_http::switch_bound_stopped_client_mode(
+        &oauth.state_dir, &oauth.local_client, cid, target, &binding,
+    )?;
+    Ok(reauth)
+}
+
+pub(crate) fn update_stopped_oauth(
+    cfg: &Path,
+    settings: &crate::http::admission::Configuration,
+    mode: Mode,
+    recovering: bool,
+) -> Result<bool, String> {
+    let Some(oauth) = &settings.oauth else { return Ok(false); };
+    match std::fs::symlink_metadata(oauth.state_dir.join("oauth-state.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Cannot inspect stopped OAuth state".into()),
+        Ok(_) => (),
+    }
+    use mcp_gateway::{core::oauth::ConnectionMode, http_common::oauth_http};
+    let target = if mode == Mode::NativeYolo && oauth.enabled {
+        if !settings.managed || settings.jobs.is_none() {
+            return Err("YOLO requires managed OAuth job configuration".into());
+        }
+        ConnectionMode::Yolo
+    } else {
+        ConnectionMode::Standard
     };
-    if !oauth.state_dir.join("oauth-state.json").exists() {
-        return Ok(Vec::new());
-    }
-    let live = crate::unified::is_serve_live(home)?;
-    if target_mode == ConnectionMode::Yolo && (!settings.managed || settings.jobs.is_none()) {
-        return Err("YOLO override requires managed job configuration".into());
-    }
-    let mut out = Vec::new();
-    match target_id {
-        None => {
-            if live {
-                let (status, body) = crate::unified::send_control_command(
-                    home,
-                    &json!({"action": "mode_all", "mode": target_mode.as_str(), "confirm": true}),
-                )?;
-                if status != 200 {
-                    let msg = body["error"].as_str().unwrap_or("OAuth mode update rejected");
-                    return Err(format!("Failed updating live OAuth clients: {msg}"));
-                }
-                if let Some(updated) = body["updated"].as_array() {
-                    for u in updated {
-                        out.push((
-                            u["client_id"].as_str().unwrap_or("?").to_owned(),
-                            u["previous_mode"].as_str().unwrap_or("standard").to_owned(),
-                            u["reauthorization_required"].as_bool().unwrap_or(false),
-                        ));
-                    }
-                }
-            } else {
-                for (cid, prev, reauth) in oauth_http::switch_all_stopped_clients_mode(
-                    &oauth.state_dir,
-                    &oauth.local_client,
-                    target_mode,
-                )? {
-                    out.push((cid, prev.as_str().to_owned(), reauth));
-                }
-            }
+    let (binding, _) = crate::http::oauth::unified_state_binding(settings, cfg)?;
+    oauth_http::switch_global_stopped_clients_mode(
+        &oauth.state_dir, &oauth.local_client, target, recovering, &binding,
+    )
+}
+
+pub(crate) fn recover_global_mode(cfg: &Path) -> Result<(), String> {
+    transition::apply_global(cfg, Mode::Standard, true, None, &|settings, mode, recovering| {
+        update_stopped_oauth(cfg, settings, mode, recovering)
+    }).map(|_| ())
+}
+
+fn activated(mode: &str) -> &'static str {
+    if mode == "yolo" { "YOLO activated" } else { "Standard activated" }
+}
+
+// A live CLI delegates the entire transaction to the gateway, which also
+// owns the dashboard path. A stopped CLI owns the lifetime lock first.
+pub(crate) fn apply_global_mode(
+    home: &Path,
+    cfg: &Path,
+    mode: Mode,
+) -> Result<bool, String> {
+    if crate::unified::is_serve_live(home)? {
+        let (expected_generation, expected_policy_sha256) = {
+            let policy = PolicyFile::lock(cfg, false)?;
+            let generation = policy.authorization_generation()?;
+            let digest = crate::http::operator::policy_sha256(&policy.bytes()?);
+            (generation, digest)
+        };
+        let target = if mode == Mode::NativeYolo { "yolo" } else { "standard" };
+        let (status, body) = crate::unified::send_control_command(home, &serde_json::json!({
+            "action": "global_mode",
+            "config": cfg,
+            "mode": target,
+            "confirm": true,
+            "expected_generation": expected_generation,
+            "expected_policy_sha256": expected_policy_sha256,
+        }))?;
+        if status != 200 {
+            return Err(body["error"].as_str().unwrap_or("Global authorization update rejected").to_owned());
         }
-        Some(cid) => {
-            if live {
-                let (status, body) = crate::unified::send_control_command(
-                    home,
-                    &json!({"action": "mode", "client_id": cid, "mode": target_mode.as_str(), "confirm": true}),
-                )?;
-                if status != 200 {
-                    let msg = body["error"].as_str().unwrap_or("OAuth mode update rejected");
-                    return Err(format!("Failed updating live OAuth client {cid}: {msg}"));
-                }
-                out.push((
-                    cid.to_owned(),
-                    body["previous_mode"]
-                        .as_str()
-                        .unwrap_or("standard")
-                        .to_owned(),
-                    body["reauthorization_required"]
-                        .as_bool()
-                        .unwrap_or(false),
-                ));
-            } else {
-                let (prev, reauth) = oauth_http::switch_stopped_client_mode(
-                    &oauth.state_dir,
-                    &oauth.local_client,
-                    cid,
-                    target_mode,
-                )?;
-                out.push((cid.to_owned(), prev.as_str().to_owned(), reauth));
-            }
-        }
+        return Ok(body["reauthorization_required"].as_bool().unwrap_or(false));
     }
-    Ok(out)
+    let _runtime = crate::unified::acquire_serve_lock(home)?;
+    transition::apply_global(cfg, mode, false, None, &|settings, mode, recovering| {
+        update_stopped_oauth(cfg, settings, mode, recovering)
+    })
 }
 
 fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), String> {
     use mcp_gateway::core::oauth::ConnectionMode;
 
     let home = crate::unified::home_dir()?;
-    let status = crate::unified::ensure_reconciled(&home)?;
     let cfg = crate::unified::config_path(&home);
+    // An interrupted publication can precede the static audit outcome, so
+    // recover it before reconciliation attempts to verify the policy.
+    let selection = if let Operation::SelectAll(mode) = operation { Some(mode) } else { None };
+    let needs_recovery = selection.is_some() && cfg.exists() && transition::global_recovery_pending(&cfg)?;
+    let status = if needs_recovery {
+        crate::unified::ReconcileStatus::Ready
+    } else {
+        crate::unified::ensure_reconciled(&home)?
+    };
+    if let Some(mode) = selection {
+        if status == crate::unified::ReconcileStatus::FreshEmpty {
+            crate::unified::ensure_minimal_empty_registry(&home)?;
+        }
+        let reauth = apply_global_mode(&home, &cfg, mode)?;
+        println!("{}", activated(if mode == Mode::NativeYolo { "yolo" } else { "standard" }));
+        if reauth {
+            println!("Legacy OAuth connections need reauthorization.");
+        }
+        return Ok(());
+    }
 
     if status == crate::unified::ReconcileStatus::FreshEmpty {
         return match operation {
@@ -227,17 +274,7 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
                 Ok(())
             }
             Operation::Get => Err("No clients configured (default_mode=standard)".into()),
-            Operation::SelectAll(mode) => {
-                let cfg = crate::unified::ensure_minimal_empty_registry(&home)?;
-                transition::set_default_and_apply_all(&cfg, mode)?;
-                let mode_str = if mode == Mode::NativeYolo {
-                    "yolo"
-                } else {
-                    "standard"
-                };
-                println!("default_mode={mode_str}");
-                Ok(())
-            }
+            Operation::SelectAll(_) => unreachable!("global selection handled above"),
             Operation::Migrate => Err("No legacy policy to migrate".into()),
             _ => Err("No clients configured yet; run 'veyl up' first".into()),
         };
@@ -279,28 +316,7 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
             }
             Ok(())
         }
-        Operation::SelectAll(mode) => {
-            let conn_mode = if mode == Mode::NativeYolo {
-                ConnectionMode::Yolo
-            } else {
-                ConnectionMode::Standard
-            };
-            transition::set_default_and_apply_all(&cfg, mode)?;
-            let oauth_changes = switch_unified_oauth_mode(&home, &current, None, conn_mode)?;
-            let updated = settings(&cfg)?;
-            println!("default_mode={}", updated.default_mode.as_str());
-            for client in &updated.clients {
-                show(&cfg, &client.id, false)?;
-            }
-            for (cid, prev, reauth) in oauth_changes {
-                if conn_mode == ConnectionMode::Yolo {
-                    println!("client={cid} type=oauth previous_mode={prev} mode=yolo reauthorization_required={reauth}");
-                } else {
-                    println!("client={cid} type=oauth previous_mode={prev} mode=standard immediate_downgrade=true");
-                }
-            }
-            Ok(())
-        }
+        Operation::SelectAll(_) => unreachable!("global selection handled above"),
         Operation::Get => {
             let target = match id {
                 Some(q) => resolve_unified_target(&q, &current.clients, &regs)?,
@@ -347,7 +363,8 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
             match resolve_unified_target(&q, &current.clients, &regs)? {
                 ResolvedTarget::Static(sid) => {
                     transition::apply(&cfg, &sid, Operation::Select(mode))?;
-                    show(&cfg, &sid, false)
+                    println!("{} for {sid}", activated(if mode == Mode::NativeYolo { "yolo" } else { "standard" }));
+                    Ok(())
                 }
                 ResolvedTarget::OAuth(oid) => {
                     let conn_mode = if mode == Mode::NativeYolo {
@@ -355,14 +372,12 @@ fn dispatch_unified(operation: Operation, id: Option<String>) -> Result<(), Stri
                     } else {
                         ConnectionMode::Standard
                     };
-                    for (cid, prev, reauth) in
-                        switch_unified_oauth_mode(&home, &current, Some(&oid), conn_mode)?
-                    {
-                        if conn_mode == ConnectionMode::Yolo {
-                            println!("client={cid} type=oauth previous_mode={prev} mode=yolo reauthorization_required={reauth}");
-                        } else {
-                            println!("client={cid} type=oauth previous_mode={prev} mode=standard immediate_downgrade=true");
-                        }
+                    let reauth = switch_unified_oauth_mode(&home, &cfg, &oid, conn_mode)?;
+                    let label = regs.iter().find(|r| r["client_id"].as_str() == Some(oid.as_str()))
+                        .and_then(|r| r["client_name"].as_str()).unwrap_or("client");
+                    println!("{} for {label}", activated(conn_mode.as_str()));
+                    if reauth {
+                        println!("Legacy OAuth connection needs reauthorization.");
                     }
                     Ok(())
                 }
@@ -630,15 +645,19 @@ fn confirm_native() -> Result<(), String> {
     confirm_native_io(io::stdin().is_terminal() && io::stderr().is_terminal(), &mut io::stdin().lock())
 }
 
+pub(crate) fn affirmative(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "yolo")
+}
+
 fn confirm_native_io(interactive: bool, reader: &mut dyn io::BufRead) -> Result<(), String> {
     if !interactive {
         return Err("YOLO requires typed local confirmation or --yes. Commands have host-user access including Veyl state".into());
     }
-    eprint!("YOLO grants native access as your Linux user, including private Veyl state. Type YOLO to confirm: ");
+    eprint!("YOLO allows full Linux user access. Enable? [y/N] ");
     io::stderr().flush().map_err(|_| "Cannot display confirmation")?;
     let mut answer = String::new();
     reader.read_line(&mut answer).map_err(|_| "Cannot read confirmation")?;
-    if answer.trim() != "YOLO" {
+    if !affirmative(&answer) {
         return Err("Cancelled; no mode changed".into());
     }
     Ok(())
@@ -689,7 +708,11 @@ mod tests {
         assert!(non_tty(&["standard", "--yes"], false).is_err());
         assert!(non_tty(&["yolo", "--yes", "--all", "dev"], false).is_err());
         assert!(non_tty(&["yolo", "--yes", "--managed", "--config", "/tmp/policy"], false).is_err());
-        assert!(confirm_native_io(true, &mut io::Cursor::new(b"YOLO\n")).is_ok());
-        assert!(confirm_native_io(true, &mut io::Cursor::new(b"yes\n")).is_err());
+        for answer in ["y", "Y", "yes", "YES", "Yes", "yolo", "YOLO", "  yEs  "] {
+            assert!(confirm_native_io(true, &mut io::Cursor::new(answer.as_bytes())).is_ok());
+        }
+        for answer in ["", "n", "NO", "yesterday", "yolo no"] {
+            assert!(confirm_native_io(true, &mut io::Cursor::new(answer.as_bytes())).is_err());
+        }
     }
 }

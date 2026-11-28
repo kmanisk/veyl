@@ -21,6 +21,7 @@ use channel::Operation;
 
 #[derive(Clone, Copy)]
 pub(crate) struct OAuthAuthorization<'a> {
+    pub config: &'a Path,
     pub state_dir: &'a Path,
     pub oauth_client: &'a str,
     pub local_client: &'a str,
@@ -542,6 +543,7 @@ mod tests {
                 digest: &digest,
                 expires_at: 1000,
                 oauth: Some(OAuthAuthorization {
+                    config: Path::new("/tmp/clients.json"),
                     state_dir: &dir,
                     oauth_client: "client-1",
                     local_client: "oauth-preview",
@@ -557,6 +559,7 @@ mod tests {
                 digest: &digest,
                 expires_at: 1000,
                 oauth: Some(OAuthAuthorization {
+                    config: Path::new("/tmp/clients.json"),
                     state_dir: &dir,
                     oauth_client: "client-1",
                     local_client: "oauth-preview",

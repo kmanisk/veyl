@@ -9,6 +9,12 @@ use serde_json::{Value, json};
 use std::{net::{Ipv4Addr, SocketAddrV4}, path::{Path, PathBuf}, time::Duration};
 use tokio::{net::UnixStream, task::JoinHandle};
 
+mod shared;
+pub(crate) use shared::{
+    guard_main as shared_guard_main, recover_if_owned as recover_shared,
+    validate_port as validate_shared_port,
+};
+
 const WATCH: &str = "/localapi/v0/watch-ipn-bus?mask=18";
 const STATUS: &str = "/localapi/v0/status?peers=false";
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -50,8 +56,8 @@ fn free_port(state: &Value, port: u16) -> Result<(), String> {
 
 impl Plan {
     pub fn detect(socket:Option<PathBuf>, requested:Option<u16>)->Result<Self,String>{
-        if requested.is_some_and(|p|!matches!(p,8443|10000)){
-            return Err("Use dedicated Funnel port 8443 or 10000".into());
+        if requested.is_some_and(|p|!matches!(p,443|8443|10000)){
+            return Err("Use shared Funnel port 443 or dedicated port 8443 or 10000".into());
         }
         let socket=socket.unwrap_or_else(||PathBuf::from(SOCKET));
         if !socket.is_absolute() || !socket.symlink_metadata().is_ok_and(|m|std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())){
@@ -63,11 +69,17 @@ impl Plan {
             let host=hostname(&status)?;
             let (state,_)=local_request(&socket,Method::GET,API,None,vec![]).await?;
             let state=state_object(state)?;
+            if requested==Some(443) {
+                if !node_allows_funnel(&status,443) {return Err("Funnel permission for 443 unavailable".into());}
+                shared::validate(&state,&host)?;
+                return Ok(Self{socket,origin:format!("https://{host}/veyl-oauth"),host,port:443});
+            }
             let port=[8443,10000].into_iter().find(|p|requested.is_none_or(|r|r==*p) && node_allows_funnel(&status,*p) && free_port(&state,*p).is_ok())
                 .ok_or("No authorized, unoccupied dedicated Funnel port; existing routes were preserved (ensure your tailnet ACL grants funnel permission and ports 8443 or 10000 are free)")?;
             Ok(Self{socket,origin:format!("https://{host}:{port}"),host,port})
         })
     }
+    pub fn port(&self)->u16 {self.port}
     pub fn origin(&self)->&str {&self.origin}
     fn config(&self, target:SocketAddrV4)->Result<Value,String>{
         if *target.ip()!=Ipv4Addr::LOCALHOST || target.port()==0 {return Err("Expected bound IPv4 loopback MCP listener".into());}
@@ -78,13 +90,17 @@ impl Plan {
             "Web":{authority.clone():{"Handlers":{"/":{"Proxy":format!("http://{target}")}}}},
             "AllowFunnel":{authority:true}}))
     }
-    pub async fn up(&self,target:SocketAddrV4)->Result<Lease,String>{
+    pub async fn up(&self,target:SocketAddrV4,config:&Path,listener:&tokio::net::TcpListener)->Result<Lease,String>{
         let expected=self.config(target)?;
         let (status,_)=local_request(&self.socket,Method::GET,STATUS,None,vec![]).await?;
         if hostname(&status)?!=self.host || !node_allows_funnel(&status,self.port){
             return Err("Tailscale node or Funnel permission changed".into());
         }
         let mut lease=Lease::connect(&self.socket).await?;
+        if self.port==443 {
+            lease.shared=Some(shared::SharedLease::activate(&self.socket,&self.host,target,config,listener).await?);
+            return Ok(lease);
+        }
         let (state,etag)=local_request(&self.socket,Method::GET,API,None,vec![]).await?;
         let mut next=state_object(state)?;
         free_port(&next,self.port)?;
@@ -113,6 +129,7 @@ pub(crate) struct Lease {
     body:Incoming,
     driver:Driver,
     expected:Option<Value>,
+    shared:Option<shared::SharedLease>,
 }
 impl Lease {
     async fn connect(socket:&Path)->Result<Self,String>{
@@ -143,7 +160,7 @@ impl Lease {
                     _=>return Err("Invalid IPN session event".into()),
                 }
             };
-            Ok(Self{socket:socket.to_owned(),id,body,driver,expected:None})
+            Ok(Self{socket:socket.to_owned(),id,body,driver,expected:None,shared:None})
         }).await.map_err(|_|"IPN session timed out")?
     }
     /// Return only when the lease connection is lost. Never parse or log
@@ -154,7 +171,8 @@ impl Lease {
     /// Close the owning session and check only its own foreground key.
     /// Never reset Serve or delete another session.
     pub async fn down(self)->Result<(),String>{
-        let Self{socket,id,body,driver,expected}=self;
+        let Self{socket,id,body,driver,expected,shared}=self;
+        if let Some(shared)=shared {shared.down().await?;}
         drop(body);
         driver.0.abort();
         drop(driver);

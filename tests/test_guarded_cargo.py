@@ -14,11 +14,11 @@ import guarded_cargo as guard
 class GuardTests(unittest.TestCase):
     def test_preflight_does_not_spawn(self):
         with patch.object(guard.subprocess, "Popen") as spawn:
-            self.assertEqual(guard.supervise(["unused"], {}, (), lambda _: guard.START_FREE - 1), 75)
+            self.assertEqual(guard.supervise(["unused"], {}, (), lambda _: guard.STOP_FREE - 1), 75)
             spawn.assert_not_called()
 
     def test_low_space_terminates_owned_process(self):
-        values = iter((guard.START_FREE, guard.STOP_FREE - 1))
+        values = iter((guard.STOP_FREE, guard.STOP_FREE - 1))
         self.assertEqual(guard.supervise(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             os.environ.copy(), (), lambda _: next(values)), 75)
@@ -26,7 +26,7 @@ class GuardTests(unittest.TestCase):
     def test_exit_code_propagated(self):
         self.assertEqual(guard.supervise(
             [sys.executable, "-c", "raise SystemExit(7)"], os.environ.copy(),
-            (), lambda _: guard.START_FREE), 7)
+            (), lambda _: guard.STOP_FREE), 7)
 
     def test_shared_lock_refuses_second_invocation(self):
         with tempfile.TemporaryDirectory() as temp:

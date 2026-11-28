@@ -27,11 +27,19 @@ fn branded_help_is_available_without_configuration() {
         };
         for args in [&[][..], &["help"][..], &["--help"][..], &["-h"][..]] {
             let output = ok(run(args));
-            assert!(output.contains("Usage: veyl"));
-            assert!(output.contains("monitor"));
+            for command in ["veyl up", "veyl connect", "veyl down", "veyl status", "veyl yolo", "veyl standard", "veyl tui", "veyl ui", "veyl clients", "veyl goal"] {
+                assert!(output.contains(command), "Missing {command}: {output}");
+            }
+            assert!(output.contains("veyl help advanced"));
+            assert!(!output.contains("platform-probe"));
             assert!(!output.contains("mcp-gateway"));
         }
+        let advanced = ok(run(&["help", "advanced"]));
+        assert!(advanced.contains("monitor"));
+        assert!(advanced.contains("platform-probe"));
         for command in [
+            "standard",
+            "goal",
             "init",
             "setup",
             "connect",
@@ -317,7 +325,8 @@ fn mode_transitions_and_native_confirmation_workflow() {
 
     assert!(!invoke(&["mode", "set", "chatgpt", "full"]).status.success());
     assert!(!invoke(&["mode", "yolo", "chatgpt"]).status.success());
-    assert!(ok(invoke(&["mode", "yolo", "chatgpt", "--confirm-native"])).contains("mode=yolo"));
+    assert_eq!(ok(invoke(&["mode", "yolo", "chatgpt", "--confirm-native"])).trim(), "YOLO activated for chatgpt");
+    assert!(ok(invoke(&["mode", "get", "chatgpt"])).contains("mode=yolo"));
 
     // 3. Disable client
     let disable_res = ok(invoke(&["mode", "disable", "chatgpt"]));
@@ -333,10 +342,12 @@ fn mode_transitions_and_native_confirmation_workflow() {
 
     // 6. Return to standard
     let set_standard = ok(invoke(&["mode", "set", "chatgpt", "standard"]));
-    assert!(set_standard.contains("mode=standard"));
+    assert_eq!(set_standard.trim(), "Standard activated for chatgpt");
     assert!(ok(invoke(&["mode", "get", "chatgpt"])).contains("mode=standard"));
-    assert!(ok(invoke(&["mode", "yolo", "chatgpt", "--confirm-native"])).contains("mode=yolo"));
-    assert!(ok(invoke(&["mode", "standard", "chatgpt"])).contains("mode=standard"));
+    assert_eq!(ok(invoke(&["mode", "yolo", "chatgpt", "--confirm-native"])).trim(), "YOLO activated for chatgpt");
+    assert!(ok(invoke(&["mode", "get", "chatgpt"])).contains("mode=yolo"));
+    assert_eq!(ok(invoke(&["mode", "standard", "chatgpt"])).trim(), "Standard activated for chatgpt");
+    assert!(ok(invoke(&["mode", "get", "chatgpt"])).contains("mode=standard"));
 }
 
 #[test]

@@ -638,7 +638,7 @@ checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
 name = "veyl"
-version = "0.8.0-beta"
+version = "0.8.1-beta"
 dependencies = [
  "base64",
  "bytes",

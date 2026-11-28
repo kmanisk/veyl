@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const PERSISTENT_FORMAT: &str = "veyl-linux-state-4";
+pub(crate) const OAUTH_PERSISTENT_FORMAT: &str = "veyl-oauth-persistent-connections-1";
 const FORMAT_FILE: &str = "persistent-format";
 const FORWARD_HELP: &str = "Use the verified compatible bundle's veyl update --recover-forward BUNDLE";
 const NAMES: [&str; 3] = ["veyl", "veyl-monitor", "mcp-gateway"];
@@ -586,12 +587,44 @@ fn state_floor(
     })
 }
 
-fn supports_current_state(executable: &Path) -> bool {
+fn supports_format(executable: &Path, probe: &str, format: &str) -> bool {
     let mut command = Command::new(executable);
-    command.env_clear().arg("--persistent-format");
+    command.env_clear().arg(probe);
     crate::linux_command::capture(&mut command, 64, Duration::from_secs(5))
         .is_ok_and(|(status, output)| status.success()
-            && std::str::from_utf8(&output).is_ok_and(|output| output.trim() == PERSISTENT_FORMAT))
+            && std::str::from_utf8(&output).is_ok_and(|output| output.trim() == format))
+}
+
+fn supports_current_state(executable: &Path) -> bool {
+    supports_format(executable, "--persistent-format", PERSISTENT_FORMAT)
+}
+
+fn has_persistent_oauth_connections(
+    policy: Option<&crate::http::operator::PolicyFile>,
+) -> Result<bool, String> {
+    let Some(policy) = policy else {
+        return Ok(false);
+    };
+    let Some(oauth) = policy.snapshot()?.oauth else {
+        return Ok(false);
+    };
+    match std::fs::symlink_metadata(&oauth.state_dir) {
+        Ok(_) => mcp_gateway::http_common::oauth_http::requires_persistent_connection_reader(
+            &oauth.state_dir,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("Cannot verify OAuth state compatibility".into()),
+    }
+}
+
+fn supports_compatible_state(executable: &Path, persistent_oauth: bool) -> bool {
+    supports_current_state(executable)
+        && (!persistent_oauth
+            || supports_format(
+                executable,
+                "--oauth-persistent-format",
+                OAUTH_PERSISTENT_FORMAT,
+            ))
 }
 
 fn persist_floor(root: &Path) -> Result<(), String> {
@@ -635,10 +668,11 @@ fn check_rollback(
     {
         return Err(incompatible());
     }
-    if state_floor(home, root, policy)? {
+    let persistent_oauth = has_persistent_oauth_connections(policy)?;
+    if state_floor(home, root, policy)? || persistent_oauth {
         let mut verified = false;
         for path in backups {
-            if !supports_current_state(&path) {
+            if !supports_compatible_state(&path, persistent_oauth) {
                 return Err(format!("Rollback executable cannot read the current persistent state. {FORWARD_HELP}"));
             }
             verified = true;
@@ -1099,6 +1133,14 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     let mut journal = read_journal(home, &root)?
         .filter(|journal| journal.phase != "staging")
         .ok_or("No interrupted replacement. Use update --from-dir for a stopped installation")?;
+    let config = config_path(home)?;
+    let policy = config.as_ref().map(|path|
+        crate::http::operator::PolicyFile::lock(path, true)
+    ).transpose()?;
+    if let Some(policy) = &policy {
+        require_idle(policy)?;
+    }
+    let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let mut stages = Vec::new();
     for dir in &journal.dirs {
         checked_dir(dir)?;
@@ -1106,19 +1148,12 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         clean_private_dir(dir, std::ffi::OsStr::new(&name))?;
         let mut stage = PrivateStage::create(dir.join(name))?;
         let binary = stage.write("veyl", binary, 0o755)?;
-        if !supports_current_state(&binary) {
+        if !supports_compatible_state(&binary, persistent_oauth) {
             return Err("Forward recovery executable cannot read the current persistent state".into());
         }
         stage.alias("mcp-gateway")?;
         stage.alias("veyl-monitor")?;
         stages.push(stage);
-    }
-    let config = config_path(home)?;
-    let policy = config.as_ref().map(|path|
-        crate::http::operator::PolicyFile::lock(path, true)
-    ).transpose()?;
-    if let Some(policy) = &policy {
-        require_idle(policy)?;
     }
     let executables: Vec<_> = journal.dirs.iter().flat_map(|dir|
         [dir.join("veyl"), dir.join("mcp-gateway")]
@@ -1332,8 +1367,10 @@ fn install(
     if let Some(policy) = &policy {
         require_idle(policy)?;
     }
+    let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let staged_modern = supports_current_state(&changes[0].staged);
-    if state_floor(home, &rollback_root, policy.as_ref())? && !staged_modern {
+    let staged_compatible = staged_modern && supports_compatible_state(&changes[0].staged, persistent_oauth);
+    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth) && !staged_compatible {
         return Err("Staged executable cannot read the current persistent state".into());
     }
     // Recheck staged data and the original files after draining admitted calls.

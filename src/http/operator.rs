@@ -214,6 +214,14 @@ impl PolicyFile {
         Self::open(path, false, true)
     }
 
+    pub(crate) fn try_admit(path: &Path) -> io::Result<Self> {
+        let guard = Self::try_read(path)?;
+        if guard.pending_client().map_err(|_| invalid())?.is_some() {
+            return Err(invalid());
+        }
+        Ok(guard)
+    }
+
     pub(crate) fn input_snapshot(path: &Path, digest: &[u8; 32]) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
         use subtle::ConstantTimeEq;
@@ -325,6 +333,30 @@ impl PolicyFile {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("Invalid authorization transaction marker".into()),
         }
+    }
+
+    fn generation_name(&self) -> OsString {
+        companion(self.path.file_name().unwrap_or_default(), ".policy-generation")
+    }
+
+    pub(crate) fn authorization_generation(&self) -> Result<Option<String>, String> {
+        match open_private(&self.directory, &self.generation_name()) {
+            Ok(file) => {
+                let mut value = String::new();
+                File::from(file).take(33).read_to_string(&mut value)
+                    .map_err(|_| "Invalid policy generation")?;
+                if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err("Invalid policy generation".into());
+                }
+                Ok(Some(value))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("Invalid policy generation".into()),
+        }
+    }
+
+    pub(crate) fn publish_authorization_generation(&self, generation: &str) -> io::Result<()> {
+        self.write_named(&self.generation_name(), generation.as_bytes())
     }
 
     pub(crate) fn begin(&self, client: &str) -> io::Result<()> {
@@ -494,6 +526,7 @@ pub(crate) fn policy_path(config: &Path, path: &Path) -> bool {
                     || name == companion(config_name, ".dashboard-pair")
                     || name == companion(config_name, ".serve-receipt")
                     || name == companion(config_name, ".policy-pending")
+                    || name == companion(config_name, ".policy-generation")
                     || name == companion(config_name, ".goals")
                     || name.as_encoded_bytes().starts_with(b".mcp-policy-")
                     || name.as_encoded_bytes().starts_with(b".mcp-upstream-")
@@ -711,4 +744,9 @@ impl<'de> Deserialize<'de> for StrictJson {
         }
         input.deserialize_any(Unique)
     }
+}
+
+pub(crate) fn policy_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }

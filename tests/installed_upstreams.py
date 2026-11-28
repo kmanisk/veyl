@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Discover and call the installed upstreams through a disposable unified runtime."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import plistlib
@@ -123,7 +124,7 @@ pub extern "C" fn napi_register_module_v1(env: *mut c_void, exports: *mut c_void
 
 
 class InstalledUpstreams(UnifiedLifecycleSuite):
-    def oauth_client(self, addr, admin, config):
+    def oauth_client(self, addr):
         authority = funnel.AUTHORITY
         resource = "https://" + authority + "/mcp"
         redirect = "https://client.example/cb"
@@ -141,16 +142,10 @@ class InstalledUpstreams(UnifiedLifecycleSuite):
         status, _, body = self.proxy_request(addr, authority, "GET", "/oauth/authorize?" + query)
         self.assertEqual(status, 200, body)
         handle = re.search(r'id="request">([^<]+)<',body.decode()).group(1)
-        cookie, csrf = self.pair_dashboard(admin, config)
-        status, consent = self.dashboard_oauth(admin, cookie, csrf, {"action":"inspect","request":handle})
-        self.assertEqual(status, 200, consent)
-        self.assertEqual(consent["mode"],"standard")
-        status, body = self.dashboard_oauth(admin, cookie, csrf, {
-            "action":"approve","request":handle,"confirm":True,"client_id":registration,"redirect_uri":redirect,
-            "resource":resource,"local_client":consent["local_client"],"mode":"standard","scope_fingerprint":consent["scope_fingerprint"]
-        })
-        self.assertEqual(status, 200, body)
-        status, headers, body = self.proxy_request(addr, authority, "GET", "/oauth/authorize?request=" + handle)
+        approval = self.run_cli("connect", handle)
+        self.assertIn("(standard)", approval.stdout)
+        proof = hashlib.sha256(handle.encode()).hexdigest()
+        status, headers, body = self.proxy_request(addr, authority, "GET", "/oauth/authorize?continue=" + proof)
         self.assertEqual(status, 303, body)
         code = urllib.parse.parse_qs(urllib.parse.urlparse(next(value for key, value in headers.items() if key.lower() == "location")).query)["code"][0]
         status, _, body = self.proxy_request(addr, authority, "POST", "/oauth/token", urllib.parse.urlencode({
@@ -369,7 +364,7 @@ if __name__ == '__main__':
         _, socket = self.start_fake_tailscale()
         process, addr, admin, _ = self.start_bg("up", "--root", str(self.workspace), "--tailscale",
             "--funnel-socket", str(socket), "--listen", f"127.0.0.1:{free_port()}", "--no-ui")
-        oauth = self.oauth_client(addr, admin, cfg)
+        oauth = self.oauth_client(addr)
         status, _, inventory = oauth("tools/list")
         self.assertEqual(status, 200, inventory)
         names = {tool["name"] for tool in inventory["result"]["tools"] if "__" in tool["name"]}

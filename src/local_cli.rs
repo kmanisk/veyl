@@ -24,6 +24,14 @@ fn default_config(home: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn normalize(mut args: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    // Do not inject --config for the short unified mode command. An explicit
+    // config intentionally selects the static-policy compatibility path.
+    if args.first().is_some_and(|a| a == "yolo")
+        && !args.get(1).is_some_and(|a| matches!(a.to_str(),
+            Some("enable" | "disable" | "reset" | "status" | "set")))
+    {
+        return Ok(args);
+    }
     if args == ["mode"] {
         args.push("list".into());
     }
@@ -61,7 +69,6 @@ pub(crate) fn normalize(mut args: Vec<OsString>) -> Result<Vec<OsString>, String
                 | "mcp-servers"
                 | "marketplace"
                 | "service"
-                | "connect"
                 | "diagnostics"
         )
     ) {
@@ -69,7 +76,7 @@ pub(crate) fn normalize(mut args: Vec<OsString>) -> Result<Vec<OsString>, String
     }
     if args.iter().any(|arg| arg == "--config" || arg == "--help")
         || args[0] == "service"
-        || (args.len() < 2 && args[0] != "connect")
+        || args.len() < 2
     {
         return Ok(args);
     }
@@ -281,6 +288,7 @@ pub(crate) fn init(args: &[OsString]) -> Result<(), String> {
     let digest = format!("{:x}", Sha256::digest(secret.as_bytes()));
     let mut document = serde_json::json!({
         "policy_version":4,
+        "default_mode":"standard",
         "audit_log":state.join("audit/events.jsonl"),
         "job_state_dir":state.join("jobs"),
         "skills_dir":state.join("skills"),
@@ -442,25 +450,126 @@ pub(crate) fn setup(args: &[OsString]) -> Result<(), String> {
 }
 
 pub(crate) fn connect(args: &[OsString]) -> Result<(), String> {
+    use mcp_gateway::core::credential::token_shape;
+    use serde_json::json;
+    use std::io::{self, BufRead, IsTerminal, Read as _, Write as _};
+
+    const HELP: &str = "Usage: veyl connect [CODE] [--confirm-native]\nApprove the connection code shown when ChatGPT opens Veyl. Paste at the prompt to keep the code out of shell history.";
+    if args == ["--help"] {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if rustix::process::geteuid().is_root() {
+        return Err("Connect requires the unprivileged local operator".into());
+    }
+    if let [option, path] = args
+        && option == "--config"
+    {
+        return connect_legacy(Path::new(path));
+    }
+
+    let home = crate::unified::home_dir()?;
+    if args.is_empty() && !crate::unified::is_serve_live(&home)? {
+        if let Ok(path) = default_config(&home)
+            && crate::http::operator::PolicyFile::preview(&path)
+                .is_ok_and(|policy| policy.tailnet.is_some_and(|tail| tail.funnel.is_some())
+                    && policy.oauth.is_none_or(|oauth| !oauth.enabled))
+        {
+            return connect_legacy(&path);
+        }
+        return Err("Start Veyl with 'veyl up' before connecting".into());
+    }
+    let mut code = None;
+    let mut confirm_native = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--confirm-native" | "--yes") if !confirm_native => confirm_native = true,
+            Some(candidate) if code.is_none() && token_shape(candidate) => code = Some(candidate.to_owned()),
+            Some(candidate) if !candidate.starts_with('-') => return Err("Invalid connection code".into()),
+            _ => return Err(HELP.into()),
+        }
+    }
+    let code = if let Some(code) = code {
+        code
+    } else {
+        if io::stdin().is_terminal() {
+            eprint!("Paste connection code: ");
+            io::stderr().flush().map_err(|_| "Cannot display connection prompt")?;
+        }
+        let mut code = Vec::new();
+        io::stdin().lock().take(65 + 1).read_until(b'\n', &mut code)
+            .map_err(|_| "Cannot read connection code")?;
+        if code.len() == 66 && !code.ends_with(b"\n") {
+            return Err("Invalid connection code".into());
+        }
+        let code = std::str::from_utf8(&code).map_err(|_| "Invalid connection code")?.trim();
+        if !token_shape(code) {
+            return Err("Invalid connection code".into());
+        }
+        code.to_owned()
+    };
+    let invalid = "Invalid or expired connection code.";
+    let (status, scope) = crate::unified::send_control_command(
+        &home, &json!({"action": "inspect", "request": code}),
+    )?;
+    match status {
+        200 => {}
+        400 => return Err(invalid.into()),
+        403 => return Err("The configured default mode is currently unavailable".into()),
+        _ => return Err("Veyl connection approval is unavailable. Check 'veyl status'.".into()),
+    }
+    if scope["eligible"] != true {
+        return Err("Veyl cannot authorize this connection under the current policy".into());
+    }
+    let mode = scope["mode"].as_str().ok_or("Connection mode unavailable")?;
+    if scope["explicit_mode"] == false && scope["default_mode"] == "yolo" && mode != "yolo" {
+        return Err("The configured YOLO default is currently unavailable".into());
+    }
+    let redirect = scope["redirect_uri"]
+        .as_str()
+        .and_then(|uri| uri.parse::<hyper::Uri>().ok())
+        .ok_or("Connection callback unavailable")?;
+    let callback = redirect.authority().ok_or("Connection callback unavailable")?;
+    if mode == "yolo" && !confirm_native {
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Err("Native YOLO requires typed local confirmation or --confirm-native".into());
+        }
+        eprint!("Allow {callback} full Linux user access? [y/N] ");
+        io::stderr().flush().map_err(|_| "Cannot display native access confirmation")?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map_err(|_| "Cannot read confirmation")?;
+        if !crate::mode_cli::affirmative(&answer) {
+            return Err("Connection cancelled".into());
+        }
+    }
+    let (status, decision) = crate::unified::send_control_command(&home, &json!({
+        "action": "approve",
+        "request": code,
+        "confirm": true,
+        "client_id": scope["client_id"],
+        "redirect_uri": scope["redirect_uri"],
+        "resource": scope["resource"],
+        "local_client": scope["local_client"],
+        "scope_fingerprint": scope["scope_fingerprint"],
+        "mode": mode,
+    }))?;
+    match status {
+        200 if decision["approved"] == true && decision["mode"] == mode => {
+            println!("Connection approved ({mode}).");
+            Ok(())
+        }
+        400 => Err(invalid.into()),
+        _ => Err("Veyl could not approve this connection. Check 'veyl status'.".into()),
+    }
+}
+
+fn connect_legacy(path: &Path) -> Result<(), String> {
     use mcp_gateway::security::linux_fs::{open_operator_dir, reopen_regular};
     use rustix::fs::{self, Mode, OFlags};
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::process::{Command, Stdio};
 
-    if args == ["--help"] {
-        println!(
-            "usage: veyl connect [--config PATH]\nActivate the configured public connector and copy its URL."
-        );
-        return Ok(());
-    }
-    let [option, path] = args else {
-        return Err("Expected --config PATH".into());
-    };
-    if option != "--config" || rustix::process::geteuid().is_root() {
-        return Err("Connect requires the unprivileged local operator".into());
-    }
-    let path = Path::new(path);
     let settings = crate::http::operator::PolicyFile::preview(path)?;
     crate::http::operator::verify_approvals(&settings)?;
     let tail = settings

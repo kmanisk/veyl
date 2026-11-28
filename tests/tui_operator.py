@@ -82,6 +82,12 @@ class OperatorMonitor(unittest.TestCase):
         for index, label in [(1,"activity"),(3,"health"),(4,"clients"),(5,"skills"),(6,"upstreams"),(7,"integrations")]:
             keys(str(index))
             until("Veyl / " + label)
+            if not baseline and index in (3, 7):
+                until("Read-only overview")
+                keys("Enter", "j", "Enter")
+                snapshot = until("Read-only overview", "Veyl / " + label)
+                self.assertNotIn("Enter] Details", snapshot)
+                self.assertNotIn("JSON details", snapshot)
         keys("8")
         until("Resize-safe roadmap")
         keys("Enter")
@@ -100,7 +106,7 @@ class OperatorMonitor(unittest.TestCase):
             until("Veyl / clients", "Bearer")
             keys("Y","y")
             until("yolo")
-            self.assertIn("\tyolo\t", f.cli("mode","list"))
+            self.assertEqual(f.cli("mode","list").count("\tyolo\t"), len(f.doc["clients"]))
             keys("S","y")
             until("standard")
             deadline = time.monotonic() + 6

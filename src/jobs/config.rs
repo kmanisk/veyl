@@ -57,6 +57,18 @@ fn default_output_limit() -> usize {
 }
 
 impl Profile {
+    pub(super) fn oauth_safe(&self, allow_interactive: bool) -> bool {
+        (allow_interactive || !self.interactive && !self.pty)
+            && !self.extended_runtime
+            && (1..=SHORT_RUNTIME_MAX).contains(&self.timeout_seconds)
+            && self.max_output_bytes <= MAX_OUTPUT
+            && self.cpu_percent <= default_cpu()
+            && self.memory_bytes <= default_memory()
+            && Path::new(&self.executable).starts_with("/usr/bin")
+            && fs::metadata(&self.executable)
+                .is_ok_and(|meta| meta.is_file() && meta.uid() == 0 && meta.mode() & 0o6022 == 0)
+    }
+
     pub(super) fn validate(&mut self, native: bool) -> io::Result<()> {
         self.check_limits(native)?;
         let path = fs::canonicalize(&self.executable)?;
@@ -258,27 +270,37 @@ fn unique_profiles<'de, D: de::Deserializer<'de>>(
 impl Profiles {
     /// OAuth admits only operator-configured noninteractive profiles.
     /// The local consent UI displays the exact normalized profile set.
-    pub(crate) fn oauth_summary(&self, allow_interactive: bool) -> Result<serde_json::Value,String> {
-        if self.0.is_empty() || self.0.len()>16 {return Err("OAuth requires 1 to 16 named job profiles".into());}
+    pub(crate) fn oauth_summary(&self, allow_interactive: bool) -> Result<serde_json::Value, String> {
+        if self.0.is_empty() || self.0.len() > 16 {
+            return Err("OAuth requires 1 to 16 named job profiles".into());
+        }
         if allow_interactive && !self.has_interactive() {
             return Err("Interactive OAuth sessions require at least one interactive job profile".into());
         }
-        for profile in self.0.values() {
-            if (!allow_interactive && (profile.interactive || profile.pty))
-                || profile.extended_runtime
-                || profile.timeout_seconds>SHORT_RUNTIME_MAX
-                || profile.max_output_bytes>MAX_OUTPUT
-                || profile.cpu_percent>default_cpu() || profile.memory_bytes>default_memory()
-                || !Path::new(&profile.executable).starts_with("/usr/bin")
-                || !fs::metadata(&profile.executable).is_ok_and(|m|m.is_file() && m.uid()==0 && m.mode()&0o6022==0) {
-                return Err(if allow_interactive {
-                    "OAuth interactive jobs require bounded profiles with trusted system executables"
-                } else {
-                    "OAuth jobs require bounded noninteractive profiles with trusted system executables"
-                }.into());
+        if self.0.values().any(|profile| !profile.oauth_safe(allow_interactive)) {
+            return Err(if allow_interactive {
+                "OAuth interactive jobs require bounded profiles with trusted system executables"
+            } else {
+                "OAuth jobs require bounded noninteractive profiles with trusted system executables"
+            }.into());
+        }
+        serde_json::to_value(&self.0).map_err(|_| "Cannot represent OAuth job profiles".into())
+    }
+
+    pub(crate) fn unified_oauth_summary(&self, allow_interactive: bool) -> (serde_json::Value, bool) {
+        let mut safe = BTreeMap::new();
+        let mut interactive = false;
+        for (name, profile) in &self.0 {
+            if profile.oauth_safe(allow_interactive) {
+                interactive |= profile.interactive;
+                safe.insert(name, profile);
             }
         }
-        serde_json::to_value(&self.0).map_err(|_|"Cannot represent OAuth job profiles".into())
+        (serde_json::json!(safe), interactive)
+    }
+
+    pub(crate) fn has_oauth_interactive(&self) -> bool {
+        self.0.values().any(|profile| profile.interactive && profile.oauth_safe(true))
     }
     pub(super) fn named(&self, name: &str) -> Option<Profile> {
         self.0.get(name).cloned()

@@ -41,6 +41,7 @@ pub(super) struct Launch {
     pub session: Option<Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<super::session::OAuthBinding>,
+    pub oauth_policy: Option<PathBuf>,
     pub scoped: bool,
     #[serde(default)]
     pub native_home: Option<PathBuf>,
@@ -80,6 +81,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
             || receipt.launch_nonce != launch.nonce
             || receipt.session != launch.session
             || receipt.oauth != launch.oauth
+            || receipt.oauth_policy != launch.oauth_policy
             || launch.session.is_some() != launch.profile.interactive
             || launch.session.as_ref().is_some_and(|session| {
                 session.pty != launch.profile.pty || session.root != launch.root
@@ -277,17 +279,22 @@ pub(crate) fn run_worker() -> io::Result<()> {
                 return finish(&job, &mut audit, receipt, State::Failed);
             }
             Some((Some(guard), grant_guard))
-        } else if receipt.oauth_family && receipt.full {
-            if receipt.oauth_launch.is_some() {
+        } else if let Some(oauth) = launch.oauth.as_ref() {
+            if !receipt.oauth_family || receipt.oauth_launch.is_some() {
                 return finish(&job, &mut audit, receipt, State::Failed);
             }
-            let Some(oauth) = launch.oauth.as_ref() else {
+            // The runner already owns the job-store transaction. Use the
+            // nonblocking policy guard to avoid inverting the gateway's
+            // policy -> job-store ordering.
+            let Some(guard) = launch.oauth_policy.as_deref().and_then(|path| {
+                crate::http::operator::PolicyFile::try_admit(path).ok()
+            }) else {
                 return finish(&job, &mut audit, receipt, State::Failed);
             };
-            let Ok(grant_guard) = super::session::verify_oauth_grant_mode(oauth, true) else {
+            let Ok(grant_guard) = super::session::verify_oauth_grant_mode(oauth, receipt.full) else {
                 return finish(&job, &mut audit, receipt, State::Failed);
             };
-            Some((None, grant_guard))
+            Some((Some(guard), grant_guard))
         } else {
             if receipt.oauth_launch.is_some() {
                 return finish(&job, &mut audit, receipt, State::Failed);

@@ -2,28 +2,36 @@
 
 ## Direct OAuth MCP and unified gateway
 
-Use the same public HTTPS `/mcp` endpoint and OAuth discovery contract in
-any compatible client. Start with `veyl up --root "$PWD"` to initialize or
-reconcile unified state under `~/.local/state/veyl/` and run the single
-gateway process serving both loopback static bearers and public OAuth
-connections (legacy `veyl login` and `veyl oauth setup/run` compatibility
-paths remain supported). See
-[direct remote plan](development/DIRECT_REMOTE_PLAN.md) for onboarding,
-per-connection Standard/YOLO selection, exact scope, sandbox constraints,
-and acceptance. Choose Streamable HTTP, OAuth DCR, PKCE S256 and scope `mcp`.
-Every newly registered OAuth connection uses the persisted `default_mode`
-(`standard` by default, or `yolo` if switched globally via interactive
-`veyl mode yolo` confirmation) as its dashboard consent preselection without
-auto-authorizing access. Local operators can also switch individual clients
-via `veyl mode yolo <CLIENT_ID> --confirm-native`, `veyl mode standard <CLIENT_ID>`,
-`veyl clients revoke <ID|NAME>`, or legacy `veyl logout --client <ID>` / `--all`. Escalation revokes prior Standard grants and requires
-fresh OAuth authorization; downgrade or revocation immediately denies
-elevated admissions and job launches. No separate ChatGPT plugin, cloud relay
-or Veyl account is required. Client-specific authentication and tool support
-vary; verify read, write, commands, revoke and reconnect against the real
-client before claiming compatibility. A mobile client can use a remote Linux
-host only when the mobile client supports this connection; native Windows and
-Android/Termux gateway support remains future work.
+Use the public MCP URL printed by `veyl up`. Veyl's unified gateway serves
+local static bearer clients and remote OAuth connections. For shared
+HTTPS :443, the URL is `https://<host>/veyl-oauth/mcp`.
+
+Start the connection from your client, then paste the code from Veyl's
+authorization page into `veyl connect`. Remote clients use Streamable HTTP,
+OAuth discovery, dynamic client registration and PKCE S256. Veyl binds the
+one-time code to the registration, redirect URI, requested resource and
+PKCE challenge. The browser continuation alone cannot authorize a client.
+
+New connections inherit `default_mode`. A YOLO default requires local
+native-access confirmation for each new connection. `veyl clients list`
+shows registrations, and `veyl clients revoke ID` revokes their access and
+refresh credentials. Use `veyl standard ID` to downgrade a specific
+client. Explicit local elevation of an already redeemed persistent connection
+keeps it paired; old expiring grants still require reauthorization.
+
+A new unified connection has a rotating refresh credential that remains
+valid across restarts until revocation. Access tokens expire after 15
+minutes. Replaying a recently replaced refresh token revokes its family.
+Veyl keeps the latest 256 replaced refresh-token verifiers and rejects
+older tokens. Earlier expiring grants retain their configured lifetime.
+If your client loses its refresh credential, reconnect with a fresh code.
+Older executables cannot read OAuth snapshots that contain these new
+persistent connections. Use a compatible recovery bundle and retain the
+current OAuth registry, audit and client state during recovery.
+
+The local dashboard can still inspect and approve grants. Existing low-level
+`veyl login`, `veyl oauth setup/run` and explicit `veyl connect --config PATH`
+remain available for established workflows.
 
 ## Existing bearer-authenticated connections
 
@@ -37,11 +45,11 @@ dashboard address is separate.
 For policy version 4, a local operator can explicitly set the same mode for every enabled client:
 
 ```sh
-veyl mode yolo --all --confirm-native
-veyl mode standard --all
+veyl yolo
+veyl standard
 ```
 
-The batch is atomic and audited. Existing client identities, credentials, explicit denials, roots and upstream approvals remain independent. Disabled clients stay disabled. Future clients do not inherit elevation automatically. An interrupted batch fails closed; recover with `veyl mode standard --all`, which removes elevation from all entries including disabled clients while preserving disabled state. Older policy schemas require explicit migration first. A single-client mode change continues to affect only that client.
+These commands set the global mode and apply it to all enabled static and OAuth clients; the local dashboard's global selector has the same semantics. Explicit single-client overrides (`veyl yolo CLIENT` or `veyl standard CLIENT`) remain available and are replaced by the next global selection. Disabled clients remain disabled. New OAuth pairings inherit the global mode and require local consent for native access. Static policy and OAuth grant changes are separately durable and audited; if one fails, the CLI reports partial failure rather than success. Retry the global command after resolving the reported error. Legacy schemas require explicit migration. `veyl mode` and `veyl clients` retain detailed inspection; `veyl help advanced` lists compatibility commands.
 
 ## Codex
 

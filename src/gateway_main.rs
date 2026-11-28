@@ -61,38 +61,24 @@ use std::io;
 
 const HELP: &str = "Veyl — local-first MCP gateway
 
-Usage: veyl <command> [options]
+  veyl up        Start
+  veyl connect   Pair a client
+  veyl down      Stop
+  veyl status    Show status
+  veyl yolo      Enable native access for all clients
+  veyl standard  Enable Standard for all clients
+  veyl tui       Open terminal monitor
+  veyl ui        Open dashboard
+  veyl clients   List clients
+  veyl goal      Manage goals
 
-Getting started
-  up [--root DIR] [--yolo] [--yes] [--service]   Start unified Veyl gateway and tunnel
-  down                                           Stop running Veyl gateway cleanly
-  status [--json]                                Show unified runtime, tunnel, and client status
-
-Daily use
-  ui [--remote]                                  Open and pair the dashboard
-  dashboard                                      Alias for ui
-  goal                                           Manage durable development goals
-  tui | monitor                                  Open the terminal monitor
-  service install | uninstall | status           Manage opt-in veyl.service user unit
-  mode                                           List client modes and default_mode
-  mode standard|yolo [CLIENT | --all]            Change default_mode and/or client mode(s)
-  clients [list | revoke <CLIENT>]               List or revoke static and OAuth clients
-  serve [options]                                Run unified foreground gateway runtime
-
-Administration & compatibility
-  diagnostics, skills, mcp-servers, marketplace, audit, state, protected-paths, update
-  serve plan                                     Legacy Tailscale Serve planner
-  login | logout | oauth | setup | init | connect | run | portable
-  connector                                      Experimental loopback connector
-
-Advanced transport
-  platform                                       Show compiled platform capabilities
-  platform-probe [--root DIR]                    Experimental foreground MCP probe
-  --root DIR                                     MCP over stdio (Linux legacy)
-  http --listen 127.0.0.1:PORT --config PATH      MCP over HTTP
-
-Use veyl help <command> or veyl <command> --help for options.
-Use veyl --version to display the installed version.";
+Use veyl help <command> for options, or veyl help advanced.";
+const ADVANCED_HELP: &str = "Advanced commands (existing aliases remain supported):
+  mode, service, update, skills, mcp-servers, marketplace
+  audit, diagnostics, state, protected-paths
+  serve, login, logout, oauth, setup, init, run, portable
+  dashboard, monitor, connector, platform, platform-probe, http
+Use veyl help <command> for options.";
 
 fn main() {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -153,6 +139,8 @@ fn main() {
                     | "serve"
                     | "protected-paths"
                     | "yolo"
+                    | "standard"
+                    | "goal"
                     | "http"
                     | "oauth"
                     | "connector"
@@ -200,6 +188,10 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             .file_name()
             .is_some_and(|n| n == "veyl")
     });
+    if args == ["help", "advanced"] {
+        println!("{ADVANCED_HELP}");
+        return Ok(());
+    }
     if args == ["help"]
         || args == ["--help"]
         || args == ["-h"]

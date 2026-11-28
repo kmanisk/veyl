@@ -42,29 +42,18 @@ Requires Linux. Standard execution and local stdio upstreams use Bubblewrap.
 Git tools require Git. Remote access uses the configured HTTPS tunnel.
 Cargo's bin directory must be on PATH.
 
-## Connect a remote client — legacy bearer/secret-path compatibility
+## Connect ChatGPT
 
-The commands below describe the legacy bearer/secret-path compatibility path.
-For `0.8.0-beta`, prefer direct OAuth MCP over a public HTTPS
-endpoint (see the OAuth section below). No Veyl-hosted account, relay or
-standalone ChatGPT plugin is required by the direct architecture.
+1. Run `veyl up` from your workspace.
+2. Add the printed `PUBLIC_MCP_URL` as a custom MCP plugin in ChatGPT.
+3. When the Veyl page shows a code, run `veyl connect` in another terminal
+   and paste it. If your default is YOLO, confirm native access in that
+   terminal. The page returns to ChatGPT automatically.
 
-1. Sign in to Tailscale once. Enable HTTPS, MagicDNS and Funnel for your
-   node, and allow your user to manage Serve routes.
-2. From your chosen workspace, run:
-
-```sh
-veyl setup --root "$PWD" --yolo
-```
-
-3. Paste the copied private connector URL into ChatGPT's custom MCP
-   connection form using direct HTTP and **No authentication**.
-
-Veyl creates the configuration, starts the user service, configures
-the Funnel route and opens the paired dashboard. The URL is itself a
-credential. Keep it private. Explicitly approved native YOLO runs as the
-gateway user and can access that user’s data, including Veyl state.
-[ChatGPT setup](docs/CHATGPT.md)
+Veyl uses OAuth over the configured HTTPS endpoint. Shared HTTPS :443 uses
+`https://<host>/veyl-oauth/mcp`. Existing authorized clients stay connected
+across restarts through OAuth refresh. Revoke a connection with
+`veyl clients revoke ID`. [ChatGPT setup and compatibility](docs/CHATGPT.md)
 
 ## Local only
 
@@ -76,7 +65,7 @@ veyl run
 Run the monitor or dashboard in another terminal. Ctrl+C stops the
 foreground gateway. Tailscale and systemd are not required for this flow.
 
-## Unified Gateway & Direct OAuth MCP (`0.8.0-beta`)
+## Unified Gateway & Direct OAuth MCP (`0.8.1-beta`)
 
 The client-independent remote interface is Streamable HTTP MCP with OAuth
 DCR, authorization-code PKCE S256, local consent and explicit scoped tools,
@@ -89,7 +78,7 @@ are future work.
 Start and manage the unified gateway directly:
 
 ```sh
-veyl up --root "$PWD"          # initialize/reconcile unified state and start veyl serve
+veyl up                         # start the unified gateway from your workspace
 veyl status                     # inspect unified state root, default_mode, runtime and clients
 veyl mode standard              # switch default_mode and enabled clients to Standard
 veyl mode yolo                  # typed YOLO confirmation (`Type YOLO to confirm:`) + update all enabled clients
@@ -106,11 +95,11 @@ veyl service enable --now       # explicitly enables and starts veyl.service
 ```
 
 Tunnel providers for `veyl up` / `veyl serve`:
-- `--tailscale` (default when Tailscale is available): manages an owned foreground Tailscale Funnel lease cleanly and removes only Veyl's lease on exit.
+- `--tailscale` (default when Tailscale is available): manages an owned foreground Tailscale Funnel lease on a dedicated port (`8443`/`10000`), or when configured with `--funnel-port 443`, manages CAS-protected shared HTTPS routes under `/veyl-oauth/` (`https://<host>/veyl-oauth/mcp` plus RFC 8414/9728 discovery) alongside an existing `:443` root handler, with a socket-pinning child guard and systemd `ExecStopPost` recovery (`veyl serve recover-shared-oauth`) that disable owned routes before the local port can be reused after a crash. Use `--migrate-empty-oauth-issuer --funnel-port 443` when transitioning an empty unified OAuth state to `:443`.
 - `--cloudflare`: requires an explicit named tunnel (`--cf-hostname`, `--cf-tunnel`, `--cf-credentials`); ephemeral `.trycloudflare.com` quick tunnels are refused and `cloudflared` is never downloaded automatically.
 - `--local`: binds local loopback only with no public tunnel.
 
-Legacy `veyl login` / `veyl logout` and `~/.config/mcp-gateway` / `~/.veyl-login/profile` layouts are preserved and transactionally reconciled into `~/.local/state/veyl/` without overwriting existing credentials, jobs, goals, or audit history (live legacy processes/services must be stopped first). During dashboard consent, fresh unapproved OAuth registrations default to the persisted `default_mode` (`standard` unless switched to `yolo`), still requiring explicit local confirmation before granting access.
+Legacy `veyl login` / `veyl logout` and `~/.config/mcp-gateway` / `~/.veyl-login/profile` layouts are preserved and transactionally reconciled into `~/.local/state/veyl/` without overwriting existing credentials, jobs, goals, or audit history (live legacy processes/services must be stopped first). New OAuth connections use the persisted `default_mode`. Each connection requires a one-time local code approval. YOLO additionally requires explicit native access confirmation. Open the dashboard separately with `veyl ui` or request it at startup with `veyl up --open-ui`.
 
 Legacy targeted management remains supported:
 
@@ -254,7 +243,7 @@ The existing package generator is retained for future use; no plugin
 installation is required for direct MCP.
 Direct OAuth MCP onboarding (`veyl login`, `veyl logout`), per-connection
 Standard/YOLO mode selection, and interactive/upstream controls are included in
-the `0.8.0-beta` release.
+the `0.8.1-beta` release.
 See [the direct remote plan](docs/development/DIRECT_REMOTE_PLAN.md).
 
 ## Dashboard and monitor
@@ -272,7 +261,7 @@ Enter for readable Activity command/target details (d toggles JSON), and l for j
 local dashboard's Capture button) for a bounded, temporary command/response trace.
 The durable audit remains metadata-only.
 
-## Upgrading to 0.8.0-beta
+## Upgrading to `0.8.1-beta`
 
 Keep the verified single-executable bundle for forward recovery. Policy
 migration is an audited local step and disables latent native authority
@@ -302,7 +291,7 @@ live local-timezone AM/PM millisecond monitoring. TimeShift covers opt-in native
 | `veyl ui` / `veyl dashboard` | Open the browser dashboard |
 | `veyl tui` / `veyl monitor` | Open the terminal monitor |
 | `veyl ui --remote` | Open the private Tailscale dashboard |
-| `veyl connect` | Copy your existing connector URL |
+| `veyl connect [CODE]` | Approve the one-time ChatGPT connection code |
 | `veyl service install` | Install opt-in `veyl.service` (inactive until enabled) |
 | `veyl service enable --now` | Enable and start `veyl.service` |
 | `veyl service status` | Inspect `veyl.service` (or pass `--config` for legacy units) |

@@ -215,6 +215,26 @@ impl AuditSink {
         }))
     }
 
+    pub fn record_global_authorization(
+        &self,
+        generation: &str,
+        mode: &str,
+        interrupted_generation: Option<&str>,
+        phase: AuditPhase,
+        unix_seconds: u64,
+    ) -> io::Result<()> {
+        self.0.append(json!({
+            "principal": "local_operator",
+            "tool": "global_authorization",
+            "phase": phase.label(),
+            "unix_seconds": unix_seconds,
+            "requested_mode": mode,
+            "policy_revision": generation,
+            "recovers_policy_revision": interrupted_generation,
+            "yolo": mode == "yolo",
+        }))
+    }
+
     /// The migration intent is a one-way compatibility boundary, even
     /// when a crash leaves the policy file on its previous schema.
     pub fn has_schema_four_migration(path: &Path) -> io::Result<bool> {
