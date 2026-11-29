@@ -7,6 +7,8 @@ use super::capability::Action;
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Tool {
     ReadFile,
+    BatchRead,
+    WorkerInbox,
     SearchFiles,
     GitInspect,
     SystemInfo,
@@ -90,8 +92,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 81] = [
+    pub const ALL: [Self; 83] = [
         Self::ReadFile,
+        Self::BatchRead,
+        Self::WorkerInbox,
         Self::SearchFiles,
         Self::GitInspect,
         Self::SystemInfo,
@@ -181,6 +185,8 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Self::ReadFile => "read_file",
+            Self::BatchRead => "batch_read",
+            Self::WorkerInbox => "worker_inbox",
             Self::SearchFiles => "search_files",
             Self::GitInspect => "git_inspect",
             Self::SystemInfo => "system_info",
@@ -267,6 +273,8 @@ impl Tool {
     pub fn action(self) -> Action {
         match self {
             Self::ReadFile => Action::ReadFile,
+            Self::BatchRead => Action::BatchRead,
+            Self::WorkerInbox => Action::WorkerInbox,
             Self::SearchFiles => Action::SearchFiles,
             Self::GitInspect => Action::GitInspect,
             Self::SystemInfo => Action::SystemInfo,
@@ -470,6 +478,22 @@ impl Tool {
 
     pub fn schema(self) -> Value {
         match self {
+            Self::WorkerInbox => json!({
+                "name":self.name(),"description":"Poll or acknowledge an exact locally offered worker task. Does not grant jobs or owner authority.",
+                "inputSchema":{"type":"object","properties":{
+                    "action":{"enum":["poll","ack"]},"goal_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
+                    "claim":{"type":"string","minLength":32,"maxLength":32},"result":{"type":"string","maxLength":1024}},
+                    "required":["action","goal_id","sequence"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false}
+            }),
+            Self::BatchRead => json!({
+                "name":self.name(),
+                "description":"Run up to eight individually authorized native read-only calls in one request; no code, mutation, upstream or recursive calls. Stops on error or budget.",
+                "inputSchema":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":8,
+                    "items":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},
+                    "required":["name","arguments"],"additionalProperties":false}}},"required":["calls"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false}
+            }),
             Self::GoalCreate
             | Self::GoalGet
             | Self::GoalList
@@ -1034,6 +1058,7 @@ impl Tool {
                     "cpu_percent": {"type": "integer", "minimum": 10, "maximum": 1600},
                     "memory_bytes": {"type": "integer", "minimum": 16777216, "maximum": 17179869184_u64},
                     "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216},
+                    "head_tail": {"type": "boolean", "default": false, "description": "Reserve up to 4096 bytes within the stream cap for a terminal suffix; use job_logs tail=true"},
                     "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 20},
                     "timeout_seconds": {"type": "integer", "default": 120, "minimum": 1, "maximum": 300}
                 }),
@@ -1100,7 +1125,8 @@ impl Tool {
                     "stdout_offset": {"type": "integer", "minimum": 0, "description": "Stdout byte offset; defaults to zero"},
                     "stderr_offset": {"type": "integer", "minimum": 0, "description": "Stderr byte offset; defaults to zero"},
                     "max_bytes": {"type": "integer", "default": 4096, "minimum": 0, "maximum": 65536},
-                    "encoding": {"type": "string", "enum": ["utf8", "base64"], "default": "utf8"}
+                    "encoding": {"type": "string", "enum": ["utf8", "base64"], "default": "utf8"},
+                    "tail": {"type": "boolean", "default": false, "description": "Read terminal suffix of an opt-in head_tail job, without cursors"}
                 }),
                 json!(["job_id"]),
                 true,
@@ -1178,6 +1204,7 @@ impl Tool {
             Self::GoalCreate => (
                 "Create a persistent goal. Reuse request_id to safely retry the same creation.",
                 json!({"description":text,"request_id":text,"acceptance_criteria":criteria,
+                    "require_review":{"type":"boolean","default":false,"description":"Require a separately prepared independent check and local operator signoff before completion"},
                        "roadmap":tasks(3)}),
                 json!(["description", "request_id", "acceptance_criteria"]),
             ),

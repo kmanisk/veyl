@@ -1,7 +1,11 @@
 //! Capped, nonblocking per-stream capture and bounded MCP excerpts.
 
 use std::fs::File;
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use rustix::fd::AsFd;
 use rustix::fs::{self, OFlags};
@@ -12,18 +16,58 @@ use super::store::JobDir;
 
 pub(super) const EXCERPT_BYTES: usize = 4096;
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TailReceipt {
+    observed_bytes: u64,
+    omitted_bytes: u64,
+    suffix_base64: String,
+}
+
+struct Tail {
+    bytes: VecDeque<u8>,
+    cap: usize,
+}
+
+impl Tail {
+    fn new(cap: usize) -> Self {
+        Self { bytes: VecDeque::with_capacity(cap), cap }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        if self.cap == 0 { return; }
+        if bytes.len() >= self.cap {
+            self.bytes.clear();
+            self.bytes.extend(&bytes[bytes.len() - self.cap..]);
+        } else {
+            let excess = (self.bytes.len() + bytes.len()).saturating_sub(self.cap);
+            self.bytes.drain(..excess);
+            self.bytes.extend(bytes);
+        }
+    }
+}
+
 pub(super) struct Log {
     file: File,
     remaining: usize,
+    prefix_limit: usize,
+    observed: u64,
+    prefix_hash: Sha256,
+    tail: Tail,
     pub truncated: bool,
     pub ended: bool,
 }
 
 impl Log {
-    pub fn open(job: &JobDir<'_>, name: &'static str, limit: usize) -> io::Result<Self> {
+    pub fn open(job: &JobDir<'_>, name: &'static str, limit: usize, head_tail: bool) -> io::Result<Self> {
+        let tail_cap = if head_tail { (limit / 2).min(EXCERPT_BYTES) } else { 0 };
         Ok(Self {
             file: job.open_log(name, OFlags::WRONLY)?,
-            remaining: limit,
+            remaining: limit - tail_cap,
+            prefix_limit: limit - tail_cap,
+            observed: 0,
+            prefix_hash: Sha256::new(),
+            tail: Tail::new(tail_cap),
             truncated: false,
             ended: false,
         })
@@ -52,6 +96,9 @@ impl Log {
             self.remaining -= retain;
             self.truncated |= retain < read;
             self.file.write_all(&buffer[..retain])?;
+            self.prefix_hash.update(&buffer[..retain]);
+            self.observed = self.observed.checked_add(read as u64).ok_or_else(super::invalid)?;
+            self.tail.append(&buffer[retain..read]);
         }
         Ok(progress)
     }
@@ -60,9 +107,51 @@ impl Log {
         self.file.sync_all()
     }
 
-    pub fn retained_bytes(&self, limit: usize) -> usize {
-        limit.saturating_sub(self.remaining)
+    pub fn retained_bytes(&self, _limit: usize) -> usize {
+        self.prefix_limit - self.remaining
     }
+
+    pub fn prefix_sha256(&self) -> String {
+        format!("{:x}", self.prefix_hash.clone().finalize())
+    }
+
+    pub fn tail_receipt(&self) -> TailReceipt {
+        let suffix = self.tail.bytes.iter().copied().collect::<Vec<_>>();
+        TailReceipt {
+            observed_bytes: self.observed,
+            omitted_bytes: self.observed.saturating_sub((self.retained_bytes(0) + suffix.len()) as u64),
+            suffix_base64: STANDARD.encode(suffix),
+        }
+    }
+}
+
+pub(super) fn tail_view(receipt: &Receipt, max_bytes: usize, base64: bool) -> io::Result<Value> {
+    if !receipt.head_tail || receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
+        return Err(super::api::argument_error("Terminal suffix unavailable"));
+    }
+    let mut result = json!({"job_id": receipt.job_id, "ended": true, "tail": true});
+    for (name, prefix, capture) in [
+        ("stdout", receipt.stdout_bytes, receipt.stdout_tail.as_ref()),
+        ("stderr", receipt.stderr_bytes, receipt.stderr_tail.as_ref()),
+    ] {
+        let capture = capture.ok_or_else(super::invalid)?;
+        let bytes = STANDARD.decode(&capture.suffix_base64).map_err(|_| super::invalid())?;
+        if bytes.len() > EXCERPT_BYTES.min(receipt.max_output_bytes / 2)
+            || (prefix as u64).checked_add(bytes.len() as u64)
+                .and_then(|v| v.checked_add(capture.omitted_bytes)) != Some(capture.observed_bytes)
+        { return Err(super::invalid()); }
+        let view = &bytes[bytes.len().saturating_sub(max_bytes)..];
+        result[name] = json!(String::from_utf8_lossy(view));
+        result[format!("{name}_observed_bytes")] = json!(capture.observed_bytes);
+        result[format!("{name}_omitted_bytes")] = json!(capture.omitted_bytes);
+        result[format!("{name}_source_offset")] = json!(capture.observed_bytes - view.len() as u64);
+        result[format!("{name}_view_truncated")] = json!(view.len() < bytes.len());
+        if base64 {
+            result[format!("{name}_base64")] = json!(STANDARD.encode(view));
+        }
+    }
+    if base64 { result["encoding"] = json!("base64"); }
+    Ok(result)
 }
 
 pub(super) fn nonblocking(pipe: impl AsFd) -> io::Result<()> {
@@ -208,7 +297,20 @@ fn excerpt_offset(
 
 #[cfg(test)]
 mod tests {
-    use super::encode_base64;
+    use super::{encode_base64, Tail};
+
+    #[test]
+    fn tail_is_bounded_and_keeps_exact_suffix() {
+        let mut tail = Tail::new(4);
+        for chunk in [b"ab".as_slice(), b"cde", b"0123456789", b"xy"] {
+            tail.append(chunk);
+            assert!(tail.bytes.len() <= 4);
+        }
+        assert_eq!(tail.bytes.iter().copied().collect::<Vec<_>>(), b"89xy");
+        let mut disabled = Tail::new(0);
+        disabled.append(b"ignored");
+        assert!(disabled.bytes.is_empty());
+    }
 
     #[test]
     fn base64_preserves_binary_and_padding() {

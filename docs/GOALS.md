@@ -65,7 +65,7 @@ veyl goal handoff GOAL_ID --expect SNAPSHOT_SHA256
 ```
 
 Exports a bounded JSON context capsule from the current durable goal. Use
-`--client ID` to apply the same enabled static client ownership filter as
+`--client ID` to apply the same enabled, unexpired static client ownership filter as
 operator goal-get. The capsule records revision, objective, roadmap, reported
 evidence, blockers, linked job IDs and latest checkpoint. The digest binds
 the stored snapshot, not the receiving model's identity. The command never
@@ -88,11 +88,94 @@ capsule. The source must be in the same currently enabled client/workspace
 and its controller must not have an active iteration. A new pending goal has
 `handoff_from` with the source ID, revision and digest. Repeating the identical
 import while the source is unchanged returns the same child (not a new goal).
-Prior evidence, completion flags, job links, checkpoints and execution budget
-are not inherited; the original goal remains available for context.
+Prior evidence, completion flags, job links, checkpoints, blockers and execution
+budget are not inherited; the original goal remains available for context.
 This is local operator import, not a remote MCP grant, automatic provider-session
 rebind, or worker broker. User-authored context is not a secret scanner.
 Review it before sharing. See development/COS_CONTINUATION_CONTRACT.md.
+
+## Durable foreground continuation (M2 candidate)
+
+An explicitly confirmed local runner persists Prepared, Claimed and Dispatching
+before launch. Its operation key, argv digest and generation survive restart.
+Recovery checks the signed job receipt; missing or contradictory evidence holds
+an Uncertain active intent and prevents retry. A pre-dispatch crash can be
+archived safely without launching the operation. No new daemon is required.
+
+For an uncertain operation, inspect the current goal, jobs and workspace first.
+Re-run the same goal controller to reconcile its original receipt. If the
+operator decides to abandon an unresolved operation, use the exact current
+revision and operation generation:
+
+```sh
+veyl goal abandon-continuation GOAL_ID --revision N --generation N --confirm-abandon
+```
+
+Abandonment preserves uncertainty in history, pauses the goal and does not
+prove that the operation did not execute. A new run requires a separate
+explicit retry decision. Remote runner admission fencing and evidence-gated
+completion are not implemented by this checkpoint. See
+development/COS_M2_CONTRACT_ADDENDUM.md.
+
+## Combined orchestration candidate (M4–M7 increments)
+
+New foreground goal receipts remain retention-pinned until durable result
+publication. Recovery checks the original native authorization revision,
+resource ceilings, command and workspace. A crash after result publication
+can leave a conservative pin; reopening that controller retries release.
+Old unmarked receipts are not retroactively protected.
+
+### Independent review
+
+Create a goal with JSON `require_review: true` (or CLI `--require-review`).
+Reported completion is not sufficient to complete this goal. A trusted local
+operator prepares a check for an explicitly granted, distinct static Standard
+reviewer with the same clean Git workspace:
+
+```sh
+veyl goal review prepare ID REVISION REVIEWER PROFILE EXPECTED_STDOUT_SHA256 --confirm-review
+veyl goal review accept ID REVIEW_REVISION --confirm-review
+```
+
+Between those commands the reviewer starts the named configured job profile
+using the returned review request_id and waits for its terminal receipt. The
+accept command requires exit 0, exact stdout hash, empty stderr, no truncation,
+matching signed profile/owner/workspace receipt, unchanged clean Git snapshot
+and explicit signoff. Ordinary goal revisions invalidate a prepared check.
+The review is a snapshot check, not a hermetic proof of the checkout during
+execution. Independent immutable worktree admission and multiple independent
+checks remain future work. Handoff import never transfers review proof.
+
+### Worker inbox
+
+Grant `worker_inbox` explicitly to a distinct static Standard client; it is
+not inherited from a native preset. The local operator can offer work:
+
+```sh
+veyl goal worker offer ID REVISION WORKER 'Review the specified task' --confirm-offer
+```
+
+The worker calls `worker_inbox` with action poll, goal_id and sequence; it
+receives a persisted claim. A subsequent ack with the same goal_id, sequence,
+claim and bounded result records reported context. Exact retransmission is
+idempotent; stale claims, credential rotation, pause and cancellation reject
+further delivery. Up to three distinct active workers and twelve retained
+offers per goal. An offer cannot grant tools, run a job or authorize YOLO.
+Local automatic iteration cannot start while offers remain active.
+
+### Bounded output and batching
+
+`task_run` with `head_tail: true` reserves up to 4096 bytes (at most half the
+stream cap) for a terminal suffix. Ordinary log reads retain prefix byte
+cursors. Read the suffix with `job_logs` and `tail: true`, without cursors;
+the result reports observed bytes, omitted bytes and original source offsets.
+Prefix-only remains the default. Binary suffixes support base64.
+
+`batch_read` is an explicit static-client grant. It accepts a calls array
+of up to eight individually permitted native read calls with name and
+arguments. It stops on errors or budget (32 KiB input, 128 KiB inner JSON
+result, three-second cooperative inter-call deadline). No scripts, mutations,
+upstream tools or recursive batching. No automatic OAuth grant.
 
 ## Run a goal from the terminal
 

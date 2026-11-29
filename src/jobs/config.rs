@@ -46,6 +46,8 @@ pub(super) struct Profile {
     pub extended_runtime: bool,
     #[serde(default = "default_output_limit")]
     pub max_output_bytes: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_tail: bool,
     #[serde(default = "default_cpu")]
     pub cpu_percent: u64,
     #[serde(default = "default_memory")]
@@ -80,7 +82,7 @@ impl Profile {
     }
 
     pub fn check_limits(&self, native: bool) -> io::Result<()> {
-        if (self.pty && !self.interactive)
+        if (self.pty && !self.interactive) || (self.head_tail && (self.interactive || self.max_output_bytes < 2))
             || !Path::new(&self.executable).is_absolute()
             || self.executable.len() > MAX_ARG_BYTES
             || self.executable.contains('\0')
@@ -117,6 +119,17 @@ impl Profile {
 
 #[derive(Clone)]
 pub(crate) struct Profiles(BTreeMap<String, Profile>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewProfile {
+    pub name: String,
+    pub argv_sha256: String,
+    pub timeout_seconds: u64,
+    pub cpu_percent: u64,
+    pub memory_bytes: u64,
+    pub max_output_bytes: usize,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,6 +319,19 @@ impl Profiles {
         self.0.get(name).cloned()
     }
 
+    pub(crate) fn review_profile(&self, name: &str) -> Option<ReviewProfile> {
+        let profile = self.named(name)?;
+        if profile.interactive || profile.pty || profile.extended_runtime || profile.head_tail
+            || profile.max_output_bytes > 65_536 || profile.timeout_seconds == 0 {
+            return None;
+        }
+        Some(ReviewProfile {
+            name: name.to_owned(), argv_sha256: profile.argv_hash(),
+            timeout_seconds: profile.timeout_seconds, cpu_percent: profile.cpu_percent,
+            memory_bytes: profile.memory_bytes, max_output_bytes: profile.max_output_bytes,
+        })
+    }
+
     pub(super) fn has_interactive(&self) -> bool {
         self.0.values().any(|profile| profile.interactive)
     }
@@ -453,6 +479,7 @@ mod runtime_tests {
             timeout_seconds: 300,
             extended_runtime: false,
             max_output_bytes: 4096,
+            head_tail: false,
             cpu_percent: default_cpu(),
             memory_bytes: default_memory(),
         };
@@ -493,6 +520,7 @@ mod runtime_tests {
                 pty: false,
                 extended_runtime: false,
                 max_output_bytes: MAX_OUTPUT,
+                head_tail: false,
                 cpu_percent: 100,
                 memory_bytes: default_memory(),
             },
@@ -512,6 +540,7 @@ mod runtime_tests {
                 pty: true,
                 extended_runtime: false,
                 max_output_bytes: MAX_OUTPUT,
+                head_tail: false,
                 cpu_percent: 100,
                 memory_bytes: default_memory(),
             },
@@ -541,6 +570,7 @@ mod runtime_tests {
                 pty: false,
                 extended_runtime: false,
                 max_output_bytes: DEFAULT_OUTPUT,
+                head_tail: false,
                 cpu_percent: 100,
                 memory_bytes: default_memory(),
             },

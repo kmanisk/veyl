@@ -126,6 +126,14 @@ impl Jobs {
             hash.update(id.as_bytes());
             format!("{:x}", hash.finalize())
         });
+        if let Some(expected) = policy.goal_binding
+            && (request_key.is_none() || name != "task_run" || !policy.full
+                || policy.native_authority.is_none()
+                || super::goal_binding(policy.native_authority, profile.timeout_seconds,
+                    profile.cpu_percent, profile.memory_bytes, profile.max_output_bytes) != expected)
+        {
+            return Err(invalid());
+        }
         let mut global = 0;
         let mut owned = 0;
         let mut finalized = Vec::new();
@@ -133,6 +141,7 @@ impl Jobs {
             if let Some(receipt) = self.read_if_published(&self.store.job(&id)?)? {
                 if request_key.is_some() && receipt.request_key == request_key {
                     if receipt.client_id != owner
+                        || receipt.goal_binding.as_deref() != policy.goal_binding
                         || receipt.oauth_family != policy.oauth_family
                         || receipt.oauth_bounded_workspace != policy.oauth_bounded_workspace
                         || receipt.ephemeral_worktree != worktree_repo.is_some()
@@ -143,6 +152,7 @@ impl Jobs {
                         || receipt.oauth != oauth_binding
                         || receipt.timeout_seconds != profile.timeout_seconds
                         || receipt.max_output_bytes != profile.max_output_bytes
+                        || receipt.head_tail != profile.head_tail
                         || receipt.cpu_percent != profile.cpu_percent
                         || receipt.memory_bytes != profile.memory_bytes
                         || receipt.yolo != policy.yolo
@@ -163,7 +173,7 @@ impl Jobs {
                 if receipt.state.active() || receipt.state == State::Uncertain {
                     global += 1;
                     owned += usize::from(receipt.client_id == owner);
-                } else if receipt.client_id == owner {
+                } else if receipt.client_id == owner && !receipt.goal_pending {
                     finalized.push((receipt.created_at, receipt.job_id));
                 }
             }
@@ -226,6 +236,9 @@ impl Jobs {
             cwd: root.path().to_owned(),
             timeout_seconds: profile.timeout_seconds,
             max_output_bytes: profile.max_output_bytes,
+            head_tail: profile.head_tail,
+            stdout_tail: None,
+            stderr_tail: None,
             cpu_percent: profile.cpu_percent,
             memory_bytes: profile.memory_bytes,
             state: State::Starting,
@@ -234,6 +247,8 @@ impl Jobs {
             elapsed_clock: None,
             launch_nonce: random_hex()?,
             request_key,
+            goal_binding: policy.goal_binding.map(str::to_owned),
+            goal_pending: policy.goal_binding.is_some(),
             runner: None,
             child: None,
             cancel_requested: false,
@@ -243,6 +258,8 @@ impl Jobs {
             stderr_truncated: false,
             stdout_bytes: 0,
             stderr_bytes: 0,
+            stdout_sha256: None,
+            stderr_sha256: None,
             resource_ceilings_enforced: false,
             yolo: policy.yolo,
             full: policy.full,

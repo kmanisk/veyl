@@ -92,7 +92,7 @@ impl Client {
     pub(super) fn has_digest(&self, value: &[u8; 32]) -> bool {
         bool::from(self.digest.ct_eq(value))
     }
-    pub(super) fn credential_digest(&self) -> [u8; 32] {
+    pub(crate) fn credential_digest(&self) -> [u8; 32] {
         self.digest
     }
 

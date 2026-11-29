@@ -17,6 +17,71 @@ use super::receipt::Receipt;
 use super::store::{JobDir, valid_id};
 use super::{JobPolicy, JobRoot, Jobs, SHORT_TIMEOUT, invalid, logs, process, record};
 
+/// Verify a check submitted by a separately authenticated static Standard
+/// reviewer. The opaque request key commits to the operator's check plan.
+/// No recovery, execution, or retention mutation occurs in this path.
+pub(crate) fn verify_review_receipt(
+    state: &Path, reviewer: &str, request: &str, workspace: &Path,
+    spec: &super::ReviewProfile, expected_stdout: &str,
+) -> Result<(String, String), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    hash.update(reviewer.as_bytes());
+    hash.update([0]);
+    hash.update(request.as_bytes());
+    let key = format!("{:x}", hash.finalize());
+    let verify = || -> io::Result<(String, String)> {
+        let store = super::store::Store::open(state, false)?;
+        let _transaction = store.lock(false)?;
+        let mut result = None;
+        for id in store.jobs()? {
+            let job = store.job(&id)?;
+            let (receipt, digest) = match job.read_with_digest() {
+                Ok(value) => value,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if receipt.client_id != reviewer || receipt.request_key.as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            if result.is_some() || receipt.profile != spec.name
+                || receipt.argv_sha256 != spec.argv_sha256
+                || receipt.timeout_seconds != spec.timeout_seconds
+                || receipt.cpu_percent != spec.cpu_percent
+                || receipt.memory_bytes != spec.memory_bytes
+                || receipt.max_output_bytes != spec.max_output_bytes
+                || receipt.root != workspace || receipt.cwd != workspace
+                || receipt.full || receipt.yolo || !receipt.isolated
+                || receipt.oauth_family || receipt.ephemeral_worktree
+                || receipt.session.is_some() || receipt.oauth.is_some()
+                || receipt.native_authority.is_some() || receipt.broad.is_some()
+                || !receipt.sandbox_roots.is_empty() || receipt.head_tail
+                || receipt.state != super::receipt::State::Exited || receipt.exit_code != Some(0)
+                || receipt.stdout_truncated || receipt.stderr_truncated
+                || receipt.stderr_bytes != 0
+                || receipt.stdout_sha256.as_deref() != Some(expected_stdout)
+                || receipt.stderr_sha256.as_deref() != Some(&format!("{:x}", Sha256::digest(b"")))
+            {
+                return Err(invalid());
+            }
+            let _lease = job.idle_lease()?.ok_or_else(invalid)?;
+            let mut stdout = Vec::new();
+            job.open_log("stdout.log", rustix::fs::OFlags::RDONLY)?
+                .take(spec.max_output_bytes as u64 + 1).read_to_end(&mut stdout)?;
+            if stdout.len() != receipt.stdout_bytes || stdout.len() > spec.max_output_bytes
+                || format!("{:x}", Sha256::digest(&stdout)) != expected_stdout
+                || job.open_log("stderr.log", rustix::fs::OFlags::RDONLY)?.metadata()?.len() != 0
+            {
+                return Err(invalid());
+            }
+            result = Some((id, digest));
+        }
+        result.ok_or_else(invalid)
+    };
+    verify().map_err(|_| "Independent check receipt missing, invalid, incomplete, or unexpected".into())
+}
+
 const PAGE_SIZE: usize = 40;
 
 impl Jobs {
@@ -192,6 +257,16 @@ impl Jobs {
                 };
                 let separate =
                     args.contains_key("stdout_offset") || args.contains_key("stderr_offset");
+                match args.get("tail") {
+                    None | Some(Value::Bool(false)) => (),
+                    Some(Value::Bool(true)) => {
+                        if separate || args.contains_key("offset") {
+                            return Err(argument_error("Tail view does not accept byte cursors"));
+                        }
+                        return logs::tail_view(&receipt, max_bytes, base64);
+                    }
+                    _ => return Err(argument_error("Invalid tail view")),
+                }
                 if base64 {
                     if separate && args.contains_key("offset") {
                         return Err(io::Error::new(
@@ -407,7 +482,7 @@ impl Jobs {
             ) && !(task
                 && matches!(
                     key.as_str(),
-                    "wait_seconds" | "ephemeral_worktree"
+                    "wait_seconds" | "ephemeral_worktree" | "head_tail"
                 )) && !((task || policy.full)
                     && matches!(key.as_str(), "cpu_percent" | "memory_bytes" | "max_output_bytes"))
         }) {
@@ -508,6 +583,10 @@ impl Jobs {
             }
         };
         let mut profile = Profile {
+            head_tail: match args.get("head_tail") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| argument_error("Invalid head_tail"))?,
+            },
             interactive: false,
             pty: false,
             executable,
@@ -727,6 +806,78 @@ fn resolve_cwd(
 }
 
 impl Jobs {
+    /// Match the signed durable receipt to the exact admitted goal operation,
+    /// rather than merely trusting a caller-supplied request key or job ID.
+    pub(crate) fn find_goal_request(
+        &self, owner: &str, request_id: &str, workspace: &Path, argv_hash: &str,
+        binding: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(owner.as_bytes());
+        hash.update([0]);
+        hash.update(request_id.as_bytes());
+        let key = format!("{:x}", hash.finalize());
+        let read = || -> io::Result<Option<String>> {
+            let _transaction = self.store.lock(false)?;
+            let mut matched = None;
+            for id in self.store.jobs()? {
+                let Some(receipt) = self.read_if_published(&self.store.job(&id)?)? else {
+                    continue;
+                };
+                if receipt.client_id != owner || receipt.request_key.as_deref() != Some(&key) {
+                    continue;
+                }
+                if matched.is_some() || receipt.argv_sha256 != argv_hash
+                    || binding.is_some_and(|b| !receipt.goal_binding_matches(b)
+                        || !receipt.goal_pending || receipt.head_tail
+                        || receipt.profile != "task_run")
+                    || receipt.root != workspace || receipt.cwd != workspace
+                    || !receipt.full || receipt.yolo || receipt.isolated
+                    || receipt.oauth_family || receipt.ephemeral_worktree
+                    || receipt.session.is_some() || receipt.oauth.is_some()
+                {
+                    return Err(invalid());
+                }
+                matched = Some(id);
+            }
+            Ok(matched)
+        };
+        read().map_err(|_| "Cannot verify the exact goal job receipt".into())
+    }
+
+    /// Only called for an already-durable terminal goal history entry. If
+    /// the runner still holds its lease or a crash occurs, retain the pin.
+    pub(crate) fn release_goal_pin(&self, owner: &str, id: &str, request: &str,
+        binding: &str) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(owner.as_bytes());
+        hash.update([0]);
+        hash.update(request.as_bytes());
+        let key = format!("{:x}", hash.finalize());
+        let _transaction = self.store.lock(false)?;
+        let job = match self.store.job(id) {
+            Ok(job) => job,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut receipt = job.read()?;
+        if receipt.client_id != owner || receipt.request_key.as_deref() != Some(key.as_str())
+            || !receipt.goal_binding_matches(binding) {
+            return Err(invalid());
+        }
+        if !receipt.goal_pending {
+            return Ok(());
+        }
+        if receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
+            return Err(invalid());
+        }
+        let _lease = job.idle_lease()?.ok_or_else(invalid)?;
+        receipt.goal_pending = false;
+        job.save(&receipt)
+    }
+
     /// Recover a committed signed receipt without retrying uncertain delivery.
     pub(crate) fn find_request(&self, owner: &str, request_id: &str) -> Result<Option<String>, String> {
         use sha2::{Digest, Sha256};

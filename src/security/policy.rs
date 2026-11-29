@@ -109,6 +109,8 @@ pub fn authorize(input: &PolicyInput<'_>) -> Result<(), Denial> {
         | Action::LoadProjectSkill
         | Action::ServiceStatus
         | Action::ListTools
+        | Action::BatchRead
+        | Action::WorkerInbox
         | Action::WriteFile
         | Action::ApplyPatch
         | Action::Rewind

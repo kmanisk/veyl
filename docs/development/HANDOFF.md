@@ -1,5 +1,17 @@
 # Gateway Milestone 1 — Working Handoff
 
+## CoS combined M4–M7 increments (PARTIAL)
+
+Candidate candidate/cos-orchestration-m4-m7. Retention pin + resource/native authority binding fix; opt-in independent review gate, durable bounded worker inbox, head/tail output, bounded static read batch. Exact optimized ../preview/veyl SHA256 4dd2351910c503e94e228b9918eed034583394cc7da79cc9088d45c82ecc28ba. BridgeDev 23/23 hook integration, 14/14 applicable release integration, 163/163 Rust, Clippy clean, 28/28 locked pins. [Receipt](COS_M4_M7_ACCEPTANCE.md), [contract](COS_M5_M7_CONTRACT.md). M3b remote job admission, actual M5 worker execution, immutable M4 check checkout, broader OAuth/Code Mode and final M8 remain open. No production changes.
+
+## CoS M3a — local dispatch fence (PARTIAL)
+
+Separate candidate/cos-orchestration-m3 preserves M2 audit target. Local dispatch admission and pause/cancel linearized with goal-store lock; operation generation/key/argv checked on attachment/result publication. Exact preview ../preview/veyl SHA256 cbd854ff96422b93d4f7475fed200d6f4f221af0a9dfd77071887fd71ee083a2. BridgeDev 18/18 hook integration, 11/11 release integration, 159/159 Rust, Clippy clean, 28/28 locked pins. [Design](COS_M3_LOCAL_FENCE.md), [receipt](COS_M3A_ACCEPTANCE.md). Remote scoped runner identity/admission (M3b), independent M2 acceptance and remaining security/performance gates pending. No production changes.
+
+## CoS M2 — foreground continuation candidate (PARTIAL)
+
+New isolated branch candidate/cos-orchestration-m2 based on 23b2b93d; uncommitted source retained for review. M1 expiry/blocker corrections, source-fingerprinted Cargo guard, persisted phases/key/operation generation, signed receipt reconciliation, explicit uncertain abandonment. Exact release ../preview/veyl ffa045e48e863e66b63710fed2e4d8d6b9a7762aa1c5fb6c1341222d22d2db17. BridgeDev 15/15 hook integration, 11/11 applicable release integration, 159/159 Rust, Clippy clean, 28/28 locked pins. Latency target not established; M3 HTTP epoch and M4 evidence gating remain unimplemented. [Receipt](COS_M2_ACCEPTANCE.md), [contract addendum](COS_M2_CONTRACT_ADDENDUM.md). No production changes.
+
 ## CoS orchestration M1b — linked import, crash-tested candidate
 
 Local M1a checkpoint 23df9fc843616018819c627fa1677e1406efaa6e; M1b adds explicit same-owner linked import, strict unique JSON, atomic publication and non-inherited evidence/runner state. Exact optimized preview ../preview-m1b-strict/veyl, SHA-256 ee36efaac30f48787172c0dd5c5bc79464d70c363cc03b73d1061453603acbe9. BridgeDev 6/6 hook integration (two real crash positions), 5/5 release integration, 90/90 candidate hook unit, Clippy clean. Full exact-candidate normal Rust and locked matrix not yet verified; baseline namespace/cache limitations and benchmark in [acceptance receipt](COS_M1B_ACCEPTANCE.md). [M2–M8 contract](COS_CONTINUATION_CONTRACT.md), [broader Web control capability matrix](COS_CAPABILITY_MATRIX.md). No promotion or version change. Next M2 failure-injection tests and transactional state machine in a separate candidate.

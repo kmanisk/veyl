@@ -220,7 +220,7 @@ impl Store {
     pub fn remove_finalized(&self, id: &str) -> io::Result<()> {
         let job = self.job(id)?;
         let receipt = job.read()?;
-        if receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
+        if receipt.goal_pending || receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
             return Err(invalid());
         }
         let _lease = job.idle_lease()?.ok_or_else(invalid)?;
@@ -324,7 +324,17 @@ impl JobDir<'_> {
     pub fn read(&self) -> io::Result<Receipt> {
         self.check_binding()?;
         let bytes = read_private(&self.directory, "receipt.json", RECEIPT_LIMIT)?;
-        let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+        self.decode_receipt(&bytes)
+    }
+
+    pub fn read_with_digest(&self) -> io::Result<(Receipt, String)> {
+        self.check_binding()?;
+        let bytes = read_private(&self.directory, "receipt.json", RECEIPT_LIMIT)?;
+        Ok((self.decode_receipt(&bytes)?, hex(&Sha256::digest(&bytes))))
+    }
+
+    fn decode_receipt(&self, bytes: &[u8]) -> io::Result<Receipt> {
+        let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
         let signature = body.remove("signature").ok_or_else(invalid)?;
         let mac = hmac(&self.store.key, &serde_json::to_vec(&body)?);
         let expected = hex(&mac);

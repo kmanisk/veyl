@@ -35,6 +35,8 @@ struct Iteration {
     job_id: Option<String>,
     outcome: String,
     detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<Continuation>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -43,6 +45,86 @@ struct Active {
     number: u32,
     started_at: u64,
     job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<Continuation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Prepared,
+    Claimed,
+    Dispatching,
+    Uncertain,
+    Confirmed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Continuation {
+    phase: Phase,
+    request_id: String,
+    generation: u64,
+    argv_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_binding: Option<String>,
+}
+
+impl Continuation {
+    fn valid(&self, terminal: bool) -> bool {
+        self.generation > 0
+            && self.receipt_binding.as_ref().is_none_or(|s| s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            && self.request_id.len() == 64
+            && self.argv_sha256.len() == 64
+            && [&self.request_id, &self.argv_sha256].iter().all(|s|
+                s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            && if terminal {
+                matches!(self.phase, Phase::Confirmed | Phase::Failed | Phase::Cancelled | Phase::Uncertain)
+            } else {
+                matches!(self.phase, Phase::Prepared | Phase::Claimed | Phase::Dispatching | Phase::Uncertain)
+            }
+    }
+}
+
+fn argv_hash(argv: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for arg in argv {
+        hash.update((arg.len() as u64).to_be_bytes());
+        hash.update(arg.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+// Actual process death is enabled only in dedicated fixture builds.
+fn crash_at(_stage: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("VEYL_TEST_CONTINUATION_CRASH").as_deref() == Ok(_stage) {
+        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    }
+}
+
+// Deterministic race fixture. No stop hook is compiled into release builds.
+fn stop_at(_stage: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("VEYL_TEST_CONTINUATION_STOP").as_deref() == Ok(_stage) {
+        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
+    }
+}
+
+impl Active {
+    fn same_operation(&self, other: &Self) -> bool {
+        self.number == other.number
+            && match (&self.continuation, &other.continuation) {
+                (Some(a), Some(b)) => a.generation == b.generation
+                    && a.request_id == b.request_id && a.argv_sha256 == b.argv_sha256
+                    && a.receipt_binding == b.receipt_binding,
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -91,6 +173,8 @@ impl Execution {
         if self.history.len() > MAX_ITERATIONS as usize
             || self.history.iter().any(|turn| {
                 turn.number == 0
+                    || turn.continuation.as_ref().is_some_and(|c| !c.valid(true)
+                        || c.phase == Phase::Uncertain && turn.outcome != "interrupted")
                     || turn.started_at > turn.ended_at
                     || turn.job_id.as_deref().is_some_and(|id| !is_id(id))
                     || !matches!(
@@ -112,6 +196,8 @@ impl Execution {
                 .any(|w| w[0].number.checked_add(1) != Some(w[1].number))
             || self.active.as_ref().is_some_and(|turn| {
                 self.count().checked_add(1) != Some(turn.number)
+                    || turn.continuation.as_ref().is_some_and(|c| !c.valid(false)
+                        || matches!(c.phase, Phase::Prepared | Phase::Claimed) && turn.job_id.is_some())
                     || turn.job_id.as_deref().is_some_and(|id| !is_id(id))
                     || self.budget.is_none()
             })
@@ -227,6 +313,28 @@ fn number(arg: Option<&OsString>, min: u64, max: u64) -> Result<u64, String> {
         .ok_or(USAGE.into())
 }
 
+pub(super) fn abandon_cli(args: &[OsString]) -> Result<(), String> {
+    const ABANDON: &str = "Usage: veyl goal abandon-continuation ID --revision N --generation N --confirm-abandon [--config PATH]";
+    let id = args.first().and_then(|v| v.to_str()).filter(|v| is_id(v)).ok_or(ABANDON)?;
+    let (mut revision, mut generation, mut config, mut confirmed) = (None, None, None, false);
+    let mut flags = args[1..].iter();
+    while let Some(arg) = flags.next() {
+        match arg.to_str() {
+            Some("--revision") if revision.is_none() => revision = Some(number(flags.next(), 1, u64::MAX)?),
+            Some("--generation") if generation.is_none() => generation = Some(number(flags.next(), 1, u64::MAX)?),
+            Some("--config") if config.is_none() => config = Some(PathBuf::from(flags.next().ok_or(ABANDON)?)),
+            Some("--confirm-abandon") if !confirmed => confirmed = true,
+            _ => return Err(ABANDON.into()),
+        }
+    }
+    if !confirmed {
+        return Err("Explicit confirmation required: abandonment does not prove execution did not happen".into());
+    }
+    let config = resolve_config(config)?;
+    let controller = Controller::open(&config, id)?;
+    controller.abandon(revision.ok_or(ABANDON)?, generation.ok_or(ABANDON)?)
+}
+
 fn identify(path: &Path) -> Result<(PathBuf, String), String> {
     use std::{io::Read, os::unix::fs::MetadataExt};
     if !path.is_absolute() {
@@ -314,18 +422,29 @@ impl<'a> Controller<'a> {
         change: impl FnOnce(&mut Goal) -> Result<(), String>,
     ) -> Result<(), String> {
         let store = self.open_store()?;
-        let mut registry = load(&store)?;
+        self.change_locked(&store, action, change)
+    }
+
+    fn change_locked(
+        &self,
+        store: &Store,
+        action: &str,
+        change: impl FnOnce(&mut Goal) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut registry = load(store)?;
         let goal = registry
             .goals
             .get_mut(self.goal_id)
             .ok_or("Goal unavailable")?;
+        goal.review = None;
         goal.updated_at = crate::http::unix_seconds().max(goal.updated_at);
         goal.revision = goal
             .revision
             .checked_add(1)
             .ok_or("Invalid goal revision")?;
         change(goal)?;
-        publish(&store, &registry, self.goal_id, &|id, phase| {
+        goal.workers.stop_if_needed(goal.state);
+        publish(store, &registry, self.goal_id, &|id, phase| {
             self.audit
                 .record_runtime_mode(
                     "local_operator",
@@ -341,6 +460,10 @@ impl<'a> Controller<'a> {
 
     fn run(&self, options: &Options, retry: bool) -> Result<(), String> {
         let initial = self.read()?;
+        if initial.workers.active() {
+            return Err("Worker offers own this goal; acknowledge them or pause before local execution".into());
+        }
+        self.release_completed_pins(&initial);
         if matches!(initial.state, State::Completed | State::Cancelled)
             && !initial.execution.is_active()
         {
@@ -410,31 +533,52 @@ impl<'a> Controller<'a> {
                 return Err("Runner changed before launch".into());
             }
             let timeout = (budget.deadline - now).min(client.job_runtime_limit_seconds);
+            let authority = client.yolo_revision.as_deref().map(|rev| (self.config, rev));
+            let binding = crate::jobs::goal_binding(authority, timeout,
+                client.job_cpu_percent_limit, client.job_memory_bytes_limit,
+                MAX_OUTPUT.min(client.job_output_limit_bytes));
+            let mut argv = vec![
+                options.runner.to_str().ok_or("Runner path must be UTF-8")?.to_owned()
+            ];
+            argv.extend(chunks(&context));
+            let argv_sha256 = argv_hash(&argv);
+            let generation = goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
+            let number = goal.execution.count().checked_add(1).ok_or("Iteration overflow")?;
+            let request = format!("{:x}", Sha256::digest(json!([
+                "veyl-continuation-v1", goal.owner, goal.workspace, goal.id, number,
+                generation, options.digest, argv_sha256, binding
+            ]).to_string().as_bytes()));
             let active = Active {
-                number: goal.execution.count() + 1,
+                number,
                 started_at: now,
                 job_id: None,
+                continuation: Some(Continuation {
+                    phase: Phase::Prepared, request_id: request.clone(), generation, argv_sha256,
+                    receipt_binding: Some(binding.clone()),
+                }),
             };
             self.change("iteration_start", |current| {
-                if current.state != State::Running || current.revision != goal.revision + 1 {
+                if current.state != State::Running || current.revision != goal.revision + 1
+                    || current.workers.active() {
                     return Err("Goal changed before iteration admission".into());
                 }
                 current.execution.active = Some(active.clone());
                 Ok(())
             })?;
-            let mut argv = vec![
-                options
-                    .runner
-                    .to_str()
-                    .ok_or("Runner path must be UTF-8")?
-                    .to_owned(),
-            ];
-            argv.extend(chunks(&context));
+            crash_at("prepared");
+            self.advance_phase(number, generation, Phase::Prepared, Phase::Claimed)?;
+            crash_at("claimed");
+            stop_at("claimed");
+            // Keep the same lock used by HTTP/local goal lifecycle mutations
+            // through short job admission, never through child execution.
+            let fence = self.begin_dispatch(&goal, &active)?;
+            crash_at("dispatching");
+            stop_at("dispatching");
             // Do not hold the policy lock while waiting for a job. The signed
             // runner revalidates this exact native grant before and during spawn.
             drop(policy);
-            let request = self.request(active.number);
             let job_policy = JobPolicy {
+                goal_binding: Some(&binding),
                 oauth_family: false,
                 oauth_bounded_workspace: false,
                 yolo: false,
@@ -466,7 +610,9 @@ impl<'a> Controller<'a> {
                     .ok_or("Goal workspace unavailable")?,
                 job_policy,
             );
+            drop(fence);
             if result["isError"] == false {
+                crash_at("launched");
                 let job: Value = serde_json::from_str(
                     result["content"][0]["text"]
                         .as_str()
@@ -474,7 +620,7 @@ impl<'a> Controller<'a> {
                 )
                 .map_err(|_| "Invalid job response")?;
                 self.attach(
-                    active.number,
+                    &active,
                     job["job_id"]
                         .as_str()
                         .filter(|id| is_id(id))
@@ -507,13 +653,125 @@ impl<'a> Controller<'a> {
         format!("goal-{}-{number}", self.goal_id)
     }
 
-    fn attach(&self, number: u32, id: &str) -> Result<(), String> {
+    fn advance_phase(&self, number: u32, generation: u64, from: Phase, to: Phase)
+        -> Result<(), String>
+    {
+        self.change("continuation_phase", |goal| {
+            if goal.state != State::Running {
+                return Err("Goal stopped before dispatch".into());
+            }
+            let continuation = goal.execution.active.as_mut()
+                .filter(|active| active.number == number)
+                .and_then(|active| active.continuation.as_mut())
+                .filter(|c| c.generation == generation && c.phase == from)
+                .ok_or("Continuation generation or phase changed")?;
+            continuation.phase = to;
+            Ok(())
+        })
+    }
+
+    fn begin_dispatch(&self, source: &Goal, expected: &Active) -> Result<Store, String> {
+        let generation = expected.continuation.as_ref().ok_or("Missing continuation fence")?.generation;
+        let store = self.open_store()?;
+        let admitted = self.change_locked(&store, "dispatch_fence", |goal| {
+            if goal.owner != source.owner || goal.workspace != source.workspace
+                || goal.state != State::Running
+                || goal.workers.active()
+                || generation.checked_add(2) != Some(goal.revision) {
+                return Err("Dispatch fence rejected stale or stopped goal".into());
+            }
+            let c = goal.execution.active.as_mut()
+                .filter(|a| a.same_operation(expected))
+                .and_then(|a| a.continuation.as_mut())
+                .filter(|c| c.phase == Phase::Claimed)
+                .ok_or("Dispatch fence rejected stale operation")?;
+            c.phase = Phase::Dispatching;
+            Ok(())
+        });
+        if let Err(error) = admitted {
+            // Denials and uncertain publications never proceed to job admission.
+            let _ = self.audit.record_runtime_mode("local_operator",
+                &format!("goal_dispatch_fence_denied/{}", self.goal_id), "standard",
+                AuditPhase::Failure, crate::http::unix_seconds());
+            return Err(error);
+        }
+        Ok(store)
+    }
+
+    fn abandon(&self, revision: u64, generation: u64) -> Result<(), String> {
+        let goal = self.read()?;
+        if goal.revision != revision {
+            return Err("Goal revision changed".into());
+        }
+        let active = goal.execution.active.as_ref().ok_or("No active continuation")?;
+        let c = active.continuation.as_ref()
+            .filter(|c| c.phase == Phase::Uncertain && c.generation == generation)
+            .ok_or("Only the exact uncertain generation may be abandoned")?;
+        if let Some(id) = self.jobs.find_goal_request(
+            &goal.owner, &c.request_id, &goal.workspace, &c.argv_sha256, c.receipt_binding.as_deref(),
+        )? {
+            let status = self.jobs.owned_tool(Tool::JobStatus, &id, &goal.owner, &serde_json::Map::new())
+                .map_err(|_| "Cannot inspect known job before abandonment")?;
+            if status["recovery"].is_string() ||
+                !matches!(status["state"].as_str(), Some("interrupted" | "lost" | "uncertain")) {
+                return Err("Known job receipt can still be reconciled; use goal run".into());
+            }
+        }
+        self.change("continuation_abandon", |goal| {
+            if goal.revision != revision.checked_add(1).ok_or("Goal revision overflow")? {
+                return Err("Goal revision changed".into());
+            }
+            let active = goal.execution.active.take()
+                .filter(|a| a.continuation.as_ref().is_some_and(|c|
+                    c.generation == generation && c.phase == Phase::Uncertain))
+                .ok_or("Continuation changed")?;
+            if goal.execution.history.len() == MAX_ITERATIONS as usize {
+                goal.execution.history.remove(0);
+            }
+            goal.execution.history.push(Iteration {
+                number: active.number, started_at: active.started_at, ended_at: goal.updated_at,
+                job_id: active.job_id, outcome: "interrupted".into(),
+                detail: "Operator abandoned uncertain operation; execution not disproved".into(),
+                continuation: active.continuation,
+            });
+            goal.execution.stop_reason = Some("Operator abandoned uncertain operation; no automatic replay".into());
+            if goal.state == State::Cancelled {
+                goal.completed_at = Some(goal.updated_at);
+            } else {
+                goal.state = State::Paused;
+            }
+            Ok(())
+        })?;
+        print_goal(&self.read()?)
+    }
+
+    fn hold_uncertain(&self, active: &Active, detail: &str) -> Result<(), String> {
+        if let Some(expected) = &active.continuation {
+            if expected.phase != Phase::Uncertain {
+                self.change("continuation_uncertain", |goal| {
+                    let c = goal.execution.active.as_mut()
+                        .filter(|turn| turn.same_operation(active))
+                        .and_then(|turn| turn.continuation.as_mut())
+                        .filter(|c| c.generation == expected.generation && c.phase == Phase::Dispatching)
+                        .ok_or("Continuation changed before reconciliation")?;
+                    c.phase = Phase::Uncertain;
+                    Ok(())
+                })?;
+            }
+            return Err(format!("{detail}. Continuation held; no automatic replay"));
+        }
+        // Old active records lack the exact payload binding. Retain their
+        // active intent rather than treating absent evidence as a failed job.
+        Err(format!("{detail}. Legacy active intent retained; no automatic replay"))
+    }
+
+    fn attach(&self, expected: &Active, id: &str) -> Result<(), String> {
         self.change("iteration_link", |goal| {
             let active = goal
                 .execution
                 .active
                 .as_mut()
-                .filter(|turn| turn.number == number)
+                .filter(|turn| turn.same_operation(expected))
                 .ok_or("Goal iteration changed")?;
             if active.job_id.as_deref().is_some_and(|job| job != id) {
                 return Err("Goal iteration job changed".into());
@@ -527,22 +785,27 @@ impl<'a> Controller<'a> {
     }
 
     fn reconcile(&self, goal: &Goal, active: &Active) -> Result<(), String> {
-        let id = match &active.job_id {
-            Some(id) => Some(id.clone()),
-            None => self
-                .jobs
-                .find_request(&goal.owner, &self.request(active.number))?,
+        if active.continuation.as_ref().is_some_and(|c|
+            matches!(c.phase, Phase::Prepared | Phase::Claimed)) {
+            return self.finish(active, "interrupted",
+                "Prepared continuation stopped before dispatch; explicit retry is safe", None);
+        }
+        let id = if let Some(c) = &active.continuation {
+            match self.jobs.find_goal_request(&goal.owner, &c.request_id, &goal.workspace, &c.argv_sha256, c.receipt_binding.as_deref()) {
+                Ok(id) if active.job_id.is_none() || active.job_id == id => id,
+                _ => return self.hold_uncertain(active, "Receipt binding or lookup unavailable"),
+            }
+        } else {
+            match &active.job_id {
+                Some(id) => Some(id.clone()),
+                None => self.jobs.find_request(&goal.owner, &self.request(active.number))?,
+            }
         };
         let Some(id) = id else {
-            return self.finish(
-                active.number,
-                "interrupted",
-                "Job delivery uncertain. Inspect jobs before an explicit retry",
-                None,
-            );
+            return self.hold_uncertain(active, "Job delivery uncertain");
         };
         if active.job_id.is_none() {
-            return self.attach(active.number, &id);
+            return self.attach(active, &id);
         }
         let arguments = serde_json::Map::new();
         let status = match self
@@ -551,12 +814,7 @@ impl<'a> Controller<'a> {
         {
             Ok(status) => status,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.finish(
-                    active.number,
-                    "interrupted",
-                    "Job receipt unavailable. Inspect the workspace before retrying",
-                    None,
-                );
+                return self.hold_uncertain(active, "Job receipt unavailable");
             }
             Err(_) => {
                 return Err(
@@ -586,9 +844,14 @@ impl<'a> Controller<'a> {
             std::thread::sleep(Duration::from_secs(1));
             return Ok(());
         }
+        // A recovery marker means the durable runner is still reconciling.
+        // Only classify terminal ambiguity after that recovery has settled.
+        if matches!(state, "interrupted" | "lost" | "uncertain") {
+            return self.hold_uncertain(active, "Job execution outcome uncertain");
+        }
         if !goal_stopped && (state == "timed_out" || state == "canceled" && now >= deadline) {
             return self.finish(
-                active.number,
+                active,
                 "timed_out",
                 "An iteration reached its execution time limit",
                 None,
@@ -601,7 +864,7 @@ impl<'a> Controller<'a> {
                 _ => "interrupted",
             };
             return self.finish(
-                active.number,
+                active,
                 outcome,
                 "Iteration stopped. Inspect the linked job and workspace",
                 None,
@@ -609,7 +872,7 @@ impl<'a> Controller<'a> {
         }
         if status["exit_code"] != 0 {
             return self.finish(
-                active.number,
+                active,
                 "failed",
                 "Runner exited unsuccessfully. Inspect the linked job logs",
                 None,
@@ -624,7 +887,7 @@ impl<'a> Controller<'a> {
         let output = logs["stdout"].as_str().unwrap_or_default();
         if logs["stdout_truncated"] == true || output.len() >= MAX_OUTPUT {
             return self.finish(
-                active.number,
+                active,
                 "failed",
                 "Runner output exceeded the iteration limit",
                 None,
@@ -635,15 +898,16 @@ impl<'a> Controller<'a> {
                 Ok(response) => response,
                 Err(_) => {
                     return self.finish(
-                        active.number,
+                        active,
                         "failed",
                         "Runner did not return one valid result object",
                         None,
                     );
                 }
             };
+        crash_at("before_confirm");
         let result = self.finish(
-            active.number,
+            active,
             "progress",
             "Recorded the runner result",
             Some(response),
@@ -653,7 +917,7 @@ impl<'a> Controller<'a> {
             .is_err_and(|error| error.starts_with("Invalid runner result:"))
         {
             return self.finish(
-                active.number,
+                active,
                 "failed",
                 "Runner result violates the goal contract. Inspect the linked logs",
                 None,
@@ -664,7 +928,7 @@ impl<'a> Controller<'a> {
 
     fn finish(
         &self,
-        number: u32,
+        expected: &Active,
         mut outcome: &str,
         detail: &str,
         result: Option<Response>,
@@ -674,7 +938,7 @@ impl<'a> Controller<'a> {
                 .execution
                 .active
                 .take()
-                .filter(|turn| turn.number == number)
+                .filter(|turn| turn.same_operation(expected))
                 .ok_or("Goal iteration changed")?;
             if goal.state == State::Paused {
                 outcome = "paused";
@@ -697,6 +961,10 @@ impl<'a> Controller<'a> {
                     goal.state = State::Completed;
                     goal.active_task = None;
                     goal.completed_at = Some(goal.updated_at);
+                } else if goal.require_review && !goal.roadmap.is_empty() && goal.reported_ready() {
+                    goal.state = State::Paused;
+                    goal.active_task = None;
+                    goal.execution.stop_reason = Some("Independent review required".into());
                 }
             }
             let budget = goal
@@ -739,12 +1007,23 @@ impl<'a> Controller<'a> {
                 goal.execution.history.remove(0);
             }
             goal.execution.history.push(Iteration {
-                number,
+                number: active.number,
                 started_at: active.started_at,
                 ended_at: goal.updated_at,
                 job_id: active.job_id,
                 outcome: outcome.into(),
                 detail: detail.into(),
+                continuation: active.continuation.map(|mut c| {
+                    c.phase = if matches!(c.phase, Phase::Prepared | Phase::Claimed)
+                        || matches!(outcome, "paused" | "cancelled") {
+                        Phase::Cancelled
+                    } else if matches!(outcome, "failed" | "timed_out") {
+                        Phase::Failed
+                    } else {
+                        Phase::Confirmed
+                    };
+                    c
+                }),
             });
             goal.validate()
                 .map_err(|error| format!("Invalid runner result: {error}"))?;
@@ -753,7 +1032,26 @@ impl<'a> Controller<'a> {
                 return Err("Invalid runner result: goal exceeds 48 KB".into());
             }
             Ok(())
-        })
+        })?;
+        // Durable terminal history precedes release. A crash here leaks a
+        // conservative pin, never deletes an unconfirmed result.
+        crash_at("after_confirm");
+        self.release_completed_pins(&self.read()?);
+        Ok(())
+    }
+
+    fn release_completed_pins(&self, goal: &Goal) {
+        for turn in &goal.execution.history {
+            if let (Some(id), Some(c)) = (&turn.job_id, &turn.continuation)
+                && c.phase != Phase::Uncertain
+                && let Some(binding) = &c.receipt_binding
+                && self.jobs.release_goal_pin(&goal.owner, id, &c.request_id, binding).is_err()
+            {
+                // Fail closed: an idle/receipt check failure leaves retention
+                // protection in place. Retried on next controller entry.
+                eprintln!("Goal receipt pin retained; reconciliation may be required");
+            }
+        }
     }
 
     fn stop(&self, reason: &str) -> Result<(), String> {
@@ -885,10 +1183,21 @@ pub(super) fn cancel_active(jobs: &Jobs, goal: &Value) -> Result<(), String> {
         .filter(|id| is_id(id))
         .ok_or("Invalid goal ID")?;
     let owner = goal["owner"].as_str().ok_or("Invalid goal owner")?;
-    let job_id = match goal["execution"]["active"]["job_id"].as_str() {
+    let typed: Goal = decode(goal.clone())?;
+    let active = typed.execution.active.as_ref().ok_or("Active goal unavailable")?;
+    let job_id = if let Some(c) = &active.continuation {
+        if matches!(c.phase, Phase::Prepared | Phase::Claimed) {
+            return Ok(());
+        }
+        let found = jobs.find_goal_request(owner, &c.request_id, &typed.workspace, &c.argv_sha256, c.receipt_binding.as_deref())?;
+        if active.job_id.is_some() && active.job_id != found {
+            return Err("Goal receipt changed; cancellation uncertain".into());
+        }
+        found
+    } else { match goal["execution"]["active"]["job_id"].as_str() {
         Some(id) => Some(id.to_owned()),
         None => jobs.find_request(owner, &format!("goal-{goal_id}-{number}"))?,
-    };
+    }};
     if let Some(id) = job_id {
         jobs.owned_tool(Tool::JobCancel, &id, owner, &serde_json::Map::new())
             .map_err(

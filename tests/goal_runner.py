@@ -161,6 +161,204 @@ class GoalRunner(unittest.TestCase):
         self.assertEqual(result["jobs"], [job], result)
         self.assertEqual((self.workspace / "attempts").read_text(), "1\n")
 
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_continuation_crash_before_dispatch_and_uncertain_hold(self):
+        self.authorize()
+        for phase in ("prepared", "claimed", "dispatching"):
+            with self.subTest(phase=phase):
+                goal = self.create("budget-" + phase)
+                crashed = subprocess.run([BIN, *self.args(goal), "--iterations", "1"],
+                    env=dict(self.env, VEYL_TEST_CONTINUATION_CRASH=phase),
+                    capture_output=True, text=True, timeout=12)
+                self.assertEqual(crashed.returncode, -9, crashed.stderr)
+                active = self.get(goal)["execution"]["active"]
+                self.assertEqual(active["continuation"]["phase"], phase)
+                key = active["continuation"]["request_id"]
+                self.assertFalse((self.workspace / "attempts").exists())
+                if phase == "dispatching":
+                    self.cli(*self.args(goal), success=False)
+                    held = self.get(goal)["execution"]["active"]["continuation"]
+                    self.assertEqual(held["phase"], "uncertain")
+                    self.assertEqual(held["request_id"], key)
+                    self.cli(*self.args(goal, "retry"), success=False)
+                    self.cli(*self.args(goal), success=False)
+                    self.assertEqual(self.get(goal)["execution"]["active"]["continuation"], held)
+                    current = self.get(goal)
+                    args = ("goal", "abandon-continuation", goal,
+                            "--revision", str(current["revision"]),
+                            "--generation", str(held["generation"]))
+                    self.cli(*args, success=False)
+                    self.cli("goal", "abandon-continuation", goal, "--revision",
+                             str(current["revision"] - 1), "--generation",
+                             str(held["generation"]), "--confirm-abandon", success=False)
+                    abandoned = json.loads(self.cli(*args, "--confirm-abandon").stdout)
+                    self.assertEqual(abandoned["state"], "paused")
+                    self.assertIsNone(abandoned["execution"]["active"])
+                    self.assertEqual(abandoned["execution"]["history"][-1]["continuation"], held)
+                    self.assertEqual(json.loads(self.cli(*self.args(goal)).stdout), abandoned)
+                else:
+                    result = json.loads(self.cli(*self.args(goal)).stdout)
+                    self.assertEqual(result["state"], "paused")
+                    self.assertEqual(result["execution"]["history"][-1]["continuation"]["phase"], "cancelled")
+                self.assertFalse((self.workspace / "attempts").exists())
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_continuation_crash_after_launch_before_attach(self):
+        self.authorize()
+        goal = self.create("recover")
+        crashed = subprocess.run([BIN, *self.args(goal)],
+            env=dict(self.env, VEYL_TEST_CONTINUATION_CRASH="launched"),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(crashed.returncode, -9, crashed.stderr)
+        active = self.get(goal)["execution"]["active"]
+        self.assertIsNone(active["job_id"])
+        self.assertEqual(active["continuation"]["phase"], "dispatching")
+        result = json.loads(self.cli(*self.args(goal)).stdout)
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(len(result["jobs"]), 1)
+        self.assertEqual(result["execution"]["history"][-1]["continuation"]["phase"], "confirmed")
+        self.assertEqual((self.workspace / "attempts").read_text(), "1\n")
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_continuation_receipt_survives_retention(self):
+        self.authorize()
+        config = self.home / ".local/state/veyl/clients.json"
+        settings = json.loads(config.read_text())
+        settings["clients"][0]["job_retention_count"] = 1
+        config.write_text(json.dumps(settings))
+        goal = self.create("recover")
+        crashed = subprocess.run([BIN, *self.args(goal)],
+            env=dict(self.env, VEYL_TEST_CONTINUATION_CRASH="before_confirm"),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(crashed.returncode, -9, crashed.stderr)
+        original = self.get(goal)["execution"]["active"]["job_id"]
+        for index in range(2):
+            other = self.create("budget-" + str(index))
+            self.cli(*self.args(other), "--iterations", "1")
+        final = json.loads(self.cli(*self.args(goal)).stdout)
+        self.assertEqual(final["state"], "completed")
+        self.assertEqual(final["jobs"], [original])
+        self.assertEqual(len((self.workspace / "attempts").read_text().splitlines()), 3)
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_continuation_crash_before_confirm(self):
+        self.authorize()
+        goal = self.create("recover")
+        crashed = subprocess.run([BIN, *self.args(goal)],
+            env=dict(self.env, VEYL_TEST_CONTINUATION_CRASH="before_confirm"),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(crashed.returncode, -9, crashed.stderr)
+        active = self.get(goal)["execution"]["active"]
+        self.assertIsNotNone(active["job_id"])
+        self.assertEqual(active["continuation"]["phase"], "dispatching")
+        result = json.loads(self.cli(*self.args(goal)).stdout)
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["jobs"], [active["job_id"]])
+        self.assertEqual(result["execution"]["history"][-1]["continuation"]["phase"], "confirmed")
+        self.assertEqual((self.workspace / "attempts").read_text(), "1\n")
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_continuation_crash_after_confirm_keeps_history_and_releases_pin(self):
+        self.authorize()
+        goal = self.create("recover")
+        crashed = subprocess.run([BIN, *self.args(goal)],
+            env=dict(self.env, VEYL_TEST_CONTINUATION_CRASH="after_confirm"),
+            capture_output=True, text=True, timeout=12)
+        self.assertEqual(crashed.returncode, -9, crashed.stderr)
+        final = self.get(goal)
+        self.assertEqual(final["state"], "completed")
+        self.assertIsNone(final["execution"]["active"])
+        config = json.loads((self.home / ".local/state/veyl/clients.json").read_text())
+        receipt = Path(config["job_state_dir"]) / final["jobs"][0] / "receipt.json"
+        self.assertTrue(json.loads(receipt.read_text())["goal_pending"])
+        self.cli(*self.args(goal), success=False)
+        self.assertFalse(json.loads(receipt.read_text()).get("goal_pending", False))
+        self.assertEqual(self.get(goal), final)
+        self.assertEqual((self.workspace / "attempts").read_text(), "1\n")
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_pause_and_cancel_win_before_dispatch(self):
+        self.authorize()
+        for action, expected in (("pause", "paused"), ("cancel", "cancelled")):
+            with self.subTest(action=action):
+                goal = self.create("fence-" + action)
+                process = subprocess.Popen([BIN, *self.args(goal)],
+                    env=dict(self.env, VEYL_TEST_CONTINUATION_STOP="claimed"),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and process.poll() is None:
+                        status = Path(f"/proc/{process.pid}/status")
+                        if status.exists() and "\nState:\tT" in status.read_text():
+                            break
+                        time.sleep(.02)
+                    else:
+                        self.fail("Expected test controller stopped at Claimed")
+                    active = self.get(goal)["execution"]["active"]
+                    self.assertEqual(active["continuation"]["phase"], "claimed")
+                    self.assertIn("already owns", self.cli(*self.args(goal), success=False).stderr)
+                    self.assertEqual(json.loads(self.cli("goal", action, goal).stdout)["state"], expected)
+                    process.send_signal(signal.SIGCONT)
+                    _, error = process.communicate(timeout=5)
+                    self.assertNotEqual(process.returncode, 0)
+                    self.assertIn("fence", error.lower())
+                    final = json.loads(self.cli(*self.args(goal)).stdout)
+                    self.assertEqual(final["state"], expected)
+                    self.assertEqual(final["jobs"], [])
+                    self.assertEqual(final["execution"]["history"][-1]["continuation"]["phase"], "cancelled")
+                    self.assertFalse((self.workspace / "attempts").exists())
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_dispatch_fence_excludes_lifecycle_mutation_until_receipt(self):
+        self.authorize()
+        goal = self.create("wait")
+        process = subprocess.Popen([BIN, *self.args(goal)],
+            env=dict(self.env, VEYL_TEST_CONTINUATION_STOP="dispatching"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and process.poll() is None:
+                status = Path(f"/proc/{process.pid}/status")
+                if status.exists() and "\nState:\tT" in status.read_text():
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("Expected test controller stopped with dispatch fence")
+            self.assertIn("State in use", self.cli("goal", "pause", goal, success=False).stderr)
+            self.assertFalse((self.workspace / "attempts").exists())
+            process.send_signal(signal.SIGCONT)
+            deadline = time.monotonic() + 7
+            while time.monotonic() < deadline:
+                observed = subprocess.run([BIN, "goal", "get", goal], env=self.env,
+                                          capture_output=True, text=True, timeout=5)
+                if observed.returncode == 0:
+                    active = json.loads(observed.stdout)["execution"]["active"]
+                    if active and active["job_id"] and (self.workspace / "attempts").exists():
+                        break
+                time.sleep(.05)
+            else:
+                self.fail("Expected signed job receipt after admission")
+            self.assertEqual(json.loads(self.cli("goal", "cancel", goal).stdout)["state"], "cancelled")
+            output, error = process.communicate(timeout=12)
+            self.assertEqual(process.returncode, 0, error)
+            self.assertEqual(json.loads(output)["state"], "cancelled")
+            self.assertEqual((self.workspace / "attempts").read_text(), "1\n")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
     def test_04_detached_pause_retry_and_cancel(self):
         self.authorize()
         goal = self.create("wait")

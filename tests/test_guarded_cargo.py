@@ -54,6 +54,7 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
                 self.assertEqual(env["CARGO_INCREMENTAL"], "0")
                 self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
+                self.assertEqual(env["VEYL_GUARDED_SOURCE"], guard.source_fingerprint())
                 scratch = Path(env["TMPDIR"])
                 self.assertEqual(scratch.parent, target)
                 self.assertTrue(scratch.is_dir())
@@ -65,6 +66,21 @@ class GuardTests(unittest.TestCase):
                  patch.object(guard, "supervise", side_effect=inspect):
                 self.assertEqual(guard.main(["test"]), 0)
             self.assertFalse(scratch_paths[0].exists())
+
+    def test_source_fingerprint_distinguishes_worktrees_and_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("one", "two"):
+                path = root / name
+                path.mkdir()
+                (path / "src").mkdir()
+                (path / "src/lib.rs").write_text("const N: u8 = 1;")
+                (path / "Cargo.toml").write_text("[package]")
+            a, b = root / "one", root / "two"
+            first = guard.source_fingerprint(a)
+            self.assertNotEqual(first, guard.source_fingerprint(b))
+            (a / "src/lib.rs").write_text("const N: u8 = 2;")
+            self.assertNotEqual(first, guard.source_fingerprint(a))
 
     def test_override_denied(self):
         for flag in ("-j4", "--jobs=4", "--target-dir=/tmp", "--config=foo"):

@@ -192,7 +192,8 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
     let client = settings
         .clients
         .iter()
-        .find(|c| c.id == client && !c.is_disabled())
+        .find(|c| c.id == client && !c.is_disabled()
+            && c.expires_at > crate::http::unix_seconds())
         .ok_or("Enabled goal client unavailable")?;
     let owner = Owner {
         id: &client.id,
@@ -257,9 +258,14 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
     child.completed_at = None;
     child.active_task = None;
     child.jobs.clear();
+    // Historical blockers remain accessible through handoff_from; the new
+    // pending goal must independently reassess them before declaring a block.
+    child.blockers.clear();
     child.evidence.clear();
     child.checkpoints.clear();
     child.execution = super::runner::Execution::default();
+    child.review = None; // linked context cannot transfer review proof
+    child.workers = super::workers::Inbox::default();
     for criterion in &mut child.acceptance_criteria {
         criterion.evidence = None;
     }
@@ -269,7 +275,7 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
         sink.record_runtime_mode(
             "local_operator",
             &format!("goal_handoff_import/{id}"),
-            "standard",
+            "standard", // local operator context import, not client execution
             phase,
             crate::http::unix_seconds(),
         )

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Durable goals exercise real MCP permissions, restart, and operator routes."""
 
+import base64
+import hashlib
 import json
 import os
+from pathlib import Path
+import signal
 import subprocess
 import time
 import unittest
@@ -34,6 +38,224 @@ class DurableGoals(unittest.TestCase):
                              product.OTHER_TOKEN if other else product.TOKEN)
         self.assertEqual(result["isError"], fail, result)
         return result if fail else json.loads(result["content"][0]["text"])
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
+    def test_http_pause_fences_local_runner_dispatch(self):
+        f = self.f
+        adapter = f.base / "fence-adapter"
+        adapter.write_text("#!/usr/bin/python3\nfrom pathlib import Path\nPath('unexpected-launch').touch()\nprint('{\"progress\":\"ran\"}')\n")
+        adapter.chmod(0o700)
+        source = self.call("goal_create", {"request_id": "http-fence",
+            "description": "HTTP pause competes with local dispatch",
+            "acceptance_criteria": [{"description": "No post-pause launch"}]})
+        args = [product.BIN, "goal", "run", source["id"], "--runner", adapter,
+                "--confirm-runner", "--config", f.config]
+        env = dict(os.environ, HOME=str(f.base),
+                   XDG_RUNTIME_DIR=str(f.base / "no-manager"),
+                   VEYL_TEST_CONTINUATION_STOP="claimed")
+        process = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and process.poll() is None:
+                status = Path(f"/proc/{process.pid}/status")
+                if status.exists() and "\nState:\tT" in status.read_text():
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("Expected stopped controller")
+            current = self.call("goal_get", {"goal_id": source["id"]})
+            self.assertEqual(current["execution"]["active"]["continuation"]["phase"], "claimed")
+            request = {"goal_id": source["id"], "revision": current["revision"]}
+            self.call("goal_pause", request, other=True, fail=True)
+            self.assertEqual(self.call("goal_pause", request)["state"], "paused")
+            process.send_signal(signal.SIGCONT)
+            _, error = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn("fence", error.lower())
+            result = subprocess.run(args, env=dict(env, VEYL_TEST_CONTINUATION_STOP=""),
+                                    text=True, capture_output=True, timeout=8, check=True)
+            final = json.loads(result.stdout)
+            self.assertEqual(final["state"], "paused")
+            self.assertEqual(final["jobs"], [])
+            self.assertFalse((f.workspace / "unexpected-launch").exists())
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=5)
+
+    def test_opt_in_head_tail_preserves_prefix_cursors(self):
+        args = {"argv": ["/usr/bin/python3", "-c",
+                         "import os; os.write(1, bytes(range(20))); os.write(2, b'abc')"],
+                "head_tail": True, "max_output_bytes": 10, "wait_seconds": 0,
+                "request_id": "bounded-tail"}
+        job = self.call("task_run", args)["job_id"]
+        self.call("job_wait", {"job_id": job, "timeout_seconds": 5})
+        head = self.call("job_logs", {"job_id": job, "encoding": "base64", "stdout_offset": 0,
+                                    "stderr_offset": 0, "max_bytes": 20})
+        self.assertEqual(base64.b64decode(head["stdout_base64"]), bytes(range(5)))
+        self.assertEqual(head["next_stdout_offset"], 5)
+        self.assertEqual(base64.b64decode(head["stderr_base64"]), b"abc")
+        tail = self.call("job_logs", {"job_id": job, "tail": True, "encoding": "base64"})
+        self.assertEqual(base64.b64decode(tail["stdout_base64"]), bytes(range(15, 20)))
+        self.assertEqual(tail["stdout_omitted_bytes"], 10)
+        self.assertEqual(tail["stdout_observed_bytes"], 20)
+        self.assertEqual(tail["stdout_source_offset"], 15)
+        self.assertEqual(tail["stderr_omitted_bytes"], 0)
+        self.assertEqual(tail["stderr_base64"], "")
+        self.assertEqual(self.call("task_run", args)["job_id"], job)
+        self.call("task_run", dict(args, head_tail=False), fail=True)
+        self.call("job_logs", {"job_id": job, "tail": True, "offset": 1}, fail=True)
+        self.call("job_logs", {"job_id": job, "tail": True}, other=True, fail=True)
+        legacy = self.call("task_run", dict(args, head_tail=False, request_id="prefix-only"))["job_id"]
+        self.call("job_wait", {"job_id": legacy, "timeout_seconds": 5})
+        prefix = self.call("job_logs", {"job_id": legacy, "encoding": "base64", "max_bytes": 20})
+        self.assertEqual(base64.b64decode(prefix["stdout_base64"]), bytes(range(10)))
+        self.call("job_logs", {"job_id": legacy, "tail": True}, fail=True)
+
+    def test_independent_review_requires_signed_check_and_operator(self):
+        f = self.f
+        f.stop(self.gateway)
+        f.doc["clients"][1]["tools"].extend(["job_start", "job_wait", "job_logs", "job_status"])
+        # Preserve the already approved primary mode instead of rewriting its grant.
+        config = json.loads(f.config.read_text())
+        config["clients"][1]["tools"] = f.doc["clients"][1]["tools"]
+        config["job_profiles"]["check"] = {
+            "executable": "/usr/bin/cat", "args": ["expected.txt"], "timeout_seconds": 4}
+        f.config.write_text(json.dumps(config))
+        (f.workspace / "expected.txt").write_text("fixture verified\n")
+        subprocess.run(["git", "init", "-q", str(f.workspace)], check=True, timeout=5)
+        subprocess.run(["git", "-C", str(f.workspace), "add", "expected.txt"], check=True, timeout=5)
+        subprocess.run(["git", "-C", str(f.workspace), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
+                       check=True, timeout=5)
+        self.gateway = f.start()
+        self.session = f.connect()
+        self.other = f.connect(product.OTHER_TOKEN)
+        goal = self.call("goal_create", {"request_id": "evidence-gate", "description": "Verified goal",
+            "require_review": True, "acceptance_criteria": [{"description": "Check fixture", "evidence": "reported"}],
+            "roadmap": [{"id": "check", "description": "Check fixture", "completed": True}]})
+        gid = goal["id"]
+        request = {"goal_id": gid, "revision": goal["revision"]}
+        self.call("goal_complete", request, fail=True)
+        digest = hashlib.sha256(b"fixture verified\n").hexdigest()
+        def review(*args, success=True):
+            result = subprocess.run([product.BIN, "goal", "review", *map(str,args),
+                                     "--config", f.config], capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            return json.loads(result.stdout) if success else result
+        review("prepare", gid, goal["revision"], "secondary", "check", digest, success=False)
+        review("prepare", gid, goal["revision"], "primary", "check", digest, "--confirm-review", success=False)
+        wrong = review("prepare", gid, goal["revision"], "secondary", "check", "0"*64, "--confirm-review")
+        wrong_job = self.call("job_start", {"profile":"check","request_id":wrong["review"]["request_id"]}, other=True)
+        self.call("job_wait", {"job_id":wrong_job["job_id"],"timeout_seconds":5}, other=True)
+        review("accept", gid, wrong["revision"], "--confirm-review", success=False)
+        plan = review("prepare", gid, wrong["revision"], "secondary", "check", digest, "--confirm-review")
+        self.assertEqual(plan["state"], "paused")
+        rev = plan["revision"]
+        review("accept", gid, rev, "--confirm-review", success=False)
+        self.call("goal_complete", {"goal_id": gid, "revision": rev}, fail=True)
+        job = self.call("job_start", {"profile": "check", "request_id": plan["review"]["request_id"]}, other=True)
+        self.call("job_wait", {"job_id": job["job_id"], "timeout_seconds": 5}, other=True)
+        review("accept", gid, rev - 1, "--confirm-review", success=False)
+        (f.workspace / "untracked.txt").write_text("dirty")
+        review("accept", gid, rev, "--confirm-review", success=False)
+        (f.workspace / "untracked.txt").unlink()
+        log = Path(config["job_state_dir"]) / job["job_id"] / "stdout.log"
+        original = log.read_bytes()
+        log.write_bytes(b"forged")
+        review("accept", gid, rev, "--confirm-review", success=False)
+        log.write_bytes(original)
+        review("accept", gid, rev, success=False)
+        final = review("accept", gid, rev, "--confirm-review")
+        self.assertEqual(final["state"], "completed")
+        self.assertEqual(final["review"]["proof"]["job_id"], job["job_id"])
+        self.assertEqual(len(final["review"]["proof"]["receipt_sha256"]), 64)
+
+    def test_bounded_worker_inbox_and_read_batch(self):
+        f = self.f
+        f.stop(self.gateway)
+        config = json.loads(f.config.read_text())
+        secondary = config["clients"][1]
+        secondary["tools"].extend(["worker_inbox", "batch_read", "read_file"])
+        f.config.write_text(json.dumps(config))
+        (f.workspace / "worker.txt").write_text("worker fixture")
+        self.gateway = f.start()
+        self.session = f.connect()
+        self.other = f.connect(product.OTHER_TOKEN)
+        goal = self.call("goal_create", {"request_id":"worker-inbox", "description":"Delegate context",
+            "acceptance_criteria":[{"description":"Review","evidence":"reported"}]})
+        gid = goal["id"]
+        def offer(worker, revision, *, confirm=True, success=True):
+            args = [product.BIN, "goal", "worker", "offer", gid, str(revision), worker, "Check worker fixture"]
+            if confirm:
+                args.append("--confirm-offer")
+            result = subprocess.run([*args,"--config",f.config],capture_output=True,text=True,timeout=5)
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            return json.loads(result.stdout) if success else result
+        offer("secondary", goal["revision"], confirm=False, success=False)
+        offer("primary", goal["revision"], success=False)
+        first = offer("secondary", goal["revision"])
+        offer("secondary", first["revision"], success=False)
+        poll = {"action":"poll","goal_id":gid,"sequence":first["sequence"]}
+        self.call("worker_inbox", poll, fail=True)
+        self.call("worker_inbox", dict(poll, sequence=999), other=True, fail=True)
+        self.call("worker_inbox", dict(poll, action="ack", claim="0"*32, result="guess"), other=True, fail=True)
+        claim = self.call("worker_inbox", poll, other=True)
+        self.assertEqual(claim["phase"], "claimed")
+        f.stop(self.gateway)
+        self.gateway = f.start()
+        self.session = f.connect()
+        self.other = f.connect(product.OTHER_TOKEN)
+        self.assertEqual(self.call("worker_inbox", poll, other=True), claim)
+        current = self.call("goal_get", {"goal_id":gid})
+        self.call("goal_complete", {"goal_id":gid,"revision":current["revision"]}, fail=True)
+        ack = dict(poll, action="ack", claim=claim["claim"], result="reviewed context")
+        self.assertEqual(self.call("worker_inbox", ack, other=True)["phase"], "acknowledged")
+        self.call("worker_inbox", ack, other=True)
+        self.call("worker_inbox", dict(ack, result="changed"), other=True, fail=True)
+        current = self.call("goal_get", {"goal_id":gid})
+        second = offer("secondary", current["revision"])
+        self.assertGreater(second["sequence"], first["sequence"])
+        self.call("worker_inbox", dict(ack,sequence=second["sequence"]), other=True, fail=True)
+        second_poll = dict(poll, sequence=second["sequence"])
+        self.call("worker_inbox", second_poll, other=True)
+        current = self.call("goal_get", {"goal_id":gid})
+        self.call("goal_pause", {"goal_id":gid,"revision":current["revision"]})
+        self.call("worker_inbox", second_poll, other=True, fail=True)
+        # A batch grant never grants the individual read operation.
+        calls = [{"name":"read_file","arguments":{"path":"worker.txt"}}]
+        self.call("batch_read", {"calls":calls}, fail=True)
+        batch = self.call("batch_read", {"calls":calls * 2}, other=True)
+        self.assertEqual(batch["returned"], 2)
+        self.assertEqual(batch["results"][0]["result"]["content"][0]["text"], "worker fixture")
+        denied = self.call("batch_read", {"calls":[*calls,{"name":"goal_get","arguments":{"goal_id":gid}}]},
+                           other=True, fail=True)
+        self.assertEqual(json.loads(denied["content"][0]["text"])["stop_reason"], "child_error")
+        self.call("batch_read", {"calls":[{"name":"task_run","arguments":{"argv":["/usr/bin/true"]}}]},
+                  other=True, fail=True)
+        self.call("batch_read", {"calls":[{"name":"batch_read","arguments":{"calls":calls}}]},
+                  other=True, fail=True)
+        self.call("batch_read", {"calls":calls * 9}, other=True, fail=True)
+        self.call("goal_resume", {"goal_id":gid,"revision":self.call("goal_get",{"goal_id":gid})["revision"]})
+        third = offer("secondary", self.call("goal_get",{"goal_id":gid})["revision"])
+        third_poll = dict(poll, sequence=third["sequence"])
+        self.call("worker_inbox", third_poll, other=True)
+        f.stop(self.gateway)
+        config = json.loads(f.config.read_text())
+        rotated = "bc" * 32
+        config["clients"][1]["token_sha256"] = hashlib.sha256(rotated.encode()).hexdigest()
+        config["clients"][1]["tools"].remove("read_file")
+        f.config.write_text(json.dumps(config))
+        self.gateway = f.start()
+        self.session = f.connect()
+        rotated_session = f.connect(rotated)
+        denied = f.call("worker_inbox", third_poll, rotated_session, rotated)
+        self.assertTrue(denied["isError"])
+        denied = f.call("batch_read", {"calls":calls}, rotated_session, rotated)
+        self.assertTrue(denied["isError"])
+        self.assertEqual(json.loads(denied["content"][0]["text"])["stop_reason"], "child_error")
 
     def test_goal_progress_and_cross_session_handoff(self):
         f = self.f
@@ -202,6 +424,39 @@ class DurableGoals(unittest.TestCase):
                 self.assertEqual(len(children()), 1)
                 self.assertEqual(children()[0]["id"], json.loads(recovered.stdout)["id"])
                 self.assertEqual(self.call("goal_get", {"goal_id": source["id"]}), source)
+
+    def test_handoff_expired_client_and_blocked_source(self):
+        f = self.f
+        source = self.call("goal_create", {
+            "request_id": "expired-and-blocked",
+            "description": "Recheck reported blockers",
+            "acceptance_criteria": [{"description": "Verify"}]}, other=True)
+        source = self.call("goal_update", {
+            "goal_id": source["id"], "revision": source["revision"],
+            "state": "blocked", "blockers": ["Old environment unavailable"]}, other=True)
+        capsule = f.cli("goal", "handoff", source["id"], "--client", "secondary")
+        args = [product.BIN, "goal", "handoff", "import", "--config", f.config,
+                "--client", "secondary", "--confirm-import"]
+        f.stop(self.gateway)
+        config = json.loads(f.config.read_text())
+        entry = next(c for c in config["clients"] if c["id"] == "secondary")
+        expiry = entry["expires_at_unix_seconds"]
+        entry["expires_at_unix_seconds"] = 1
+        f.config.write_text(json.dumps(config))
+        denied = subprocess.run([product.BIN, "goal", "handoff", source["id"],
+            "--client", "secondary", "--config", f.config], capture_output=True, timeout=5)
+        self.assertNotEqual(denied.returncode, 0)
+        denied = subprocess.run(args, input=capsule, text=True, capture_output=True, timeout=5)
+        self.assertNotEqual(denied.returncode, 0)
+        entry["expires_at_unix_seconds"] = expiry
+        f.config.write_text(json.dumps(config))
+        imported = json.loads(subprocess.run(args, input=capsule, text=True,
+            capture_output=True, timeout=5, check=True).stdout)
+        self.assertEqual(imported["state"], "pending")
+        self.assertEqual(imported["blockers"], [])
+        self.assertEqual(json.loads(f.cli("goal", "get", source["id"])), source)
+        resumed = json.loads(f.cli("goal", "resume", imported["id"], "--client", "secondary"))
+        self.assertEqual(resumed["state"], "running")
 
     def test_corrupt_and_interrupted_storage(self):
         args = {"request_id": "corruption", "description": "Protect interrupted goal state",

@@ -4,6 +4,8 @@
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Action {
     ListTools,
+    BatchRead,
+    WorkerInbox,
     ReadFile,
     SearchFiles,
     GitInspect,

@@ -25,8 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mcp_gateway::security::audit::{AuditAction, AuditLimits, AuditPhase, AuditSink, JobAuditInfo};
 
 pub(crate) use config::{
-    EXTENDED_RUNTIME_MAX, JobRoot, Profiles, SHORT_RUNTIME_MAX, parse_settings, oauth_profiles,
+    EXTENDED_RUNTIME_MAX, JobRoot, Profiles, ReviewProfile, SHORT_RUNTIME_MAX, parse_settings, oauth_profiles,
 };
+pub(crate) use worktree::review_snapshot;
+pub(crate) use api::verify_review_receipt;
 pub(crate) use resources::verify as verify_scope;
 pub(crate) use runner::run_worker;
 pub(crate) use sandbox::{
@@ -52,6 +54,8 @@ pub(crate) fn oauth_owner(value:&str)->bool {
 
 #[derive(Clone, Copy)]
 pub(crate) struct JobPolicy<'a> {
+    /// Internal-only goal receipt binding; remote arguments cannot set it.
+    pub goal_binding: Option<&'a str>,
     pub oauth_family: bool,
     pub oauth_bounded_workspace: bool,
     pub yolo: bool,
@@ -68,6 +72,13 @@ pub(crate) struct JobPolicy<'a> {
     pub broad: Option<&'a broad::Broad>,
     /// Some (including an empty slice) requires kernel isolation.
     pub workspace_mounts: Option<&'a [JobRoot]>,
+}
+
+pub(crate) fn goal_binding(
+    authority: Option<(&Path, &str)>, timeout: u64, cpu: u64, memory: u64, output: usize,
+) -> String {
+    receipt::goal_binding(authority.map(session::NativeAuthority::new).as_ref(),
+        timeout, cpu, memory, output)
 }
 
 pub(crate) struct Jobs {

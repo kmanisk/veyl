@@ -97,6 +97,9 @@ pub(crate) fn run_worker() -> io::Result<()> {
             || receipt.argv_sha256 != launch.profile.argv_hash()
             || receipt.timeout_seconds != launch.profile.timeout_seconds
             || receipt.max_output_bytes != launch.profile.max_output_bytes
+            || receipt.head_tail != launch.profile.head_tail
+            || receipt.cpu_percent != launch.profile.cpu_percent
+            || receipt.memory_bytes != launch.profile.memory_bytes
             || receipt.yolo != launch.yolo
             || receipt.isolated != launch.isolated
             || receipt.broad != launch.broad
@@ -176,8 +179,8 @@ pub(crate) fn run_worker() -> io::Result<()> {
         // This is a one-job process. Changing its own cwd by handle lets the
         // workload inherit the checked directory without resolving its path.
         rustix::process::fchdir(&cwd)?;
-        let stdout = Log::open(&job, "stdout.log", receipt.max_output_bytes)?;
-        let stderr = Log::open(&job, "stderr.log", receipt.max_output_bytes)?;
+        let stdout = Log::open(&job, "stdout.log", receipt.max_output_bytes, receipt.head_tail)?;
+        let stderr = Log::open(&job, "stderr.log", receipt.max_output_bytes, receipt.head_tail)?;
         receipt.runner = Some(Identity::capture(std::process::id())?);
         receipt.resource_ceilings_enforced = launch.scoped;
         job.save(&receipt)?;
@@ -373,6 +376,14 @@ pub(crate) fn run_worker() -> io::Result<()> {
     receipt.stderr_truncated = stderr_log.truncated;
     receipt.stdout_bytes = stdout_log.retained_bytes(receipt.max_output_bytes);
     receipt.stderr_bytes = stderr_log.retained_bytes(receipt.max_output_bytes);
+    if state != State::Uncertain {
+        receipt.stdout_sha256 = Some(stdout_log.prefix_sha256());
+        receipt.stderr_sha256 = Some(stderr_log.prefix_sha256());
+    }
+    if receipt.head_tail && state != State::Uncertain {
+        receipt.stdout_tail = Some(stdout_log.tail_receipt());
+        receipt.stderr_tail = Some(stderr_log.tail_receipt());
+    }
     finish(&job, &mut audit, receipt, state)
 }
 

@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "linux")]
 mod activity;
+#[cfg(target_os = "linux")]
+mod batch;
 pub(crate) mod admission;
 #[cfg(target_os = "linux")]
 pub(crate) mod dashboard;
@@ -2129,6 +2131,7 @@ fn dispatch_tools(
             tools
         },
         |_, name, args| {
+          let call_one = |name: &str, args: Option<&Value>| -> Option<Value> {
             let tool = Tool::parse(name);
             let now = unix_seconds();
             let audited = audit("policy.checked");
@@ -2266,6 +2269,18 @@ fn dispatch_tools(
                 return tool.map(|_| tool_text(true, reason));
             }
             let tool = tool?;
+            #[cfg(target_os = "linux")]
+            if tool == Tool::WorkerInbox {
+                return Some(match crate::goals::workers::call(
+                    state.policy.path(), settings, client,
+                    args.cloned().unwrap_or_else(|| serde_json::json!({})),
+                    |id, phase| state.mutations.record_runtime_mode(&client.id,
+                        &format!("worker_inbox/{id}"), "standard", phase),
+                ) {
+                    Ok(value) => tool_text(false, &value.to_string()),
+                    Err(error) => tool_text(true, &error),
+                });
+            }
             #[cfg(target_os = "linux")]
             if matches!(tool, Tool::SkillsList | Tool::SkillsRead) {
                 let store = settings.skills.as_ref()?;
@@ -2494,6 +2509,7 @@ fn dispatch_tools(
                         owner,
                         root,
                         JobPolicy {
+                            goal_binding: None,
                             oauth_family:oauth_owner.is_some(),
                             native_authority: None,
                             oauth_bounded_workspace:oauth_owner.is_some() && state.oauth.as_ref().is_some_and(|o| o.bounded_workspace),
@@ -2555,6 +2571,25 @@ fn dispatch_tools(
                 ));
             }
             Some(tool_text(true, "Mutation unavailable"))
+          };
+          #[cfg(target_os = "linux")]
+          if name == Tool::BatchRead.name() {
+              if permit_tool(Tool::BatchRead, client, state, settings, audit("policy.checked"),
+                  unix_seconds(), oauth_identity.is_some()).is_err()
+              {
+                  return Some(tool_text(true, "Batch access denied"));
+              }
+              let owner = oauth_owner.unwrap_or(&client.id);
+              let mode = client.mode.audit_mode().unwrap_or("standard");
+              let record = |phase| state.mutations.record_runtime_mode(owner, name, mode, phase);
+              if !record(AuditPhase::Intent) {
+                  return Some(tool_text(true, "Batch audit unavailable"));
+              }
+              let result = batch::execute(args, |child, child_args| call_one(child, Some(child_args)));
+              let phase = if result["isError"] == true { AuditPhase::Failure } else { AuditPhase::Success };
+              return Some(if record(phase) { result } else { tool_text(true, "Batch audit outcome unavailable") });
+          }
+          call_one(name, args)
         },
     );
 
@@ -2641,6 +2676,7 @@ fn privileged_tool(
                             owner,
                             root,
                             JobPolicy {
+                                goal_binding: None,
                                 native_authority: if full && oauth_grant.is_none() {
                                     client.yolo_revision.as_deref().map(|revision| (state.policy.path(), revision))
                                 } else { None },
@@ -2883,6 +2919,20 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
 }
 
 fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
+    if tool == Tool::WorkerInbox {
+        #[cfg(target_os = "linux")]
+        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
+            && state.mutations.available();
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
+    if tool == Tool::BatchRead {
+        #[cfg(target_os = "linux")]
+        return settings.managed && !is_oauth && state.mutations.available();
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
     if tool.is_goal() {
         #[cfg(target_os = "linux")]
         return settings.managed && state.mutations.available();

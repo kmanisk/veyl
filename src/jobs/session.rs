@@ -401,6 +401,7 @@ impl Jobs {
                 extended_runtime: true,
                 timeout_seconds: policy.native_default_timeout.unwrap_or(0),
                 max_output_bytes: policy.job_output_limit_bytes,
+                head_tail: false,
                 cpu_percent: policy.job_cpu_percent_limit,
                 memory_bytes: policy.job_memory_bytes_limit,
             };

@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::tools::registry::Tool;
 
 mod handoff;
+mod review;
 mod runner;
+pub(crate) mod workers;
 
 const MAX_GOALS: usize = 128;
 const MAX_LIST: usize = 32;
@@ -101,6 +103,12 @@ struct Goal {
     completed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff_from: Option<handoff::Origin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<review::Review>,
+    #[serde(default, skip_serializing_if = "workers::Inbox::is_empty")]
+    workers: workers::Inbox,
     #[serde(default, skip_serializing_if = "runner::Execution::is_empty")]
     execution: runner::Execution,
 }
@@ -118,6 +126,8 @@ struct Create {
     description: String,
     request_id: String,
     acceptance_criteria: Vec<Criterion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_review: bool,
     #[serde(default)]
     roadmap: Vec<Task>,
 }
@@ -194,6 +204,9 @@ impl Goal {
             || self.request_digest.len() != 64
             || self.revision == 0
             || self.handoff_from.as_ref().is_some_and(|origin| !origin.valid(&self.id))
+            || self.review.as_ref().is_some_and(|plan| !plan.valid(self))
+            || !self.workers.valid(&self.owner, self.state)
+            || self.workers.active() && self.execution.is_active()
             || self.created_at > self.updated_at
             || self.state.terminal() != self.completed_at.is_some()
             || self
@@ -241,7 +254,12 @@ impl Goal {
     }
 
     fn verified(&self) -> bool {
-        self.acceptance_criteria
+        self.reported_ready()
+            && (!self.require_review || self.review.as_ref().is_some_and(review::Review::accepted))
+    }
+
+    fn reported_ready(&self) -> bool {
+        !self.workers.active() && self.acceptance_criteria
             .iter()
             .all(|item| item.evidence.is_some())
             && self.roadmap.iter().all(|task| task.completed)
@@ -492,6 +510,9 @@ pub(crate) fn execute(
                     updated_at: now,
                     completed_at: None,
                     handoff_from: None,
+                    require_review: create.require_review,
+                    review: None,
+                    workers: workers::Inbox::default(),
                     execution: runner::Execution::default(),
                 },
             );
@@ -521,6 +542,7 @@ pub(crate) fn execute(
         return Err("An iteration owns this goal. Pause or cancel it before editing".into());
     }
     let goal = registry.goals.get_mut(&id).ok_or("Goal unavailable")?;
+    goal.review = None; // every ordinary revision invalidates the prepared check
     goal.updated_at = crate::http::unix_seconds().max(goal.updated_at);
     goal.revision = goal
         .revision
@@ -574,6 +596,7 @@ pub(crate) fn execute(
         goal.active_task = None;
         goal.completed_at = Some(goal.updated_at);
     }
+    goal.workers.stop_if_needed(goal.state);
     publish(&store, &registry, &id, &record)
 }
 
@@ -657,7 +680,8 @@ pub(crate) fn operator_call(
             settings
                 .clients
                 .iter()
-                .find(|client| client.id == name && !client.is_disabled())
+                .find(|client| client.id == name && !client.is_disabled()
+                    && client.expires_at > crate::http::unix_seconds())
                 .map(|client| Owner {
                     id: &client.id,
                     workspace: &client.root,
@@ -693,6 +717,15 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "handoff") {
         return handoff::cli(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "review") {
+        return review::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "worker") {
+        return workers::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "abandon-continuation") {
+        return runner::abandon_cli(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "run" || arg == "retry")
@@ -711,6 +744,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         .ok_or(USAGE)?;
     let (mut config, mut client, mut positionals) = (None, None, Vec::new());
     let (mut criteria, mut request_id) = (Vec::new(), None);
+    let mut require_review = false;
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
         match arg.to_str().ok_or(USAGE)? {
@@ -723,6 +757,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
             "--criterion" if tool == Tool::GoalCreate => criteria.push(json!({
                 "description":rest.next().and_then(|arg| arg.to_str()).ok_or(USAGE)?
             })),
+            "--require-review" if tool == Tool::GoalCreate && !require_review => require_review = true,
             "--request-id" if tool == Tool::GoalCreate && request_id.is_none() => {
                 request_id = Some(rest.next().and_then(|arg| arg.to_str()).ok_or(USAGE)?);
             }
@@ -758,7 +793,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
                 Sha256::digest(json!([description, criteria]).to_string().as_bytes())
             );
             json!({"description":description,"request_id":request_id.unwrap_or(&digest),
-                "acceptance_criteria":criteria})
+                "acceptance_criteria":criteria,"require_review":require_review})
         }
         (Tool::GoalList, []) => json!({}),
         (Tool::GoalList, [cursor]) => json!({"cursor":cursor}),

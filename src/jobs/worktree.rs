@@ -96,6 +96,24 @@ pub(super) fn repository(cwd: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Local operator evidence snapshot. Refuse a dirty tree, including untracked
+/// files and submodule changes; do not change the index or checkout.
+pub(crate) fn review_snapshot(root: &Path) -> io::Result<(String, String)> {
+    if repository(root)? != root {
+        return Err(invalid());
+    }
+    if !git(root, &["--no-optional-locks".as_ref(), "status".as_ref(),
+        "--porcelain=v1".as_ref(), "--untracked-files=all".as_ref(),
+        "--ignore-submodules=none".as_ref()], true)?.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "Review requires a clean Git worktree"));
+    }
+    let bytes = git(root, &["rev-parse".as_ref(), "--verify".as_ref(), "HEAD".as_ref()], true)?;
+    let commit = std::str::from_utf8(&bytes).map_err(|_| invalid())?.trim().to_owned();
+    let bytes = git(root, &["rev-parse".as_ref(), "--verify".as_ref(), "HEAD^{tree}".as_ref()], true)?;
+    let tree = std::str::from_utf8(&bytes).map_err(|_| invalid())?.trim().to_owned();
+    Ok((commit, tree))
+}
+
 fn base() -> io::Result<PathBuf> {
     let path = PathBuf::from(format!(
         "/tmp/veyl-worktrees-{}",

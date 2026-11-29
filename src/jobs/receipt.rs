@@ -41,6 +41,12 @@ pub(super) struct Receipt {
     pub cwd: std::path::PathBuf,
     pub timeout_seconds: u64,
     pub max_output_bytes: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_tail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<super::logs::TailReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<super::logs::TailReceipt>,
     #[serde(default = "super::config::default_cpu")]
     pub cpu_percent: u64,
     #[serde(default = "super::config::default_memory")]
@@ -54,6 +60,10 @@ pub(super) struct Receipt {
     pub launch_nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_pending: bool,
     pub runner: Option<Identity>,
     pub child: Option<Identity>,
     pub cancel_requested: bool,
@@ -65,6 +75,10 @@ pub(super) struct Receipt {
     pub stdout_bytes: usize,
     #[serde(default)]
     pub stderr_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_sha256: Option<String>,
     pub resource_ceilings_enforced: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub yolo: bool,
@@ -79,6 +93,11 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    pub(super) fn goal_binding_matches(&self, expected: &str) -> bool {
+        self.goal_binding.as_deref() == Some(expected)
+            && goal_binding(self.native_authority.as_ref(), self.timeout_seconds,
+                self.cpu_percent, self.memory_bytes, self.max_output_bytes) == expected
+    }
     pub fn status(&self) -> Value {
         let mut status = json!({
             "job_id": self.job_id,
@@ -97,6 +116,9 @@ impl Receipt {
             "resource_ceilings": super::resources::status(self.resource_ceilings_enforced, self.cpu_percent, self.memory_bytes)
         });
         if self.full { status["execution_mode"] = json!("yolo"); }
+        if self.head_tail {
+            status["head_tail"] = json!(true);
+        }
         status["ephemeral_worktree"] = json!(self.ephemeral_worktree);
         if self.ephemeral_worktree {
             status["worktree_cleaned"] = json!(self.worktree_cleaned);
@@ -123,4 +145,14 @@ impl Receipt {
         }
         status
     }
+}
+
+pub(super) fn goal_binding(
+    authority: Option<&super::session::NativeAuthority>, timeout: u64,
+    cpu: u64, memory: u64, output: usize,
+) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(json!([
+        "veyl-goal-receipt-v1", authority, timeout, cpu, memory, output
+    ]).to_string().as_bytes()))
 }

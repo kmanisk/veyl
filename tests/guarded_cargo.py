@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """On-demand, cooperative disk guard for Veyl development builds (Linux)."""
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,23 @@ GIB = 1024 ** 3
 STOP_FREE = 15 * GIB
 INTERVAL = 0.5
 COMMANDS = {"build", "test", "check", "clippy"}
+
+
+def source_fingerprint(root=None):
+    root = (root or Path.cwd()).resolve()
+    # Include canonical worktree identity, build inputs and source contents,
+    # not mtimes: Cargo's shared depfiles can refer to another worktree.
+    digest = hashlib.sha256(os.fsencode(root) + b"\0")
+    files = [root / name for name in ("Cargo.toml", "Cargo.lock", "build.rs")]
+    for directory in ("src", "assets", "tests", "examples", ".cargo"):
+        files.extend(p for p in (root / directory).rglob("*") if p.is_file()
+                     and "__pycache__" not in p.parts)
+    for path in sorted(set(files)):
+        if path.is_file():
+            digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def free_bytes(paths):
@@ -86,6 +104,7 @@ def main(args, executor=None):
         except BlockingIOError:
             print("Another guarded Veyl build owns the lock.", file=sys.stderr)
             return 75
+        env["VEYL_GUARDED_SOURCE"] = source_fingerprint()
         # Preserve cargo's argument separator and force serial compilation.
         cmd = ["cargo", args[0], "--offline", "--locked", "-j", "1", *args[1:]]
         # Keep linker scratch on the monitored disk, not the small /tmp tmpfs.
