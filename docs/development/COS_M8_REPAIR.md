@@ -35,3 +35,15 @@ The fallback guardian acknowledges the inherited listener before route activatio
 Release of the listener requires a current Serve snapshot that confirms no forwarding reference to its port. Cleanup changes only the exact owned routes under CAS. A foreign handler referring to the same port keeps it pinned without changing the foreign route. The guard stays dormant while the gateway owns its active ingress lease. It cannot pin a port across host reboot or a simultaneous kill of the owner and witness. Existing receipt-based recovery and operator review remain required for those events.
 
 The guarded ordinary build and all 16 shared OAuth cases passed. The expanded outage case observed repeated exact 503 replies, pinned port, restart refusal, no route writes during unavailable/flapping LocalAPI, unchanged foreign and root handlers, delayed release while the foreign route still pointed to the backend, and both audit phases. Raw output is retained in `../remediation-evidence/guardian-outage-final.log`.
+
+## State-5 journal recovery drill
+
+The disposable updater integration injects SIGKILL at 14 named points across staging, replacement of the primary and both aliases, automatic and manual rollback, compatible forward recovery and final cleanup. Each retry verifies the installed hash, alias targets, unchanged policy and goal bytes and removal of the active journal. Real released 0.9.2-beta state was used to verify forward upgrade with an ordinary goal. An injected replacement error restored the released ELF before the format floor was raised. After raising the floor, manual rollback to the released backup and forward recovery with the old release were refused before changing the fixture fingerprint. A compatible state-5 executable then recovered successfully. The first refusal test expected the general policy-change message and received the more specific reader rejection. The corrected exact diagnostic assertion passed.
+
+Recovery procedure tested in disposable state:
+
+1. Stop the affected service through its owned lifecycle and wait for active or uncertain jobs to resolve. Preserve the whole quiesced state and private updater backups, including the journal and format marker.
+2. Verify the bundle and exact compatible state-5 ELF. Use that executable for `veyl update --recover-forward /absolute/verified-bundle` on a replacement journal. For a staging-only journal, `veyl update --recover` clears the abandoned staging without replacing a binary. An older compatible backup may be restored only if the current updater approves its state reader.
+3. Verify that the journal has cleared and that policy, OAuth, goal, job and receipt state remain readable before accepting traffic. An incompatible older reader requires a complete operator-reviewed pre-upgrade restore at matching paths and quiescence. The destructive full restore was not exercised. Keep all new state backed up and never remove the state-5 marker to force a downgrade.
+
+Raw logs are `../remediation-evidence/update-journal.log` and `update-floor-rerun.log`. The packet and managed restart checks are separate from updater fault injection.

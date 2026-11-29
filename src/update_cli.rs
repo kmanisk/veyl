@@ -908,6 +908,24 @@ fn write_journal(fd: &OwnedFd, j: &Journal) -> Result<(), String> {
         .map_err(|_| "Cannot publish update journal")?;
     at::fsync(fd).map_err(|_| "Cannot sync update journal".into())
 }
+// Integration-only fault boundaries. Never consult a fault knob in a release.
+fn update_boundary(_phase: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("VEYL_TEST_UPDATE_CRASH").as_deref() == Ok(_phase) {
+        let _ = rustix::process::kill_process(
+            rustix::process::getpid(), rustix::process::Signal::KILL,
+        );
+    }
+}
+
+fn injected_replace_failure() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("VEYL_TEST_UPDATE_REPLACE_FAILURE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return true;
+    }
+    false
+}
+
 fn clear_journal(fd: &OwnedFd) -> Result<(), String> {
     at::unlinkat(fd, "active.json", AtFlags::empty())
         .map_err(|_| "Cannot remove update journal")?;
@@ -1153,6 +1171,7 @@ fn recover(home: &Path) -> Result<(), String> {
     verify_update_service_kind(home, config.as_deref(), &j)?;
     j.phase = "rolling_back".into();
     write_journal(&fd, &j)?;
+    update_boundary("manual_rolling_back");
     if j.service_active {
         crate::service_cli::update_stop(home, config.as_deref(), j.service_executable.as_deref().ok_or("Missing service executable")?)?;
     }
@@ -1188,6 +1207,7 @@ fn recover(home: &Path) -> Result<(), String> {
                 }
             }
             at::fsync(&dest_fd).map_err(|_| "Cannot sync restored directory")?;
+            update_boundary("manual_restored_file");
         }
     }
     clean_staging(&j, &root, false)?;
@@ -1199,6 +1219,7 @@ fn recover(home: &Path) -> Result<(), String> {
                 .ok_or("Missing service executable")?,
         )?;
     }
+    update_boundary("manual_before_clear");
     clear_journal(&fd)?;
     println!("Recovered interrupted update ({}).", j.nonce);
     Ok(())
@@ -1264,6 +1285,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     record(mcp_gateway::security::audit::AuditPhase::Intent)?;
     journal.phase = "replacing".into();
     write_journal(&fd, &journal)?;
+    update_boundary("forward_replacing");
     if journal.service_active {
         crate::service_cli::update_stop(home, config.as_deref(), journal.service_executable.as_deref().ok_or("Missing service executable")?)?;
     }
@@ -1276,6 +1298,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
             let name = std::ffi::OsStr::new(name);
             at::renameat(&*stage.directory, name, &dest, name)
                 .map_err(|_| "Cannot install forward recovery executable")?;
+            update_boundary("forward_published_file");
         }
         at::fsync(&dest).map_err(|_| "Cannot sync recovered executable directory")?;
     }
@@ -1287,6 +1310,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     persist_floor(&root, supports_format(&journal.dirs[0].join("veyl"), "--persistent-format", PERSISTENT_FORMAT))?;
     record(mcp_gateway::security::audit::AuditPhase::Success)?;
     clean_staging(&journal, &root, false)?;
+    update_boundary("forward_before_clear");
     clear_journal(&fd)?;
     println!("Forward recovery completed ({}).", journal.nonce);
     Ok(())
@@ -1359,6 +1383,7 @@ fn install(
         legacy_audit: None,
     };
     write_journal(&root_fd, &journal)?;
+    update_boundary("staging");
     struct StagingJournalGuard<'a> {
         fd: &'a OwnedFd,
         clear_on_drop: bool,
@@ -1517,6 +1542,7 @@ fn install(
     journal.service_active = restart.is_some();
     journal.service_executable = restart.cloned();
     write_journal(&root_fd, &journal)?;
+    update_boundary("replacing");
     staging_guard.clear_on_drop = false;
     backup.retain = true;
     if let Some(exe) = restart {
@@ -1527,6 +1553,12 @@ fn install(
     let result = (|| {
         for change in &mut changes {
             change.replace()?;
+            if let Some(name) = change.dest.file_name().and_then(|name| name.to_str()) {
+                update_boundary(name);
+            }
+            if injected_replace_failure() {
+                return Err("Injected replacement failure".into());
+            }
         }
         Ok::<_, String>(())
     })();
@@ -1541,6 +1573,7 @@ fn install(
     if let Err(error) = result {
         journal.phase = "rolling_back".into();
         write_journal(&root_fd, &journal)?;
+        update_boundary("automatic_rolling_back");
         let rollback_policy = config
             .as_ref()
             .map(|p| crate::http::operator::PolicyFile::lock(p, true))
@@ -1577,12 +1610,14 @@ fn install(
             crate::service_cli::update_start(home, config.as_deref(), exe)
                 .map_err(|e| format!("{error}; restored binaries but restart failed: {e}"))?;
         }
+        update_boundary("automatic_before_clear");
         clear_journal(&root_fd)?;
         return Err(format!("{error}; previous binaries restored"));
     }
     if staged_modern {
         persist_floor(&rollback_root, staged_orchestration)?;
     }
+    update_boundary("installed_before_clear");
     clear_journal(&root_fd)?;
     println!(
         "Veyl {version} installed. Reopen existing TUI instances. Permissions and configuration unchanged."
