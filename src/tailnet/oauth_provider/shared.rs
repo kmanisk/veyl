@@ -3,22 +3,28 @@
 //! socket-pinning guardian disables active Tailscale proxy routes before the
 //! bound local port can ever be released on crash or SIGKILL.
 use super::{API, SOCKET, entries, local_request, state_object};
-use hyper::Method;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{Method, Response, StatusCode, header, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use mcp_gateway::{
     core::session::random_id,
     platform::private_store::Store,
-    security::linux_fs::open_operator_dir,
+    security::{
+        audit::{AuditPhase, AuditSink},
+        linux_fs::open_operator_dir,
+    },
 };
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self, FileType, Mode};
 use rustix::io::fcntl_dupfd_cloexec;
 use serde_json::{Value, json};
 use std::{
+    convert::Infallible,
     ffi::OsString,
-    fs::File,
     io::{Read, Write},
     net::SocketAddrV4,
-    os::unix::process::CommandExt,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -141,6 +147,31 @@ fn patch_state(
     Ok(state)
 }
 
+// Retire the listener only after the full Serve snapshot proves that no
+// handler (including a foreign route that we must leave intact) can reuse it.
+fn references_backend(value: &Value, port: u16) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let points_to_port = value.as_str().is_some_and(|address| {
+                address
+                    .parse::<hyper::Uri>()
+                    .ok()
+                    .and_then(|uri| uri.port_u16())
+                    == Some(port)
+                    || address
+                        .split('/')
+                        .next()
+                        .and_then(|host| host.rsplit_once(':'))
+                        .is_some_and(|(_, p)| p.parse::<u16>() == Ok(port))
+            });
+            (matches!(key.as_str(), "Proxy" | "TCPForward") && points_to_port)
+                || references_backend(value, port)
+        }),
+        Value::Array(entries) => entries.iter().any(|value| references_backend(value, port)),
+        _ => false,
+    }
+}
+
 async fn apply_cas(
     socket: &Path,
     host: &str,
@@ -156,28 +187,16 @@ async fn apply_cas(
         if etag.is_empty() || etag == "*" {
             return Err("Conditional Serve version unavailable".into());
         }
-        if !enabled && allow_absent_on_disable {
-            let authority = format!("{host}:443");
-            let handlers = &state["Web"][&authority]["Handlers"];
-            let backend = format!("http://{target}");
-            let forwards_to_target = |handler: &Value| {
-                handler["Proxy"].as_str().is_some_and(|proxy| {
-                    proxy.strip_prefix(&backend).is_some_and(|suffix| {
-                        suffix.is_empty() || suffix.starts_with('/')
-                    })
-                })
-            };
-            // A foreign handler can prevent activation without ever pointing
-            // at this listener. Do not keep a port pinned for that handler.
-            if handlers.is_null()
-                || handlers.is_object() && !PATHS.iter().any(|path| forwards_to_target(&handlers[*path]))
-            {
-                return Ok(false);
-            }
+        if !enabled && allow_absent_on_disable && !references_backend(&state, target.port()) {
+            return Ok(false);
         }
         let next = patch_state(state.clone(), host, target, marker, enabled)?;
         if next == state {
-            return Ok(false);
+            return if !enabled && references_backend(&state, target.port()) {
+                Err("Another Serve route still refers to this listener".into())
+            } else {
+                Ok(false)
+            };
         }
         match local_request(
             socket,
@@ -191,6 +210,9 @@ async fn apply_cas(
             Ok(_) => {
                 let (actual, _) = local_request(socket, Method::GET, API, None, vec![]).await?;
                 if patch_state(actual.clone(), host, target, marker, enabled)? == actual {
+                    if !enabled && references_backend(&actual, target.port()) {
+                        return Err("Another Serve route still refers to this listener".into());
+                    }
                     return Ok(true);
                 }
                 last_err = "Shared OAuth route update could not be verified".into();
@@ -263,37 +285,44 @@ fn spawn_guard(
     host: &str,
     target: SocketAddrV4,
     marker: &str,
-) -> Result<(Child, File), String> {
+    config: &Path,
+) -> Result<(Child, UnixStream), String> {
     let exe = std::env::current_exe().map_err(|_| "Gateway executable unavailable")?;
     let dup_fd =
         fcntl_dupfd_cloexec(listener.as_fd(), 3).map_err(|_| "Cannot pin shared listener FD")?;
+    let (mut control, peer) =
+        UnixStream::pair().map_err(|_| "Cannot create guardian control socket")?;
+    control
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|_| "Cannot set guardian readiness deadline")?;
     let mut cmd = Command::new(exe);
     cmd.arg("--shared-route-guard")
         .arg(socket)
         .arg(host)
         .arg(target.to_string())
         .arg(marker)
-        .stdin(Stdio::piped())
+        .arg(config)
+        .stdin(Stdio::from(OwnedFd::from(peer)))
         .stdout(Stdio::from(dup_fd))
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|_| "Cannot spawn shared OAuth route guardian")?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or("Shared OAuth route guardian pipe unavailable")?;
-    let raw = OwnedFd::from(stdin);
-    let file = File::from(raw);
-    Ok((child, file))
+    let mut ready = [0];
+    if control.read_exact(&mut ready).is_err() || ready != [b'R'] {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Shared OAuth route guardian did not become ready".into());
+    }
+    Ok((child, control))
 }
 
 /// Isolated crash-recovery guardian: holds the bound TCP listener socket (via
 /// inherited FD 1) open until its Tailscale routes stop forwarding. This pins
 /// the port across a gateway crash while the host and guardian remain up.
 pub(crate) fn guard_main(args: &[OsString]) -> Result<(), String> {
-    if args.len() != 4 {
+    if args.len() != 5 {
         return Err("Invalid shared route guardian arguments".into());
     }
     let listener_fd = std::io::stdout();
@@ -318,54 +347,140 @@ pub(crate) fn guard_main(args: &[OsString]) -> Result<(), String> {
         .ok_or("Invalid guardian marker")?
         .to_owned();
 
-    let mut signal = [0; 3];
-    if std::io::stdin().read_exact(&mut signal).is_ok() && &signal == b"OK\n" {
-        return Ok(());
+    let config = PathBuf::from(&args[4]);
+    let settings = crate::http::admission::parse_clients(
+        &config,
+        &crate::http::admission::read_config(&config)?,
+    )?;
+    let audit_path = settings
+        .audit_log
+        .ok_or("Shared OAuth guardian audit unavailable")?;
+    let listener = std::net::TcpListener::from(
+        fcntl_dupfd_cloexec(listener_fd, 3).map_err(|_| "Cannot retain guarded listener")?,
+    );
+    if listener.local_addr().ok() != Some(target.into()) {
+        return Err("Guardian listener differs from the owned backend".into());
     }
-
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| "Cannot configure guarded listener")?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Guardian runtime unavailable")?;
-    rt.block_on(async {
+    let listener = {
+        let _runtime = rt.enter();
+        TcpListener::from_std(listener).map_err(|_| "Cannot monitor guarded listener")?
+    };
+    let mut control = UnixStream::from(
+        fcntl_dupfd_cloexec(std::io::stdin(), 3).map_err(|_| "Missing guardian control socket")?,
+    );
+    control
+        .write_all(b"R")
+        .map_err(|_| "Guardian readiness delivery failed")?;
+    let mut signal = [0; 3];
+    if control.read_exact(&mut signal).is_ok() && &signal == b"OK\n" {
+        return Ok(());
+    }
+
+    rt.block_on(async move {
+        let record = move |phase| {
+            let path = audit_path.clone();
+            tokio::task::spawn_blocking(move || {
+                AuditSink::open_with_limits(&path, settings.audit_limits).and_then(|sink| {
+                    sink.record_runtime_mode(
+                        "local_operator",
+                        "shared_oauth_guard",
+                        "standard",
+                        phase,
+                        crate::http::unix_seconds(),
+                    )
+                })
+            })
+        };
+        let entered = record(AuditPhase::Intent);
+        let denial = tokio::spawn(deny_connections(listener));
         let mut delay = Duration::from_millis(100);
         loop {
             if apply_cas(&socket, &host, target, &marker, false, true)
                 .await
                 .is_ok()
             {
-                return Ok(());
+                break;
             }
-            // The LocalAPI may restart while the persisted proxy is still active.
-            // Keep the listener pinned until we can prove it is safe to close.
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(5));
         }
+        let entry_result = entered.await;
+        let exit_result = record(AuditPhase::Success).await;
+        denial.abort();
+        if !matches!(entry_result, Ok(Ok(()))) || !matches!(exit_result, Ok(Ok(()))) {
+            return Err("Guardian transition audit unavailable".into());
+        }
+        Ok(())
     })
 }
 
-pub(super) fn health(config: &Path, runtime: &Value) -> Result<Value,String> {
+async fn deny_connections(listener: TcpListener) {
+    let mut denied = tokio::task::JoinSet::new();
+    loop {
+        while denied.try_join_next().is_some() {}
+        if denied.len() == 8 {
+            let _ = denied.join_next().await;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        denied.spawn(async move {
+            let service = service_fn(|_| async {
+                let mut response = Response::new(Full::new(Bytes::from_static(
+                    b"Veyl shared ingress unavailable\n",
+                )));
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                Ok::<_, Infallible>(response)
+            });
+            let mut builder = http1::Builder::new();
+            builder.keep_alive(false).max_buf_size(8192).max_headers(32);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                builder.serve_connection(TokioIo::new(stream), service),
+            )
+            .await;
+        });
+    }
+}
+
+pub(super) fn health(config: &Path, runtime: &Value) -> Result<Value, String> {
     let parent = config.parent().ok_or("Missing policy parent")?;
     let path = parent.join(ROUTE_DIR);
     let receipt = Store::open_readonly(&path)?.read()?;
-    let (host, target, marker, saved_socket) = parse_receipt(&receipt,None)?;
+    let (host, target, marker, saved_socket) = parse_receipt(&receipt, None)?;
     let url = format!("https://{host}/veyl-oauth/mcp");
     if runtime["public_mcp_url"] != url || runtime["mcp_listen"] != target.to_string() {
         return Err("Shared route receipt differs from running gateway".into());
     }
-    let socket = saved_socket.unwrap_or_else(||PathBuf::from(SOCKET));
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let socket = saved_socket.unwrap_or_else(|| PathBuf::from(SOCKET));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|_| "LocalAPI runtime unavailable")?;
-    let (state,_) = rt.block_on(local_request(&socket,Method::GET,API,None,vec![]))?;
+    let (state, _) = rt.block_on(local_request(&socket, Method::GET, API, None, vec![]))?;
     let state = state_object(state)?;
-    validate(&state,&host)?;
+    validate(&state, &host)?;
     let authority = format!("{host}:443");
     let handlers = &state["Web"][&authority]["Handlers"];
-    let expected = routes_for(target,&marker,true);
-    let enabled = PATHS.iter().all(|p| handlers[*p]==expected[*p]);
-    Ok(json!({"state":if enabled {"active"}else{"unavailable-or-colliding"},
+    let expected = routes_for(target, &marker, true);
+    let enabled = PATHS.iter().all(|p| handlers[*p] == expected[*p]);
+    Ok(
+        json!({"state":if enabled {"active"}else{"unavailable-or-colliding"},
         "mcp":url,"public":enabled,"provider":"tailscale","route":"shared-oauth",
-        "dashboard":runtime["admin_listen"].as_str().map(|a|format!("http://{a}/dashboard"))}))
+        "dashboard":runtime["admin_listen"].as_str().map(|a|format!("http://{a}/dashboard"))}),
+    )
 }
 
 /// Recover or disable any active shared Serve Proxy routes recorded in the
@@ -414,10 +529,10 @@ pub(crate) fn recover_if_owned(
 /// Migration may leave only the exact owned non-forwarding tombstones (or
 /// no shared OAuth handlers). A foreign, partially changed or unowned route
 /// is not authorization to proceed with an issuer cutover.
-pub(super) fn retire_for_migration(
-    config: &Path, socket: &Path, host: &str,
-) -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+pub(super) fn retire_for_migration(config: &Path, socket: &Path, host: &str) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|_| "LocalAPI runtime unavailable")?;
     let (state, _) = rt.block_on(local_request(socket, Method::GET, API, None, vec![]))?;
     let state = state_object(state)?;
@@ -427,7 +542,10 @@ pub(super) fn retire_for_migration(
     if PATHS.iter().all(|p| handlers.get(*p).is_none()) {
         return Ok(());
     }
-    let path = config.parent().ok_or("Invalid configuration path")?.join(ROUTE_DIR);
+    let path = config
+        .parent()
+        .ok_or("Invalid configuration path")?
+        .join(ROUTE_DIR);
     let receipt = Store::open_readonly(&path)?.read()?;
     let (saved_host, target, marker, _) = parse_receipt(&receipt, Some(socket))?;
     if saved_host != host {
@@ -457,7 +575,7 @@ pub(super) struct SharedLease {
     target: SocketAddrV4,
     marker: String,
     _receipt: Store,
-    guard: Option<(Child, File)>,
+    guard: Option<(Child, UnixStream)>,
 }
 
 impl Drop for SharedLease {
@@ -519,9 +637,11 @@ impl SharedLease {
         };
         let (saved_host, saved_target, marker, _) = parse_receipt(&receipt, None)?;
         if saved_host != host || saved_target != target {
-            return Err("Shared OAuth requires the original fixed local listener and receipt".into());
+            return Err(
+                "Shared OAuth requires the original fixed local listener and receipt".into(),
+            );
         }
-        let guard = spawn_guard(listener, socket, host, target, &marker)?;
+        let guard = spawn_guard(listener, socket, host, target, &marker, config)?;
         let mut lease = Self {
             socket: socket.to_owned(),
             host: host.into(),
@@ -530,7 +650,16 @@ impl SharedLease {
             _receipt: store,
             guard: Some(guard),
         };
-        if let Err(err) = apply_cas(&lease.socket, &lease.host, lease.target, &lease.marker, true, false).await {
+        if let Err(err) = apply_cas(
+            &lease.socket,
+            &lease.host,
+            lease.target,
+            &lease.marker,
+            true,
+            false,
+        )
+        .await
+        {
             lease.stop_guard(false);
             return Err(err);
         }

@@ -27,3 +27,11 @@ External historical locked matrix and wrapper belong to independent acceptance o
 - `mx2gc5tl-efnc6x` exit 0: 4/4 OAuth discovery and diagnostics checks, 4/4 simulated managed-tailnet checks. Real authenticated managed boot and blocked-stderr stress not tested.
 - `mx2ghghg-j8n7nu` exit 0: 10 supplemental pins verified; production Veyl PID 46817, BridgeDev PID 1020, both active, restart counts zero.
 - Local PASS for the focused repairs; independent matrix and promotion remain blocked as above. No modification to the 28 original or 10 supplemental independent locked tests.
+
+## Shared route outage quarantine
+
+The fallback guardian acknowledges the inherited listener before route activation. On gateway loss or an unconfirmed shutdown, it owns the existing listener and returns a fixed 503 with no store, credentials, or upstream handler. At most eight short-lived HTTP responders are admitted. The guardian backs off from 100 ms to 5 s between cleanup attempts and writes entry and verified-retirement events to the private audit ledger. LocalAPI request timeout also cancels its connection driver. Normal managed dedicated ingress does not create this guardian.
+
+Release of the listener requires a current Serve snapshot that confirms no forwarding reference to its port. Cleanup changes only the exact owned routes under CAS. A foreign handler referring to the same port keeps it pinned without changing the foreign route. The guard stays dormant while the gateway owns its active ingress lease. It cannot pin a port across host reboot or a simultaneous kill of the owner and witness. Existing receipt-based recovery and operator review remain required for those events.
+
+The guarded ordinary build and all 16 shared OAuth cases passed. The expanded outage case observed repeated exact 503 replies, pinned port, restart refusal, no route writes during unavailable/flapping LocalAPI, unchanged foreign and root handlers, delayed release while the foreign route still pointed to the backend, and both audit phases. Raw output is retained in `../remediation-evidence/guardian-outage-final.log`.

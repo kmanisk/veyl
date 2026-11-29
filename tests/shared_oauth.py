@@ -493,23 +493,72 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
             "--funnel-socket", str(sock), "--listen", listen, "--no-ui",
         )
         self.assert_routes_active(fk, listen)
+        audit_path = json.loads((self.home / ".local/state/veyl/clients.json").read_text())["audit_log"]
+        root_handler = fk.snapshot()["Web"][u.funnel.HOST + ":443"]["Handlers"]["/"]
+        posts_before = fk.posts
+
+        def deny(path="/mcp"):
+            conn = http.client.HTTPConnection(listen, timeout=2)
+            try:
+                conn.request("GET", path, headers={"Authorization": "Bearer synthetic"})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 503)
+                self.assertEqual(res.getheader("Cache-Control"), "no-store")
+                self.assertEqual(res.read(), b"Veyl shared ingress unavailable\n")
+            finally:
+                conn.close()
+
         fk.serve_config_unavailable = True
+        foreign = "/fixture-unrelated"
         try:
             p.kill()
             self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
-            for _ in range(8):
+            for _ in range(16):
+                deny("/veyl-oauth/mcp?redacted-fixture")
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                     with self.assertRaises(OSError) as error:
                         probe.bind(("127.0.0.1", port))
                     self.assertEqual(error.exception.errno, errno.EADDRINUSE)
-                time.sleep(0.05)
+                time.sleep(.15)
             self.assert_routes_active(fk, listen)
+            self.assertEqual(fk.posts, posts_before)
+            self.run_cli("serve", "--funnel-socket", str(sock), "--listen", listen, ok=False)
+            deny()
+            # The control API responds intermittently but provides no CAS token.
+            fk.no_etag = True
+            for _ in range(3):
+                fk.serve_config_unavailable = False
+                deny()
+                time.sleep(.2)
+                fk.serve_config_unavailable = True
+                deny()
+            self.assertEqual(fk.posts, posts_before)
+            with fk.lock:
+                handlers = fk.state["Web"][u.funnel.HOST + ":443"]["Handlers"]
+                handlers[foreign] = {"Proxy": f"http://localhost:{port}"}
+                fk.revision += 1
+            fk.no_etag = False
+            fk.serve_config_unavailable = False
+            deadline = time.monotonic() + 8
+            while fk.snapshot()["Web"][u.funnel.HOST + ":443"]["Handlers"][SHARED_PATHS[0]].get("Proxy"):
+                deny()
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            handlers = fk.snapshot()["Web"][u.funnel.HOST + ":443"]["Handlers"]
+            self.assertEqual(handlers[foreign], {"Proxy": f"http://localhost:{port}"})
+            self.assertEqual(handlers["/"], root_handler)
+            deny()
         finally:
+            with fk.lock:
+                fk.state["Web"][u.funnel.HOST + ":443"]["Handlers"].pop(foreign, None)
+                fk.revision += 1
+            fk.no_etag = False
             fk.serve_config_unavailable = False
 
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 8
         while True:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     probe.bind(("127.0.0.1", port))
                     break
@@ -517,6 +566,9 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
                     self.assertLess(time.monotonic(), deadline, fk.snapshot())
             time.sleep(0.05)
         self.assert_routes_disabled(fk)
+        phases = [e["phase"] for e in map(json.loads, pathlib.Path(audit_path).read_text().splitlines())
+                  if e.get("tool") == "shared_oauth_guard"]
+        self.assertEqual(phases[-2:], ["intent", "success"])
 
     def start_isolated_session_bg(self, *args):
         cmd = [str(self.BIN), *args]

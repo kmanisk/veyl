@@ -519,6 +519,14 @@ pub(crate) fn discover_hostname() -> Result<String, String> {
         .ok_or("Enable Tailscale MagicDNS first".into())
 }
 
+struct LocalApiDriver(tokio::task::JoinHandle<Result<(), hyper::Error>>);
+
+impl Drop for LocalApiDriver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn local_request(
     socket: &Path,
     method: Method,
@@ -530,7 +538,7 @@ async fn local_request(
         let socket = UnixStream::connect(socket).await.map_err(|_| "Cannot reach local tailscaled socket")?;
         let (mut sender, connection) = http1::Builder::new().max_buf_size(32_768).handshake(TokioIo::new(socket))
             .await.map_err(|_| "Tailscale LocalAPI handshake failed")?;
-        let task = tokio::spawn(connection);
+        let _driver = LocalApiDriver(tokio::spawn(connection));
         let result = async {
             let mut builder = Request::builder().method(method).uri(path)
                 .header(header::HOST, "local-tailscaled.sock").header(header::CONNECTION, "close");
@@ -550,7 +558,6 @@ async fn local_request(
             let value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).map_err(|_| "Invalid Tailscale JSON")? };
             Ok((value, etag))
         }.await;
-        task.abort();
         result
     }).await.map_err(|_| "Tailscale LocalAPI timed out")?.map_err(str::to_owned)
 }
