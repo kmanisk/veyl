@@ -13,6 +13,7 @@ import socket
 import subprocess
 import time
 import unittest
+from urllib.parse import urlencode
 
 import dedicated_issuer_migration as existing
 
@@ -328,13 +329,18 @@ class Managed(existing.DedicatedMigration):
                 time.sleep(.025)
 
     def test_sigkill_recovers_persisted_foreground(self):
+        self.run_cli("mode", "yolo", "--yes")
         self.fake_daemon(persist=True)
         keys = {"_current-profile": PROFILE, "profile-value": "AAEC/w==",
                 "_serve/unused": encoded_state(None), SERVE_KEY: "e30="}
         self.safe_preview(keys)
         self.run_cli("tailnet", "adopt-preview", "--yes")
         state = self.managed / "tailscaled.state"
-        p, mcp, _, _ = self.start_bg("up", "--managed-tailnet", "--listen", "127.0.0.1:0")
+        p, mcp, admin, _ = self.start_bg("up", "--managed-tailnet", "--root", str(self.workspace), "--listen", "127.0.0.1:0")
+        client, tokens = self.authorize(mcp, admin, MANAGED_HOST, "https://" + MANAGED_HOST, "yolo")
+        sid = self.connect(mcp, MANAGED_HOST, tokens["access_token"])
+        self.assertEqual(self.tool(mcp, MANAGED_HOST, tokens["access_token"], sid,
+                                  "read_file", {"path": "hello.txt"}), "workspace-hello")
         child = self.pid()
         active = json.loads(state.read_bytes())
         sessions = json.loads(base64.b64decode(active[SERVE_KEY]))["Foreground"]
@@ -356,9 +362,89 @@ class Managed(existing.DedicatedMigration):
         self.assertTrue(sessions.keys().isdisjoint(fresh))
         self.assertEqual(next(iter(fresh.values()))["Web"][f"{MANAGED_HOST}:443"],
                          {"Handlers": {"/": {"Proxy": f"http://{mcp}"}}})
+        rotated, original_refresh = self.refresh_access(mcp, MANAGED_HOST, client, tokens)
+        sid = self.connect(mcp, MANAGED_HOST, rotated)
+        self.assertEqual(self.tool(mcp, MANAGED_HOST, rotated, sid, "read_file", {"path": "hello.txt"}),
+                         "workspace-hello")
+        self.assert_refresh_replay_denied(mcp, MANAGED_HOST, original_refresh, rotated)
         self.run_cli("down")
         self.assertEqual(p.wait(timeout=8), 0)
         self.assertEqual(json.loads(state.read_bytes()), keys)
+
+    def refresh_access(self, mcp, authority, client, tokens):
+        form = urlencode({"grant_type": "refresh_token", "client_id": client,
+                          "refresh_token": tokens["refresh_token"],
+                          "resource": f"https://{authority}/mcp"})
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        status, _, body = self.proxy_request(mcp, authority, "POST", "/oauth/token", form, headers)
+        self.assertEqual(status, 200, "OAuth refresh failed")
+        result = json.loads(body)
+        self.assertTrue(result["access_token"] != tokens["access_token"])
+        self.assertTrue(result["refresh_token"] != tokens["refresh_token"])
+        return result["access_token"], form
+
+    def assert_refresh_replay_denied(self, mcp, authority, form, access):
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        self.assertEqual(self.proxy_request(mcp, authority, "POST", "/oauth/token", form, headers)[0], 400)
+        self.assertEqual(self.rpc(mcp, authority, access, "initialize")[0], 401)
+
+    def test_released_oauth_and_receipt_survive_state5_update(self):
+        candidate = self.BIN
+        released = Path(self.env["VEYL_MANAGED_OLD_BIN"]).resolve()
+        self.assertEqual(hashlib.sha256(released.read_bytes()).hexdigest(),
+                         "69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd")
+        self.BIN = released
+        self.run_cli("mode", "yolo", "--yes")
+        daemon, socket_path = self.start_fake_tailscale()
+        p, mcp, admin, _ = self.start_bg("up", "--tailscale", "--root", str(self.workspace),
+            "--public-port", "10000", "--funnel-socket", str(socket_path), "--listen", "127.0.0.1:0")
+        authority = SYSTEM_HOST + ":10000"
+        client, tokens = self.authorize(mcp, admin, authority, "https://" + authority, "yolo")
+        sid = self.connect(mcp, authority, tokens["access_token"])
+        args = (mcp, authority, tokens["access_token"], sid)
+        goal = json.loads(self.tool(*args, "goal_create", {
+            "description": "Release state fixture", "request_id": "release-state-goal",
+            "acceptance_criteria": [{"description": "Retain owner across update"}]}))
+        job = json.loads(self.tool(*args, "exec_command", {
+            "command": "printf upgrade-canary", "request_id": "upgrade-proof", "timeout_seconds": 5}))
+        self.assertEqual(job["exit_code"], 0, job)
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        policy = json.loads(self.config.read_bytes())
+        receipt = Path(policy["job_state_dir"]) / job["job_id"] / "receipt.json"
+        oauth = Path(policy["oauth"]["state_dir"]) / "oauth-state.json"
+        goals = self.root / ".clients.json.goals/goals.json"
+        preserved = [self.config, receipt, oauth, goals]
+        before = [p.read_bytes() for p in preserved]
+
+        installed = self.home / ".local/bin/veyl"
+        installed.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copy2(released, installed)
+        bundle = self.tmp / "bundle"
+        bundle.mkdir(mode=0o700)
+        shutil.copy2(candidate, bundle / "veyl")
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        (bundle / "SHA256SUMS").write_text(f"{digest}  veyl\n")
+        update = subprocess.run(["/usr/bin/bwrap", "--unshare-net", "--unshare-pid",
+            "--die-with-parent", "--ro-bind", "/", "/", "--bind", str(self.tmp), str(self.tmp),
+            "--tmpfs", "/run", "--proc", "/proc", "--dev", "/dev", "--",
+            str(bundle / "veyl"), "update", "--from-dir", str(bundle)],
+            env=dict(self.env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(self.tmp / "no-bus")),
+            capture_output=True, text=True, timeout=35)
+        self.assertEqual(update.returncode, 0, update.stderr)
+        self.assertEqual(hashlib.sha256(installed.read_bytes()).hexdigest(), digest)
+        self.assertEqual([p.read_bytes() for p in preserved], before)
+        self.BIN = installed
+        p, mcp, _, _ = self.start_bg("serve", "--funnel-socket", str(socket_path), "--listen", "127.0.0.1:0")
+        access, original_refresh = self.refresh_access(mcp, authority, client, tokens)
+        sid = self.connect(mcp, authority, access)
+        self.assertEqual(json.loads(self.tool(mcp, authority, access, sid, "goal_get", {"goal_id": goal["id"]})), goal)
+        self.assertEqual(json.loads(self.tool(mcp, authority, access, sid,
+                          "job_status", {"job_id": job["job_id"]}))["exit_code"], 0)
+        self.assert_refresh_replay_denied(mcp, authority, original_refresh, access)
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        self.assertEqual(daemon.snapshot(), daemon.initial)
 
     def test_owned_daemon_recovery_migration_and_safe_return(self):
         old_node, socket_path = self.start_fake_tailscale()
