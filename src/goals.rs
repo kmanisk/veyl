@@ -99,6 +99,8 @@ struct Goal {
     created_at: u64,
     updated_at: u64,
     completed_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff_from: Option<handoff::Origin>,
     #[serde(default, skip_serializing_if = "runner::Execution::is_empty")]
     execution: runner::Execution,
 }
@@ -191,6 +193,7 @@ impl Goal {
             || !self.workspace.is_absolute()
             || self.request_digest.len() != 64
             || self.revision == 0
+            || self.handoff_from.as_ref().is_some_and(|origin| !origin.valid(&self.id))
             || self.created_at > self.updated_at
             || self.state.terminal() != self.completed_at.is_some()
             || self
@@ -488,6 +491,7 @@ pub(crate) fn execute(
                     created_at: now,
                     updated_at: now,
                     completed_at: None,
+                    handoff_from: None,
                     execution: runner::Execution::default(),
                 },
             );
@@ -696,7 +700,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         return runner::cli(args);
     }
 
-    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
+    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(());

@@ -72,7 +72,27 @@ the stored snapshot, not the receiving model's identity. The command never
 changes the goal or grants access; `--expect` refuses a stale snapshot.
 Review user-authored context for sensitive information before sharing.
 A recipient must reread the current goal revision before a mutation.
-This is not yet an automatic provider-session rebind or a worker broker.
+The exported JSON (including its newline) is limited to 52,000 bytes.
+
+The M1b candidate additionally supports explicit local linked import:
+
+```sh
+umask 077
+veyl goal handoff SOURCE_ID --client dev > capsule.json
+veyl goal handoff import --client dev --confirm-import < capsule.json
+```
+
+Import checks the entire capsule against the current source record under the
+goal-store lock. It rejects a stale, modified, foreign, oversized, or truncated
+capsule. The source must be in the same currently enabled client/workspace
+and its controller must not have an active iteration. A new pending goal has
+`handoff_from` with the source ID, revision and digest. Repeating the identical
+import while the source is unchanged returns the same child (not a new goal).
+Prior evidence, completion flags, job links, checkpoints and execution budget
+are not inherited; the original goal remains available for context.
+This is local operator import, not a remote MCP grant, automatic provider-session
+rebind, or worker broker. User-authored context is not a secret scanner.
+Review it before sharing. See development/COS_CONTINUATION_CONTRACT.md.
 
 ## Run a goal from the terminal
 

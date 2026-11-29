@@ -2,6 +2,7 @@
 """Durable goals exercise real MCP permissions, restart, and operator routes."""
 
 import json
+import os
 import subprocess
 import time
 import unittest
@@ -121,6 +122,86 @@ class DurableGoals(unittest.TestCase):
         self.session = f.connect()
         self.assertEqual(export("--expect", latest["snapshot_sha256"]), latest)
         self.assertEqual(self.call("goal_get", {"goal_id": gid})["revision"], saved["revision"])
+
+    def test_handoff_import_is_linked_pending_and_idempotent(self):
+        f = self.f
+        original = self.call("goal_create", {
+            "request_id": "handoff-import-source",
+            "description": "Continue verified project context",
+            "acceptance_criteria": [{"description": "Review actual evidence", "evidence": "reported"}],
+            "roadmap": [{"id": "review", "description": "Review", "completed": True}]})
+        capsule = f.cli("goal", "handoff", original["id"], "--client", "primary")
+        def import_capsule(raw, *flags, ok=True):
+            result = subprocess.run(
+                [product.BIN, "goal", "handoff", "import", "--config", f.config, *flags],
+                input=raw, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return json.loads(result.stdout) if ok else result.stderr
+        flags = ("--client", "primary", "--confirm-import")
+        import_capsule(capsule, "--client", "primary", ok=False)
+        import_capsule(capsule, "--client", "secondary", "--confirm-import", ok=False)
+        import_capsule(capsule[:-8], *flags, ok=False)
+        import_capsule(" " * 53000, *flags, ok=False)
+        changed = json.loads(capsule)
+        changed["objective"] = "Tampered"
+        import_capsule(json.dumps(changed), *flags, ok=False)
+        duplicate = '{"objective":"shadowed",' + capsule.lstrip()[1:]
+        import_capsule(duplicate, *flags, ok=False)
+        changed = json.loads(capsule)
+        changed["unexpected"] = True
+        import_capsule(json.dumps(changed), *flags, ok=False)
+        self.assertEqual(self.call("goal_get", {"goal_id": original["id"]}), original)
+        imported = import_capsule(capsule, *flags)
+        self.assertNotEqual(imported["id"], original["id"])
+        self.assertEqual(imported["revision"], 1)
+        self.assertEqual(imported["state"], "pending")
+        self.assertEqual(imported["handoff_from"]["goal_id"], original["id"])
+        self.assertEqual(imported["handoff_from"]["revision"], original["revision"])
+        self.assertEqual(imported["handoff_from"]["snapshot_sha256"], json.loads(capsule)["snapshot_sha256"])
+        self.assertIsNone(imported["acceptance_criteria"][0]["evidence"])
+        self.assertFalse(imported["roadmap"][0]["completed"])
+        self.assertEqual(imported["jobs"], [])
+        self.assertEqual(imported["evidence"], [])
+        self.assertEqual(import_capsule(capsule, *flags), imported)
+        self.assertEqual(self.call("goal_get", {"goal_id": original["id"]}), original)
+        self.call("goal_get", {"goal_id": imported["id"]}, other=True, fail=True)
+        self.call("goal_complete", {"goal_id": imported["id"], "revision": 1}, fail=True)
+        f.stop(self.gateway)
+        self.gateway = f.start()
+        self.session = f.connect()
+        self.assertEqual(import_capsule(capsule, *flags), imported)
+        self.call("goal_update", {"goal_id": original["id"], "revision": original["revision"],
+                                  "progress": "Source advanced"})
+        import_capsule(capsule, *flags, ok=False)
+
+    @unittest.skipUnless(os.environ.get("VEYL_GOAL_CRASH_TEST") == "1",
+                         "requires a dedicated test-hooks build")
+    def test_handoff_import_crash_atomicity(self):
+        f = self.f
+        for stage, committed in (("staged", False), ("published", True)):
+            with self.subTest(stage=stage):
+                source = self.call("goal_create", {
+                    "request_id": "handoff-crash-" + stage,
+                    "description": "Preserve source during handoff crash",
+                    "acceptance_criteria": [{"description": "Verify atomicity"}]})
+                capsule = f.cli("goal", "handoff", source["id"], "--client", "primary")
+                args = [product.BIN, "goal", "handoff", "import", "--config", f.config,
+                        "--client", "primary", "--confirm-import"]
+                interrupted = subprocess.run(args, input=capsule, text=True, capture_output=True,
+                    timeout=5, env=dict(os.environ, VEYL_TEST_GOAL_CRASH=stage))
+                self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+                self.assertEqual(self.call("goal_get", {"goal_id": source["id"]}), source)
+                def children():
+                    return [g for g in self.call("goal_list", {})["goals"]
+                            if g["id"] != source["id"] and
+                            self.call("goal_get", {"goal_id": g["id"]}).get(
+                                "handoff_from", {}).get("goal_id") == source["id"]]
+                self.assertEqual(len(children()), int(committed))
+                recovered = subprocess.run(args, input=capsule, text=True, capture_output=True,
+                                           timeout=5, check=True)
+                self.assertEqual(len(children()), 1)
+                self.assertEqual(children()[0]["id"], json.loads(recovered.stdout)["id"])
+                self.assertEqual(self.call("goal_get", {"goal_id": source["id"]}), source)
 
     def test_corrupt_and_interrupted_storage(self):
         args = {"request_id": "corruption", "description": "Protect interrupted goal state",

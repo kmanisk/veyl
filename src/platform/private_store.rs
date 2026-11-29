@@ -231,6 +231,8 @@ impl Store {
             f.write_all(data.as_bytes())
                 .and_then(|_| f.sync_all())
                 .map_err(|_| "Stage sync failed")?;
+            #[cfg(feature = "test-hooks")]
+            self.goal_crash_hook("staged")?;
             if initial {
                 fs::linkat(&self.0, temp.as_str(), &self.0, self.1, AtFlags::empty())
                     .map_err(|_| "Registry already exists or publication failed")?;
@@ -241,11 +243,25 @@ impl Store {
                     .map_err(|_| "Registry replacement failed")?;
             }
             fs::fsync(&self.0).map_err(|_| "Registry publication uncertain")?;
+            #[cfg(feature = "test-hooks")]
+            self.goal_crash_hook("published")?;
             Ok(())
         })();
         if r.is_err() {
             let _ = fs::unlinkat(&self.0, temp.as_str(), AtFlags::empty());
         }
         r
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn goal_crash_hook(&self, stage: &str) -> Result<(), String> {
+        if self.1 == "goals.json"
+            && std::env::var("VEYL_TEST_GOAL_CRASH").as_deref() == Ok(stage)
+        {
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+                .map_err(|_| "Goal crash hook could not kill fixture process")?;
+            return Err("Goal crash hook unexpectedly returned".into());
+        }
+        Ok(())
     }
 }

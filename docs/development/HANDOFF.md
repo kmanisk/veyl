@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## CoS orchestration M1b — linked import, crash-tested candidate
+
+Local M1a checkpoint 23df9fc843616018819c627fa1677e1406efaa6e; M1b adds explicit same-owner linked import, strict unique JSON, atomic publication and non-inherited evidence/runner state. Exact optimized preview ../preview-m1b-strict/veyl, SHA-256 ee36efaac30f48787172c0dd5c5bc79464d70c363cc03b73d1061453603acbe9. BridgeDev 6/6 hook integration (two real crash positions), 5/5 release integration, 90/90 candidate hook unit, Clippy clean. Full exact-candidate normal Rust and locked matrix not yet verified; baseline namespace/cache limitations and benchmark in [acceptance receipt](COS_M1B_ACCEPTANCE.md). [M2–M8 contract](COS_CONTINUATION_CONTRACT.md), [broader Web control capability matrix](COS_CAPABILITY_MATRIX.md). No promotion or version change. Next M2 failure-injection tests and transactional state machine in a separate candidate.
+
 ## CoS orchestration M1a — provider-neutral context handoff
 
 Pinned CoS v2.1.57 (7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec); [source mapping and staged Rust architecture](COS_PORT_PLAN.md). The isolated candidate adds a read-only `veyl goal handoff ID [--expect SHA256]` command using existing ownership checks and durable goal data. Optimized preview `../preview/veyl`, SHA-256 `09f92f319e26ce9f44f3bd979120fff44fc6ea5c2cc24ab28eb96b21848ed5f2`. Fresh integration 4/4 (snapshot, stale digest, foreign/unknown client, checkpoint persistence, isolated restart; existing goal and job controls), strict digest unit test 1/1, Clippy zero warnings, locked pins 28/28. Production 0.9.2-beta and BridgeDev untouched. Rust Anything report and bounded REA evidence under ../evidence. Native MCP analyzer rejected calls; CLI fallback succeeded. Full CoS runtime and behavioral parity not claimed. Next: durable session and transactional continuation, then worker broker. No version bump or promotion.

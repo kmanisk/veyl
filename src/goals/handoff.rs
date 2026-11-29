@@ -4,14 +4,36 @@
 //! handoff.ts and continuation.ts. A handoff carries context, never authority.
 //! This is a read-only snapshot of the existing durable goal, not a second
 //! registry or a provider-session rebind.
-use super::{Goal, decode, is_id, resolve_config};
+use super::{Goal, Owner, State, Task, decode, is_id, resolve_config};
+use mcp_gateway::platform::private_store::Store;
+use mcp_gateway::security::audit::AuditSink;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::PathBuf;
 
 const SCHEMA: &str = "veyl-goal-handoff-v1";
-const USAGE: &str = "Usage: veyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]";
+const USAGE: &str = "Usage: veyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE";
+const MAX_WIRE_BYTES: usize = 52_000;
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Origin {
+    goal_id: String,
+    revision: u64,
+    snapshot_sha256: String,
+}
+
+impl Origin {
+    pub(super) fn valid(&self, child_id: &str) -> bool {
+        is_id(&self.goal_id)
+            && self.goal_id != child_id
+            && self.revision > 0
+            && valid_digest(&self.snapshot_sha256)
+    }
+}
 
 fn snapshot_digest(goal: &Goal) -> String {
     // Domain-separated canonical serialization of the validated stored
@@ -61,13 +83,16 @@ fn capsule(goal: &Goal, expected: Option<&str>) -> Result<Value, String> {
         "controller_stop_reason": goal.execution.stop_reason(),
         "context_only": true
     });
-    if context.to_string().len() > 52_000 {
+    if context.to_string().len() >= MAX_WIRE_BYTES {
         return Err("Handoff exceeds 52 KB; condense the goal context".into());
     }
     Ok(context)
 }
 
 pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
+    if args.first().is_some_and(|arg| arg == "import") {
+        return import_cli(&args[1..]);
+    }
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
@@ -113,10 +138,144 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     )?;
     let goal: Goal = decode(snapshot)?;
     let result = capsule(&goal, expected)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result).map_err(|_| "Cannot encode handoff")?
+    println!("{result}");
+    Ok(())
+}
+
+fn reset_tasks(tasks: &mut [Task]) {
+    for task in tasks {
+        task.completed = false;
+        reset_tasks(&mut task.subtasks);
+    }
+}
+
+// A local, explicit, same-owner import. Reconstruct only from the current
+// authenticated source record, never trust user-supplied capsule fields.
+fn import_cli(args: &[OsString]) -> Result<(), String> {
+    let (mut config, mut client, mut confirmed) = (None, None, false);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str() {
+            Some("--config") if config.is_none() => {
+                config = Some(PathBuf::from(rest.next().ok_or(USAGE)?));
+            }
+            Some("--client") if client.is_none() => {
+                client = Some(rest.next().and_then(|v| v.to_str()).ok_or(USAGE)?);
+            }
+            Some("--confirm-import") if !confirmed => confirmed = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let client = client.filter(|_| confirmed).ok_or(USAGE)?;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take((MAX_WIRE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cannot read handoff")?;
+    if bytes.len() > MAX_WIRE_BYTES {
+        return Err("Handoff exceeds wire size limit".into());
+    }
+    let submitted = crate::http::operator::parse_unique_json(&bytes)?;
+    let id = submitted["goal_id"]
+        .as_str()
+        .filter(|v| is_id(v))
+        .ok_or("Invalid source goal")?;
+    let expected = submitted["snapshot_sha256"]
+        .as_str()
+        .filter(|v| valid_digest(v))
+        .ok_or("Invalid handoff digest")?;
+    let config = resolve_config(config)?;
+    let policy = crate::http::operator::PolicyFile::lock(&config, false)?;
+    let settings = policy.snapshot()?;
+    crate::http::operator::verify_approvals(&settings)?;
+    let client = settings
+        .clients
+        .iter()
+        .find(|c| c.id == client && !c.is_disabled())
+        .ok_or("Enabled goal client unavailable")?;
+    let owner = Owner {
+        id: &client.id,
+        workspace: &client.root,
+    };
+    let audit = settings
+        .audit_log
+        .as_ref()
+        .ok_or("Goals require an audit ledger")?;
+    let sink = AuditSink::open_with_limits(audit, settings.audit_limits)
+        .map_err(|_| "Goal audit unavailable")?;
+    let store = Store::open_goals(&config)?;
+    let mut registry = super::load(&store)?;
+    let source = super::get(&registry, id, Some(&owner))?;
+    if capsule(source, Some(expected))? != submitted {
+        return Err("Handoff capsule does not match current source".into());
+    }
+    if source.execution.is_active() {
+        return Err("Source controller is active; reconcile it before importing".into());
+    }
+    let origin = Origin {
+        goal_id: source.id.clone(),
+        revision: source.revision,
+        snapshot_sha256: expected.to_owned(),
+    };
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(
+            json!([
+                "veyl-goal-handoff-import-v1",
+                owner.id,
+                owner.workspace,
+                origin
+            ])
+            .to_string()
+            .as_bytes()
+        )
     );
+    let child_id = digest[..32].to_owned();
+    if let Some(existing) = registry.goals.get(&child_id) {
+        if existing.owned_by(Some(&owner))
+            && existing.request_digest == digest
+            && existing.handoff_from.as_ref() == Some(&origin)
+        {
+            println!("{}", json!(existing));
+            return Ok(());
+        }
+        return Err("Handoff import ID collision".into());
+    }
+    if registry.goals.len() >= super::MAX_GOALS {
+        return Err("Goal storage is full".into());
+    }
+    let mut child: Goal = decode(json!(source))?;
+    let now = crate::http::unix_seconds();
+    child.id = child_id.clone();
+    child.request_digest = digest;
+    child.handoff_from = Some(origin);
+    child.state = State::Pending;
+    child.revision = 1;
+    child.created_at = now;
+    child.updated_at = now;
+    child.completed_at = None;
+    child.active_task = None;
+    child.jobs.clear();
+    child.evidence.clear();
+    child.checkpoints.clear();
+    child.execution = super::runner::Execution::default();
+    for criterion in &mut child.acceptance_criteria {
+        criterion.evidence = None;
+    }
+    reset_tasks(&mut child.roadmap);
+    registry.goals.insert(child_id.clone(), child);
+    let result = super::publish(&store, &registry, &child_id, &|id, phase| {
+        sink.record_runtime_mode(
+            "local_operator",
+            &format!("goal_handoff_import/{id}"),
+            "standard",
+            phase,
+            crate::http::unix_seconds(),
+        )
+        .is_ok()
+    })?;
+    println!("{result}");
     Ok(())
 }
 
