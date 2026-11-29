@@ -1,5 +1,13 @@
 # Gateway Milestone 1 — Working Handoff
 
+## M8 final remediation — local verification complete, promotion blocked
+
+Exact build source `2a1372eae5694c2d7f75d0cdf7cb6a509477d5aa` on `candidate/cos-orchestration-m8-repair`. Optimized ELF `4d173806aa20dce7e4590a58bad326f4c3bd7a74d05dab73bc32299c249aefc0` and hook ELF `1790a15feba09af931435f4f0ad78edbca18af23c2978c862fea123381977191` are under `../remediation-evidence/exact/` relative to the source root. The version remains 0.9.2-beta, with persistent reader floor `veyl-linux-state-5`.
+
+Guarded Rust 163/163 and warning-denied Clippy passed. Release integration has 260 passes and 13 explicit skips. Hook execution has 69 passes, including all 14 updater stop points and scoped snapshot crash and contention. Both provider workflows and the managed disposable restart passed. The strict independent wrapper exercised all original and supplemental inputs and remains red on 65 historical cases and one older reviewer contract. The 30-pair file-read gate is inconclusive because the p95 upper bound is +13.71%.
+
+Review [exact verification and exclusions](M8_FINAL_VERIFICATION.md), the [65-case table](M8_HISTORICAL_CASES.md) and [analyzer disposition](M8_ANALYZER_DISPOSITION.md). ChatGPT's independent reproduction, AGY disposition and pin registration, the filesystem and authenticated external gates, and operator approval remain open. Production and both audited artifacts were preserved.
+
 ## CoS M8 audit repair — isolated candidate (PARTIAL)
 
 Candidate `candidate/cos-orchestration-m8-repair`. State-5 reader floor prevents incompatible same-version replacement; scoped export runs in leased worker outside admission locks, with durable receipt before mkdir and cancellation recheck; opt-in diagnostics use bounded nonblocking enqueue. Exact optimized `../preview-final/veyl` SHA-256 `24f54dec27f5f99dfa02ca7aa6f18250e0f88da80a612e628052e91971cec906`. Original M8 downgrade negative control reproduced, repaired candidate passed. See [repair contract and evidence](COS_M8_REPAIR.md). Independent locked runtime, guardian outage protocol, historical wrapper repair, authenticated cold boot and fresh performance acceptance remain open. No production changes.
