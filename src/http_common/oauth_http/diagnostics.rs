@@ -12,27 +12,45 @@ use std::{
 };
 
 const LIMIT: usize = 128;
-// At most 128 transport records and 256 request records per diagnostics
-// instance. Best-effort diagnostics must never wait for a blocked stderr.
-const QUEUE_LIMIT: usize = LIMIT * 4;
+// The output queue is independently smaller than the event budget so a
+// stalled writer retains only a small fraction of one diagnostic burst.
+const QUEUE_LIMIT: usize = 64;
 static OUTPUT: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 fn output() -> Option<&'static SyncSender<String>> {
-    OUTPUT.get_or_init(|| {
-        let (send, receive) = sync_channel::<String>(QUEUE_LIMIT);
-        std::thread::Builder::new().name("veyl-oauth-trace".into()).spawn(move || {
-            for line in receive {
-                let _ = writeln!(std::io::stderr().lock(), "{line}");
-            }
-        }).ok().map(|_| send)
-    }).as_ref()
+    OUTPUT
+        .get_or_init(|| {
+            let (send, receive) = sync_channel::<String>(QUEUE_LIMIT);
+            std::thread::Builder::new()
+                .name("veyl-oauth-trace".into())
+                .spawn(move || {
+                    for line in &receive {
+                        if writeln!(std::io::stderr().lock(), "{line}").is_err() {
+                            DROPPED.fetch_add(1 + receive.try_iter().count(), Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| send)
+        })
+        .as_ref()
 }
 
 fn enqueue(line: String) {
-    if let Some(sender) = OUTPUT.get().and_then(Option::as_ref) {
-        // Full/disconnected diagnostic queue: drop, never stall admission.
-        let _ = sender.try_send(line);
+    if !OUTPUT
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|sender| sender.try_send(line).is_ok())
+    {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Local operator diagnostics. Disabled tracing has neither a queue nor a counter.
+pub fn dropped_output() -> Option<usize> {
+    OUTPUT.get().map(|_| DROPPED.load(Ordering::Relaxed))
 }
 
 fn trace_enabled() -> bool {
@@ -53,7 +71,10 @@ pub struct TransportDiagnostics(AtomicUsize);
 
 impl TransportDiagnostics {
     pub fn from_env() -> Option<Self> {
-        (trace_enabled() && output().is_some()).then(|| Self(AtomicUsize::new(0)))
+        trace_enabled().then(|| {
+            let _ = output();
+            Self(AtomicUsize::new(0))
+        })
     }
 
     pub fn record(&self, event: &'static str, detail: &'static str) {
@@ -70,7 +91,10 @@ pub(super) struct Diagnostics(AtomicUsize);
 
 impl Diagnostics {
     pub(super) fn from_env() -> Option<Self> {
-        (trace_enabled() && output().is_some()).then(|| Self(AtomicUsize::new(0)))
+        trace_enabled().then(|| {
+            let _ = output();
+            Self(AtomicUsize::new(0))
+        })
     }
 
     pub(super) fn start(

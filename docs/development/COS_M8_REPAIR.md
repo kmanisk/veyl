@@ -47,3 +47,9 @@ Recovery procedure tested in disposable state:
 3. Verify that the journal has cleared and that policy, OAuth, goal, job and receipt state remain readable before accepting traffic. An incompatible older reader requires a complete operator-reviewed pre-upgrade restore at matching paths and quiescence. The destructive full restore was not exercised. Keep all new state backed up and never remove the state-5 marker to force a downgrade.
 
 Raw logs are `../remediation-evidence/update-journal.log` and `update-floor-rerun.log`. The packet and managed restart checks are separate from updater fault injection.
+
+## Diagnostic backpressure stress
+
+The opt-in writer queue now holds 64 records. Enqueue failure and writer failure increment a drop counter exposed to a paired local dashboard operator. Default tracing creates no writer or counter. Request concurrency, public admission and the independent trace-event caps stay unchanged.
+
+With an undrained 4 KiB stderr pipe, six waves of 32 concurrent clients saturated the queue. The test observed 266 drops, successful processing during saturation and a fresh 200 after the normal admission window reset. Successful metadata p95 measured 12.52 ms without tracing and 23.77 ms with the undrained pipe. RSS went from 17,716 to 18,860 KiB during the traced burst. HTTP 429 responses beyond the normal global capacity are validated separately. A broken writer exited and its drops were visible while requests continued. The two tests passed on the guarded build. Raw samples are in `../remediation-evidence/diag-final.log`.

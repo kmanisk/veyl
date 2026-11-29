@@ -18,7 +18,7 @@ use crate::{
 };
 use bytes::Bytes;
 use diagnostics::{Diagnostics, Event};
-pub use diagnostics::TransportDiagnostics;
+pub use diagnostics::{TransportDiagnostics, dropped_output as dropped_diagnostic_output};
 use durable::{Durable, Transition};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{

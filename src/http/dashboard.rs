@@ -1021,6 +1021,7 @@ async fn status(state: &Arc<State>, admin: &Admin, csrf: String, remote: bool) -
             "jobs_configured": jobs_configured, "job_state_dir": settings.job_state_path(), "audit_log": settings.audit_log,
             "version": env!("CARGO_PKG_VERSION"), "skills_configured": settings.skills.is_some(),
             "oauth_preview": oauth_preview,
+            "oauth_diagnostic_drops": (!remote).then(mcp_gateway::http_common::oauth_http::dropped_diagnostic_output).flatten(),
             "default_mode": settings.default_mode.as_str(),
             "oauth_sessions": oauth_counts,
             "workspace": settings.workspace,
