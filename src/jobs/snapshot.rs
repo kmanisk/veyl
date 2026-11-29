@@ -84,12 +84,18 @@ impl Export<'_>{
         Ok(())
     }
 }
-pub(super) fn export(repo:&Path,commit:&str,tree:&str,dst:&Path)->io::Result<()>{
+pub(super) fn export(repo:&Path,commit:&str,tree:&str,dst:&Path,_crash:bool,_hold:bool)->io::Result<()>{
     let deadline=Instant::now()+Duration::from_secs(20);
     if commit.len()!=tree.len(){return Err(invalid());}
     let data=object(repo,"commit",commit,1024*1024,deadline)?;
     let header=format!("tree {tree}\n");
     if !data.starts_with(header.as_bytes()){return Err(invalid());}
     fs::DirBuilder::new().mode(0o700).create(dst)?;
+    #[cfg(feature = "test-hooks")]
+    if _crash {
+        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    }
+    #[cfg(feature = "test-hooks")]
+    if _hold { thread::sleep(Duration::from_secs(3)); }
     Export{repo,deadline,remaining:MAX_BYTES,entries:0,oid_bytes:commit.len()/2}.tree(tree,dst,0)
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use mcp_gateway::security::audit::{AuditAction, AuditLimits, AuditPhase, AuditSink};
 
-use super::config::{Profile, RootIdentity, restrict_child_privileges};
+use super::config::{JobRoot, Profile, RootIdentity, restrict_child_privileges};
 use super::logs::{Log, nonblocking};
 use super::process::{self, Identity, OwnedProcess, TERM_GRACE, TICK};
 use super::receipt::{Receipt, State};
@@ -51,6 +51,36 @@ pub(super) struct Launch {
     pub sandbox_roots: Vec<RootIdentity>,
     #[serde(default)]
     pub scoped_operation: Option<super::ScopedOperation>,
+    #[cfg(feature = "test-hooks")]
+    #[serde(default)]
+    pub crash_snapshot: bool,
+    #[cfg(feature = "test-hooks")]
+    #[serde(default)]
+    pub hold_snapshot: bool,
+}
+
+fn valid_scoped_preparation(launch: &Launch, receipt: &Receipt) -> bool {
+    receipt.state == State::Starting && receipt.runner.is_none()
+        && receipt.launch_nonce == launch.nonce && receipt.job_id == launch.job_id
+        && receipt.goal_pending && receipt.scoped_operation == launch.scoped_operation
+        && launch.scoped_operation.as_ref().is_some_and(|op|
+            op.valid() && op.matches_profile(&receipt.profile, &launch.profile))
+        && receipt.root == launch.root.path() && receipt.cwd == launch.root.path()
+        && receipt.ephemeral_worktree && receipt.worktree_repo.as_deref() == Some(launch.root.path())
+        && receipt.worktree_cleaned == Some(false)
+        && receipt.argv_sha256 == launch.profile.argv_hash()
+        && receipt.timeout_seconds == launch.profile.timeout_seconds
+        && receipt.cpu_percent == launch.profile.cpu_percent
+        && receipt.memory_bytes == launch.profile.memory_bytes
+        && receipt.max_output_bytes == launch.profile.max_output_bytes
+        && launch.scoped && launch.isolated && receipt.isolated
+        && !launch.yolo && !receipt.yolo && !receipt.full
+        && !receipt.oauth_family && receipt.oauth.is_none() && launch.oauth.is_none()
+        && receipt.session.is_none() && launch.session.is_none()
+        && receipt.native_authority.is_none() && launch.native_home.is_none()
+        && receipt.broad.is_none() && launch.broad.is_none()
+        && receipt.sandbox_roots.is_empty() && launch.sandbox_roots.is_empty()
+        && !receipt.head_tail
 }
 
 pub(crate) fn run_worker() -> io::Result<()> {
@@ -65,13 +95,58 @@ pub(crate) fn run_worker() -> io::Result<()> {
     if input.len() as u64 > WIRE_LIMIT {
         return Err(invalid());
     }
-    let launch: Launch = serde_json::from_slice(&input)?;
+    let mut launch: Launch = serde_json::from_slice(&input)?;
     let store = Store::open(&launch.store, false)?;
     let job = store.job(&launch.job_id)?;
     job.check_worker_lease(io::stdout())?;
     let mut audit = AuditSink::open_with_limits(&launch.audit, launch.audit_limits)?;
     if audit.identity()? != launch.audit_id {
         return Err(invalid());
+    }
+
+    if let Some(operation) = launch.scoped_operation.clone() {
+        let plan = {
+            let _transaction = store.lock(false)?;
+            let receipt = job.read()?;
+            if !valid_scoped_preparation(&launch, &receipt) {
+                return Err(invalid());
+            }
+            if receipt.cancel_requested {
+                return finish(&job, &mut audit, receipt, State::Cancelled);
+            }
+            if super::resources::verify(&launch.job_id, launch.profile.cpu_percent,
+                launch.profile.memory_bytes).is_err() {
+                return finish(&job, &mut audit, receipt, State::Failed);
+            }
+            launch.root.handle()?;
+            let plan = super::worktree::Worktree::snapshot_plan(launch.root.path(), &launch.job_id)?;
+            if receipt.worktree_path.as_deref() != Some(plan.path.as_path()) {
+                return Err(invalid());
+            }
+            plan
+        };
+        // The runner owns the inherited lease. A concurrent cancellation
+        // can update the receipt during export, and is rechecked before spawn.
+        #[cfg(feature = "test-hooks")]
+        let crash = launch.crash_snapshot;
+        #[cfg(not(feature = "test-hooks"))]
+        let crash = false;
+        #[cfg(feature = "test-hooks")]
+        let hold = launch.hold_snapshot;
+        #[cfg(not(feature = "test-hooks"))]
+        let hold = false;
+        let prepared = plan.materialize_snapshot(&operation.commit, &operation.tree, crash, hold)
+            .and_then(|()| JobRoot::open(&plan.path).map_err(io::Error::other));
+        match prepared {
+            Ok(root) => launch.root = root.identity().clone(),
+            Err(_) => {
+                let _transaction = store.lock(false)?;
+                let receipt = job.read()?;
+                if !valid_scoped_preparation(&launch, &receipt) { return Err(invalid()); }
+                let state = if receipt.cancel_requested { State::Cancelled } else { State::Failed };
+                return finish(&job, &mut audit, receipt, state);
+            }
+        }
     }
 
     let (mut stdout_log, mut stderr_log, spawned) = {

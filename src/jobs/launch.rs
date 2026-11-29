@@ -220,15 +220,10 @@ impl Jobs {
         let job_id = random_hex()?;
         let mut worktree = worktree_repo
             .map(|repo| match policy.scoped_operation {
-                Some(operation) => super::worktree::Worktree::snapshot(repo, &job_id, &operation.commit, &operation.tree),
+                Some(_) => super::worktree::Worktree::snapshot_plan(repo, &job_id),
                 None => super::worktree::Worktree::create(repo, &job_id),
             })
             .transpose()?;
-        let worktree_root = worktree
-            .as_ref()
-            .map(|wt| JobRoot::open(&wt.path).map_err(io::Error::other))
-            .transpose()?;
-        let execution_root = worktree_root.as_ref().map_or(root, JobRoot::identity);
         let receipt = Receipt {
             job_id,
             client_id: owner.to_owned(),
@@ -299,6 +294,24 @@ impl Jobs {
         if let Some(wt) = &mut worktree {
             wt.disarm();
         }
+        // Scoped export runs in the one-shot leased runner, outside both
+        // admission locks. Its signed receipt already names the snapshot.
+        let prepared = (|| -> io::Result<Option<JobRoot>> {
+            if policy.scoped_operation.is_none() && let Some(wt) = &worktree {
+                return JobRoot::open(&wt.path).map(Some).map_err(io::Error::other);
+            }
+            Ok(None)
+        })();
+        let worktree_root = match prepared {
+            Ok(root) => root,
+            Err(error) => {
+                drop(lease);
+                let mut failed = receipt;
+                self.reconcile(&job, &mut failed)?;
+                return Err(error);
+            }
+        };
+        let execution_root = worktree_root.as_ref().map_or(root, JobRoot::identity);
 
         // A transient scope, when available, also survives systemd restarting
         // the gateway service. Native jobs need no resource quotas for it.
@@ -322,6 +335,12 @@ impl Jobs {
             broad: receipt.broad.clone(),
             sandbox_roots,
             scoped_operation: receipt.scoped_operation.clone(),
+            #[cfg(feature = "test-hooks")]
+            crash_snapshot: std::env::var_os("VEYL_TEST_SCOPED_EXPORT_CRASH").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            #[cfg(feature = "test-hooks")]
+            hold_snapshot: std::env::var_os("VEYL_TEST_SCOPED_EXPORT_HOLD").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         };
         if start_runner(launch, lease, scope).is_err() {
             let mut failed = receipt;

@@ -8,11 +8,12 @@ from pathlib import Path
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 import product_features as product
 import durable_goals as durable
 
 class ScopedWorkers(durable.DurableGoals):
-    def test_three_scoped_workers_restart_and_fence(self):
+    def prepare_workers(self):
         f=self.f
         f.stop(self.gateway)
         config=json.loads(f.config.read_text())
@@ -56,6 +57,10 @@ class ScopedWorkers(durable.DurableGoals):
             claims.append(dict(args,action="dispatch",claim=claim["claim"]))
         call(0,"job_start",{"profile":"worker"},fail=True)
         call(0,"worker_inbox",dict(claims[0],claim="0"*32),fail=True)
+        return f,tokens,sessions,call,gid,claims
+
+    def test_three_scoped_workers_restart_and_fence(self):
+        f,tokens,sessions,call,gid,claims=self.prepare_workers()
         # Serialize the short admission operations, while all workloads run in parallel.
         jobs=[call(i,"worker_inbox",claims[i]) for i in range(3)]
         self.assertEqual(len({j["job_id"] for j in jobs}),3)
@@ -99,5 +104,76 @@ class ScopedWorkers(durable.DurableGoals):
         done=self.call("goal_complete",{"goal_id":gid,"revision":final["revision"]})
         self.assertEqual(done["state"],"completed")
 
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST")=="1",
+                         "requires dedicated test-hooks binary")
+    def test_snapshot_export_crash_has_signed_receipt_and_cleanup(self):
+        with patch.dict(os.environ,{"VEYL_TEST_SCOPED_EXPORT_CRASH":"1"}):
+            f,tokens,sessions,call,gid,claims=self.prepare_workers()
+        first=call(0,"worker_inbox",claims[0])
+        jid=first["job_id"]
+        receipt_path=f.base/"jobs"/jid/"receipt.json"
+        self.assertTrue(receipt_path.exists())
+        before=json.loads(receipt_path.read_text())
+        snapshot=Path(before["worktree_path"])
+        self.assertEqual(snapshot.name,jid)
+        self.assertTrue(before["goal_pending"])
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            status=call(0,"worker_inbox",claims[0])
+            if status["state"]=="interrupted": break
+            self.assertIn(status["state"],("starting","queued"))
+            time.sleep(.05)
+        else: self.fail(f"Export crash was not reconciled: {status}")
+        self.assertTrue(status["worktree_cleaned"])
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(call(0,"worker_inbox",claims[0])["job_id"],jid)
+        call(0,"worker_inbox",dict(claims[0],action="ack",result="forged"),fail=True)
+        self.assertEqual((f.workspace/"worker.txt").read_text(),"original")
+        # Restart and prove receipt-only reconciliation remains idempotent.
+        self.gateway.kill()
+        self.gateway.wait(timeout=5)
+        self.gateway=f.start()
+        self.session=f.connect()
+        sessions[:]=[f.connect(t) for t in tokens]
+        self.assertEqual(call(0,"worker_inbox",claims[0])["job_id"],jid)
+        self.assertFalse(snapshot.exists())
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST")=="1",
+                         "requires dedicated test-hooks binary")
+    def test_snapshot_preparation_does_not_hold_admission_and_cancel_wins(self):
+        with patch.dict(os.environ,{"VEYL_TEST_SCOPED_EXPORT_HOLD":"1"}):
+            f,tokens,sessions,call,gid,claims=self.prepare_workers()
+        first=call(0,"worker_inbox",claims[0])
+        jid=first["job_id"]
+        receipt_path=f.base/"jobs"/jid/"receipt.json"
+        before=json.loads(receipt_path.read_text())
+        snapshot=Path(before["worktree_path"])
+        deadline=time.monotonic()+5
+        while not snapshot.exists() and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertTrue(snapshot.exists())
+        # The export hook is sleeping before any tree entries are copied.
+        # A blocking global job or goal lock would either deny this call or
+        # return only after the job had left Starting.
+        self.assertEqual(self.call("goal_get",{"goal_id":gid})["id"],gid)
+        self.assertEqual(call(0,"job_status",{"job_id":jid})["state"],"starting")
+        call(0,"job_cancel",{"job_id":jid})
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            status=call(0,"worker_inbox",claims[0])
+            if status["state"]=="canceled":
+                self.assertEqual(status["exit_reason"],"cancelled")
+                break
+            self.assertEqual(status["state"],"starting",status)
+            time.sleep(.05)
+        else: self.fail(f"Cancellation did not converge: {status}")
+        self.assertTrue(status["worktree_cleaned"])
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(call(0,"job_logs",{"job_id":jid})["stdout"],"")
+        self.assertEqual((f.workspace/"worker.txt").read_text(),"original")
+
 if __name__=="__main__":
-    unittest.main(argv=[__import__("sys").argv[0],"ScopedWorkers.test_three_scoped_workers_restart_and_fence"],verbosity=2)
+    unittest.main(argv=[__import__("sys").argv[0],
+        "ScopedWorkers.test_three_scoped_workers_restart_and_fence",
+        "ScopedWorkers.test_snapshot_export_crash_has_signed_receipt_and_cleanup",
+        "ScopedWorkers.test_snapshot_preparation_does_not_hold_admission_and_cancel_wins"],verbosity=2)

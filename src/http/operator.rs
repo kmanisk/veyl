@@ -224,6 +224,10 @@ pub(crate) struct PolicyFile {
 }
 
 impl PolicyFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn lock(path: &Path, exclusive: bool) -> Result<Self, String> {
         Self::open(path, exclusive, false)
             .map_err(|_| "Private authorization storage unavailable".into())

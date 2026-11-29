@@ -16,7 +16,8 @@ use rustix::fs::{self as at, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) const PERSISTENT_FORMAT: &str = "veyl-linux-state-4";
+pub(crate) const PERSISTENT_FORMAT: &str = "veyl-linux-state-5";
+const LEGACY_PERSISTENT_FORMAT: &str = "veyl-linux-state-4";
 pub(crate) const OAUTH_PERSISTENT_FORMAT: &str = "veyl-oauth-persistent-connections-1";
 pub(crate) const MANAGED_TAILNET_FORMAT: &str = "veyl-managed-tailnet-1";
 const FORMAT_FILE: &str = "persistent-format";
@@ -559,7 +560,7 @@ fn state_floor(
     policy: Option<&crate::http::operator::PolicyFile>,
 ) -> Result<bool, String> {
     if let Some((format, mode)) = read_owned(&rollback.join(FORMAT_FILE), 64)? {
-        if mode != 0o600 || format != PERSISTENT_FORMAT.as_bytes() {
+        if mode != 0o600 || !matches!(format.as_slice(), b"veyl-linux-state-4" | b"veyl-linux-state-5") {
             return Err("Unrecognized persistent state format; use a compatible updater".into());
         }
         return Ok(true);
@@ -598,6 +599,54 @@ fn supports_format(executable: &Path, probe: &str, format: &str) -> bool {
 
 fn supports_current_state(executable: &Path) -> bool {
     supports_format(executable, "--persistent-format", PERSISTENT_FORMAT)
+        || supports_format(executable, "--persistent-format", LEGACY_PERSISTENT_FORMAT)
+}
+
+// Even a registry containing both ordinary and extended goals is unreadable
+// to the old strict reader. Never strip fields, rewrite history or assume
+// that a matching package version proves compatibility. Conservatively
+// require the new reader for existing goal state or job receipts, including
+// older unmarked development installs.
+fn orchestration_floor(root: &Path, policy: Option<&crate::http::operator::PolicyFile>) -> Result<bool, String> {
+    if let Some((bytes, mode)) = read_owned(&root.join(FORMAT_FILE), 64)? {
+        if mode != 0o600 || !matches!(bytes.as_slice(), b"veyl-linux-state-4" | b"veyl-linux-state-5") {
+            return Err("Unrecognized persistent state format".into());
+        }
+        if bytes == PERSISTENT_FORMAT.as_bytes() { return Ok(true); }
+    }
+    let Some(policy) = policy else { return Ok(false); };
+    let config = policy.path();
+    let mut name = OsString::from(".");
+    name.push(config.file_name().ok_or("Missing policy filename")?);
+    name.push(".goals");
+    let goals = config.parent().ok_or("Missing policy parent")?.join(name);
+    match goals.symlink_metadata() {
+        Ok(_) => {
+            checked_dir(&goals)?;
+            if read_owned(&goals.join("goals.json"), 2 * 1024 * 1024)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err("Cannot inspect goal state before replacement".into()),
+    }
+    let settings = policy.snapshot()?;
+    if let Some(path) = settings.job_state_path() {
+        match path.symlink_metadata() {
+            Ok(_) => {
+                checked_dir(path)?;
+                for entry in std::fs::read_dir(path).map_err(|_| "Cannot inspect job state")? {
+                    let entry = entry.map_err(|_| "Cannot inspect job entry")?;
+                    if !entry.file_name().to_string_lossy().starts_with('.') {
+                        return Ok(true);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("Cannot inspect job state before replacement".into()),
+        }
+    }
+    Ok(false)
 }
 
 fn has_persistent_oauth_connections(
@@ -624,8 +673,9 @@ fn has_managed_tailnet(policy: Option<&crate::http::operator::PolicyFile>) -> Re
         .is_some_and(|tailnet| tailnet.managed_node))
 }
 
-fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_tailnet: bool) -> bool {
-    supports_current_state(executable)
+fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_tailnet: bool, orchestration: bool) -> bool {
+    (if orchestration { supports_format(executable, "--persistent-format", PERSISTENT_FORMAT) }
+        else { supports_current_state(executable) })
         && (!managed_tailnet || supports_format(executable, "--managed-tailnet-format", MANAGED_TAILNET_FORMAT))
         && (!persistent_oauth
             || supports_format(
@@ -635,10 +685,12 @@ fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_
             ))
 }
 
-fn persist_floor(root: &Path) -> Result<(), String> {
+fn persist_floor(root: &Path, orchestration: bool) -> Result<(), String> {
+    let format = if orchestration { PERSISTENT_FORMAT } else { LEGACY_PERSISTENT_FORMAT };
     let path = root.join(FORMAT_FILE);
     match read_owned(&path, 64)? {
-        Some((bytes, 0o600)) if bytes == PERSISTENT_FORMAT.as_bytes() => return Ok(()),
+        Some((bytes, 0o600)) if bytes == format.as_bytes() => return Ok(()),
+        Some((bytes, 0o600)) if orchestration && bytes == LEGACY_PERSISTENT_FORMAT.as_bytes() => (),
         Some(_) => return Err("Unrecognized persistent state format".into()),
         None => (),
     }
@@ -646,7 +698,7 @@ fn persist_floor(root: &Path) -> Result<(), String> {
     let name = format!(".format-{}", crate::http::operator::revision().map_err(|_| "Cannot allocate format marker")?);
     let temp = std::ffi::OsStr::new(&name);
     let result = (|| {
-        write_at(&dir, temp, PERSISTENT_FORMAT.as_bytes(), 0o600)?;
+        write_at(&dir, temp, format.as_bytes(), 0o600)?;
         at::renameat(&dir, temp, &dir, std::ffi::OsStr::new(FORMAT_FILE))
             .map_err(|_| "Cannot publish format marker")?;
         at::fsync(&dir).map_err(|_| "Cannot sync format marker".into())
@@ -678,10 +730,11 @@ fn check_rollback(
     }
     let persistent_oauth = has_persistent_oauth_connections(policy)?;
     let managed_tailnet = has_managed_tailnet(policy)?;
-    if state_floor(home, root, policy)? || persistent_oauth || managed_tailnet {
+    let orchestration = orchestration_floor(root, policy)?;
+    if state_floor(home, root, policy)? || persistent_oauth || managed_tailnet || orchestration {
         let mut verified = false;
         for path in backups {
-            if !supports_compatible_state(&path, persistent_oauth, managed_tailnet) {
+            if !supports_compatible_state(&path, persistent_oauth, managed_tailnet, orchestration) {
                 return Err(format!("Rollback executable cannot read the current persistent state. {FORWARD_HELP}"));
             }
             verified = true;
@@ -1171,6 +1224,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     }
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
+    let orchestration = orchestration_floor(&root, policy.as_ref())?;
     let mut stages = Vec::new();
     for dir in &journal.dirs {
         checked_dir(dir)?;
@@ -1178,7 +1232,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         clean_private_dir(dir, std::ffi::OsStr::new(&name))?;
         let mut stage = PrivateStage::create(dir.join(name))?;
         let binary = stage.write("veyl", binary, 0o755)?;
-        if !supports_compatible_state(&binary, persistent_oauth, managed_tailnet) {
+        if !supports_compatible_state(&binary, persistent_oauth, managed_tailnet, orchestration) {
             return Err("Forward recovery executable cannot read the current persistent state".into());
         }
         stage.alias("mcp-gateway")?;
@@ -1230,7 +1284,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         crate::service_cli::update_start(home, config.as_deref(), journal.service_executable.as_deref()
                                        .ok_or("Missing service executable")?)?;
     }
-    persist_floor(&root)?;
+    persist_floor(&root, supports_format(&journal.dirs[0].join("veyl"), "--persistent-format", PERSISTENT_FORMAT))?;
     record(mcp_gateway::security::audit::AuditPhase::Success)?;
     clean_staging(&journal, &root, false)?;
     clear_journal(&fd)?;
@@ -1402,8 +1456,14 @@ fn install(
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
     let staged_modern = supports_current_state(&changes[0].staged);
-    let staged_compatible = staged_modern && supports_compatible_state(&changes[0].staged, persistent_oauth, managed_tailnet);
-    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth || managed_tailnet) && !staged_compatible {
+    let orchestration = orchestration_floor(&rollback_root, policy.as_ref())?;
+    let staged_orchestration = supports_format(&changes[0].staged, "--persistent-format", PERSISTENT_FORMAT);
+    // All three invocation names may be independent legacy binaries.
+    // Do not certify a mixed bundle based solely on its primary ELF.
+    let staged_compatible = staged_modern && changes.iter().take(NAMES.len())
+        .filter(|change| !unified || change.dest.file_name().is_some_and(|name| name == "veyl"))
+        .all(|change| supports_compatible_state(&change.staged, persistent_oauth, managed_tailnet, orchestration || staged_orchestration));
+    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth || managed_tailnet || orchestration || staged_orchestration) && !staged_compatible {
         return Err("Staged executable cannot read the current persistent state".into());
     }
     // Recheck staged data and the original files after draining admitted calls.
@@ -1521,7 +1581,7 @@ fn install(
         return Err(format!("{error}; previous binaries restored"));
     }
     if staged_modern {
-        persist_floor(&rollback_root)?;
+        persist_floor(&rollback_root, staged_orchestration)?;
     }
     clear_journal(&root_fd)?;
     println!(

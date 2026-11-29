@@ -167,14 +167,18 @@ impl Worktree {
         self.armed = false;
     }
 
-    pub fn snapshot(repo: &Path, id: &str, commit: &str, tree: &str) -> io::Result<Self> {
+    pub fn snapshot_plan(repo: &Path, id: &str) -> io::Result<Self> {
         let path = base()?.join(id);
         if path.try_exists()? || !super::store::valid_id(id) {
             return Err(invalid());
         }
-        let result = Self { repo:repo.to_owned(), path, armed:true, snapshot:true };
-        super::snapshot::export(repo,commit,tree,&result.path)?;
-        Ok(result)
+        // No snapshot may exist before the signed Starting receipt names it.
+        Ok(Self { repo:repo.to_owned(), path, armed:false, snapshot:true })
+    }
+
+    pub fn materialize_snapshot(&self, commit: &str, tree: &str, crash: bool, hold: bool) -> io::Result<()> {
+        if !self.snapshot { return Err(invalid()); }
+        super::snapshot::export(&self.repo,commit,tree,&self.path,crash,hold)
     }
 }
 impl Drop for Worktree {

@@ -1,5 +1,9 @@
 # Gate 3d status
 
+## CoS M8 audit repair — isolated candidate (PARTIAL)
+
+Candidate `candidate/cos-orchestration-m8-repair`. State-5 reader floor prevents incompatible same-version replacement; scoped export runs in leased worker outside admission locks, with durable receipt before mkdir and cancellation recheck; opt-in diagnostics use bounded nonblocking enqueue. Exact optimized `../preview-final/veyl` SHA-256 `24f54dec27f5f99dfa02ca7aa6f18250e0f88da80a612e628052e91971cec906`. Original M8 downgrade negative control reproduced, repaired candidate passed. See [repair contract and evidence](COS_M8_REPAIR.md). Independent locked runtime, guardian outage protocol, historical wrapper repair, authenticated cold boot and fresh performance acceptance remain open. No production changes.
+
 ## CoS M8 development build — ready for independent audit (PARTIAL)
 
 Candidate candidate/cos-orchestration-m8, based on independently accepted Step 1 e6452f8. Scoped remote admission for fixed Standard worker/reviewer profiles; bounded pinned Git exports, read-only reviewer snapshot, real concurrent isolated workers, receipt-gated ACK, signed stdout recovery. Exact optimized ../preview/veyl SHA256 1a68c77c47f447569c4035d28835f299ddaa9a2def239d0264576e9e0dc64933. BridgeDev 25/25 hook integration (including separate three-worker test), 15/15 applicable release integration, 163/163 Rust, guard 7/7, Clippy clean, original 28 + independent 10 supplemental pins verified. [Contract](COS_M8_DEVELOPMENT_CONTRACT.md), [handoff](COS_M8_BUILD_HANDOFF.md). Full locked runtime, active footprint, pinned M8 performance, scoped chaos/mutations and independent acceptance pending. No production changes.

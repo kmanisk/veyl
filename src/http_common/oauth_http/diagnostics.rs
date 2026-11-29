@@ -3,11 +3,37 @@ use super::{IngressKind, Route, public_route};
 use hyper::{Method, Request, StatusCode, Version, header};
 use std::{
     io::Write,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     time::Instant,
 };
 
 const LIMIT: usize = 128;
+// At most 128 transport records and 256 request records per diagnostics
+// instance. Best-effort diagnostics must never wait for a blocked stderr.
+const QUEUE_LIMIT: usize = LIMIT * 4;
+static OUTPUT: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+
+fn output() -> Option<&'static SyncSender<String>> {
+    OUTPUT.get_or_init(|| {
+        let (send, receive) = sync_channel::<String>(QUEUE_LIMIT);
+        std::thread::Builder::new().name("veyl-oauth-trace".into()).spawn(move || {
+            for line in receive {
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            }
+        }).ok().map(|_| send)
+    }).as_ref()
+}
+
+fn enqueue(line: String) {
+    if let Some(sender) = OUTPUT.get().and_then(Option::as_ref) {
+        // Full/disconnected diagnostic queue: drop, never stall admission.
+        let _ = sender.try_send(line);
+    }
+}
 
 fn trace_enabled() -> bool {
     std::env::var_os("VEYL_OAUTH_HTTP_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -27,17 +53,16 @@ pub struct TransportDiagnostics(AtomicUsize);
 
 impl TransportDiagnostics {
     pub fn from_env() -> Option<Self> {
-        trace_enabled().then(|| Self(AtomicUsize::new(0)))
+        (trace_enabled() && output().is_some()).then(|| Self(AtomicUsize::new(0)))
     }
 
     pub fn record(&self, event: &'static str, detail: &'static str) {
         let Some(id) = next_slot(&self.0) else {
             return;
         };
-        let _ = writeln!(
-            std::io::stderr().lock(),
+        enqueue(format!(
             "VEYL_OAUTH_TRANSPORT event={event} id={id} detail={detail}"
-        );
+        ));
     }
 }
 
@@ -45,7 +70,7 @@ pub(super) struct Diagnostics(AtomicUsize);
 
 impl Diagnostics {
     pub(super) fn from_env() -> Option<Self> {
-        trace_enabled().then(|| Self(AtomicUsize::new(0)))
+        (trace_enabled() && output().is_some()).then(|| Self(AtomicUsize::new(0)))
     }
 
     pub(super) fn start(
@@ -89,10 +114,9 @@ impl Diagnostics {
         };
         let origin = request.headers().contains_key(header::ORIGIN);
         let funnel_marked = request.headers().contains_key("tailscale-funnel-request");
-        let _ = writeln!(
-            std::io::stderr().lock(),
+        enqueue(format!(
             "VEYL_OAUTH_HTTP event=start id={id} method={method} route={route} ingress={ingress} http={http} origin={origin} funnel_marked={funnel_marked}"
-        );
+        ));
         Some(event)
     }
 }
@@ -124,12 +148,11 @@ impl Drop for Event {
             "aborted"
         };
         let status = self.status.map_or(0, |status| status.as_u16());
-        let _ = writeln!(
-            std::io::stderr().lock(),
+        enqueue(format!(
             "VEYL_OAUTH_HTTP event={event} id={} stage={} status={status} elapsed_ms={}",
             self.id,
             self.stage,
             self.started.elapsed().as_millis()
-        );
+        ));
     }
 }
