@@ -283,6 +283,31 @@ class GoalRunner(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
                          "requires dedicated test-hooks binary")
+    def test_signed_stdout_substitution_holds_without_replay(self):
+        self.authorize()
+        goal=self.create("recover")
+        crashed=subprocess.run([BIN,*self.args(goal)],
+            env=dict(self.env,VEYL_TEST_CONTINUATION_CRASH="before_confirm"),
+            capture_output=True,text=True,timeout=12)
+        self.assertEqual(crashed.returncode,-9,crashed.stderr)
+        active=self.get(goal)["execution"]["active"]
+        config=json.loads((self.home/".local/state/veyl/clients.json").read_text())
+        log=Path(config["job_state_dir"])/active["job_id"]/"stdout.log"
+        original=log.read_bytes()
+        log.write_bytes(b"{}"+b" "*(len(original)-2))
+        try:
+            self.cli(*self.args(goal),success=False)
+            self.assertEqual(self.get(goal)["execution"]["active"]["continuation"]["phase"],"uncertain")
+            self.assertEqual((self.workspace/"attempts").read_text(),"1\n")
+        finally:
+            log.write_bytes(original)
+        final=json.loads(self.cli(*self.args(goal)).stdout)
+        self.assertEqual(final["state"],"completed")
+        self.assertEqual(final["jobs"],[active["job_id"]])
+        self.assertEqual((self.workspace/"attempts").read_text(),"1\n")
+
+    @unittest.skipUnless(os.environ.get("VEYL_CONTINUATION_CRASH_TEST") == "1",
+                         "requires dedicated test-hooks binary")
     def test_pause_and_cancel_win_before_dispatch(self):
         self.authorize()
         for action, expected in (("pause", "paused"), ("cancel", "cancelled")):

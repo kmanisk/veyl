@@ -38,7 +38,11 @@ impl Jobs {
             {
                 let repo = receipt.worktree_repo.as_deref().ok_or_else(invalid)?;
                 let path = receipt.worktree_path.as_deref().ok_or_else(invalid)?;
-                super::worktree::remove(repo, path)?;
+                if receipt.scoped_operation.is_some() {
+                    super::worktree::remove_snapshot(path)?;
+                } else {
+                    super::worktree::remove(repo, path)?;
+                }
                 receipt.worktree_cleaned = Some(true);
                 job.save(receipt)?;
             }

@@ -15,6 +15,8 @@ mod session;
 pub(crate) mod store;
 mod upstream_workspace;
 mod worktree;
+mod snapshot;
+mod scoped;
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
@@ -28,6 +30,7 @@ pub(crate) use config::{
     EXTENDED_RUNTIME_MAX, JobRoot, Profiles, ReviewProfile, SHORT_RUNTIME_MAX, parse_settings, oauth_profiles,
 };
 pub(crate) use worktree::review_snapshot;
+pub(crate) use scoped::{ScopedOperation, scoped_root_safe, release_review_pin};
 pub(crate) use api::verify_review_receipt;
 pub(crate) use resources::verify as verify_scope;
 pub(crate) use runner::run_worker;
@@ -56,6 +59,7 @@ pub(crate) fn oauth_owner(value:&str)->bool {
 pub(crate) struct JobPolicy<'a> {
     /// Internal-only goal receipt binding; remote arguments cannot set it.
     pub goal_binding: Option<&'a str>,
+    pub scoped_operation: Option<&'a ScopedOperation>,
     pub oauth_family: bool,
     pub oauth_bounded_workspace: bool,
     pub yolo: bool,

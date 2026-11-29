@@ -3,7 +3,7 @@
 use super::*;
 use crate::http::admission::{Client, Configuration};
 use crate::http::operator::{PolicyFile, verify_approvals};
-use crate::jobs::{ReviewProfile, review_snapshot, verify_review_receipt};
+use crate::jobs::{Jobs, ReviewProfile, ScopedOperation, review_snapshot, scoped_root_safe, verify_review_receipt, release_review_pin};
 use mcp_gateway::security::audit::AuditSink;
 use mcp_gateway::security::policy::{Action, ExecutionMode};
 use std::ffi::OsString;
@@ -21,6 +21,10 @@ pub(super) struct Review {
     expected_stdout_sha256: String,
     nonce: String,
     request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dispatching: bool,
     proof: Option<Proof>,
 }
 
@@ -41,11 +45,27 @@ fn git_id(value: &str) -> bool {
 
 impl Review {
     fn key(&self, goal: &Goal) -> String {
-        format!("{:x}", Sha256::digest(json!([
+        let previous=format!("{:x}", Sha256::digest(json!([
             "veyl-independent-review-v1", goal.id, goal.owner, goal.workspace,
             self.revision, self.reviewer, self.profile, self.commit, self.tree,
             self.expected_stdout_sha256, self.nonce
-        ]).to_string().as_bytes()))
+        ]).to_string().as_bytes()));
+        if let Some(binding)=&self.credential_binding {
+            format!("{:x}",Sha256::digest(json!(["veyl-independent-review-v2",previous,binding]).to_string().as_bytes()))
+        }else{previous}
+    }
+
+    fn binding(&self,client:&Client)->String{
+        format!("{:x}",Sha256::digest(json!(["veyl-review-principal-v1",self.nonce,client.id,client.credential_digest()]).to_string().as_bytes()))
+    }
+
+    fn operation(&self)->ScopedOperation{
+        ScopedOperation{request_id:self.request_id.clone(),commit:self.commit.clone(),tree:self.tree.clone(),
+            profile:self.profile.clone(),read_only:true}
+    }
+
+    fn current_revision(&self)->Option<u64>{
+        self.revision.checked_add(u64::from(self.dispatching))
     }
 
     pub(super) fn accepted(&self) -> bool {
@@ -63,11 +83,13 @@ impl Review {
             && git_id(&self.commit) && git_id(&self.tree)
             && hex(&self.expected_stdout_sha256, 64) && hex(&self.nonce, 32)
             && self.request_id == self.key(goal)
+            && self.credential_binding.as_ref().is_none_or(|b|hex(b,64))
+            && (!self.dispatching || self.credential_binding.is_some())
             && match &self.proof {
                 Some(proof) => goal.state == State::Completed
-                    && self.revision.checked_add(1) == Some(goal.revision)
+                    && self.current_revision().and_then(|r|r.checked_add(1)) == Some(goal.revision)
                     && is_id(&proof.job_id) && hex(&proof.receipt_sha256, 64),
-                None => goal.state == State::Paused && self.revision == goal.revision,
+                None => goal.state == State::Paused && self.current_revision() == Some(goal.revision),
             }
     }
 }
@@ -78,9 +100,10 @@ fn reviewer<'a>(settings: &'a Configuration, goal: &Goal, id: &str, spec: &Revie
     settings.clients.iter().find(|c| {
         c.id == id && c.id != goal.owner && c.root == goal.workspace
             && !c.is_disabled() && c.expires_at > crate::http::unix_seconds()
-            && c.mode == ExecutionMode::Standard && c.job_root.is_some()
+            && c.mode == ExecutionMode::Standard
             && c.job_extra_roots.is_empty()
-            && c.tools.contains(&Tool::JobStart) && c.actions.contains(&Action::StartJob)
+            && c.tools.contains(&Tool::ReviewRun) && c.extra_roots.is_empty()
+            && c.actions.contains(&Action::ReviewRun) && !c.denied_actions.contains(&Action::ReviewRun)
             && spec.timeout_seconds <= c.job_runtime_limit_seconds
             && spec.cpu_percent <= c.job_cpu_percent_limit
             && spec.memory_bytes <= c.job_memory_bytes_limit
@@ -127,6 +150,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     let audit = AuditSink::open_with_limits(audit_path, settings.audit_limits)
         .map_err(|_| "Review audit unavailable")?;
     let (job_path, profiles) = settings.jobs.as_ref().ok_or("Review jobs unavailable")?;
+    if !scoped_root_safe(&settings) { return Err("Private snapshot overlaps configured Standard roots".into()); }
     let goal = snapshot(&config, id)?;
     if goal.revision != revision || !goal.require_review || goal.state.terminal()
         || goal.execution.is_active() || !goal.reported_ready()
@@ -136,27 +160,32 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     let next_revision = revision.checked_add(1).ok_or("Goal revision overflow")?;
     let review = if let Some((reviewer_id, profile_name, expected)) = prepare {
         let profile = profiles.review_profile(profile_name).ok_or("Configured bounded noninteractive check profile required")?;
-        reviewer(&settings, &goal, reviewer_id, &profile)?;
+        let principal=reviewer(&settings, &goal, reviewer_id, &profile)?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "Cannot generate review request")?;
         let mut plan = Review {
             revision: next_revision, reviewer: reviewer_id.to_owned(), profile,
             commit, tree, expected_stdout_sha256: expected.to_owned(),
             nonce: nonce.iter().map(|b| format!("{b:02x}")).collect(),
-            request_id: String::new(), proof: None,
+            request_id: String::new(), proof: None,credential_binding:None,dispatching:false,
         };
+        plan.credential_binding=Some(plan.binding(principal));
         plan.request_id = plan.key(&goal);
+        if !plan.operation().eligible(principal){return Err("Review profile exceeds isolated job limits".into());}
         plan
     } else {
         let mut plan = goal.review.as_ref().map(|plan| decode::<Review>(json!(plan)))
             .transpose()?.ok_or("No current independent check plan")?;
-        if plan.revision != revision || plan.proof.is_some()
+        if plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
             || plan.commit != commit || plan.tree != tree
             || profiles.review_profile(&plan.profile.name).as_ref() != Some(&plan.profile)
         { return Err("Review plan, Git snapshot or check profile changed".into()); }
-        reviewer(&settings, &goal, &plan.reviewer, &plan.profile)?;
+        let principal=reviewer(&settings, &goal, &plan.reviewer, &plan.profile)?;
+        if plan.credential_binding.as_deref()!=Some(&plan.binding(principal)) || !plan.operation().eligible(principal) {
+            return Err("Review principal or grant changed".into());
+        }
         let (job_id, receipt_sha256) = verify_review_receipt(job_path, &plan.reviewer,
-            &plan.request_id, &goal.workspace, &plan.profile, &plan.expected_stdout_sha256)?;
+            &plan.request_id, &goal.workspace, &plan.operation(), &plan.expected_stdout_sha256)?;
         // Recheck worktree after reading the verified receipt. This is a local
         // operator snapshot, not a claim of a hermetic build.
         if review_snapshot(&goal.workspace).map_err(|_| "Review workspace changed")? != (commit, tree) {
@@ -181,6 +210,48 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         audit.record_runtime_mode("local_operator", &format!("goal_review_{action}/{id}"),
             "standard", phase, crate::http::unix_seconds()).is_ok()
     })?;
+    if let Some(plan)=registry.goals.get(id).and_then(|g|g.review.as_ref())
+        && let Some(proof)=&plan.proof
+        && release_review_pin(job_path,&plan.reviewer,&proof.job_id,&plan.operation()).is_err()
+    {
+        eprintln!("Review receipt pin retained; manual reconciliation required");
+    }
     println!("{result}");
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchRequest{goal_id:String,request_id:String}
+
+pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Option<&Jobs>,
+    args:Value,record:impl Fn(&str,AuditPhase)->bool)->Result<Value,String>{
+    let request:LaunchRequest=decode(args)?;
+    let id=&request.goal_id;
+    if !is_id(id)|| !hex(&request.request_id,64){return Err("Invalid review request".into());}
+    let store=Store::open_goals(config)?;
+    let mut registry=load(&store)?;
+    let goal=registry.goals.get_mut(id).ok_or("Review unavailable")?;
+    let workspace=goal.workspace.clone();
+    let plan=goal.review.as_ref().ok_or("Review unavailable")?;
+    if goal.state!=State::Paused || plan.proof.is_some() || plan.reviewer!=client.id
+        || !settings.clients.iter().any(|c|c.id==goal.owner && c.root==goal.workspace
+            && !c.is_disabled() && c.expires_at>crate::http::unix_seconds())
+        || plan.request_id!=request.request_id || plan.credential_binding.as_deref()!=Some(&plan.binding(client))
+        || reviewer(settings,goal,&client.id,&plan.profile).is_err() || !plan.operation().eligible(client)
+        || !scoped_root_safe(settings) || plan.current_revision()!=Some(goal.revision) {
+        let _=record(&format!("{id}/denied"),AuditPhase::Failure);
+        return Err("Review admission denied or stale".into());
+    }
+    let jobs=jobs.ok_or("Scoped jobs unavailable")?;
+    let operation=plan.operation();
+    if plan.dispatching {
+        return jobs.scoped_status(&client.id,&workspace,&operation)?
+            .ok_or("Review dispatch uncertain; no automatic replay".into());
+    }
+    goal.review.as_mut().ok_or("Review unavailable")?.dispatching=true;
+    goal.revision=goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
+    goal.updated_at=crate::http::unix_seconds().max(goal.updated_at);
+    publish(&store,&registry,id,&|id,phase|record(&format!("{id}/dispatch"),phase))?;
+    jobs.scoped_start(client,&operation)
 }

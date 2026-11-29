@@ -22,10 +22,14 @@ use super::{JobPolicy, JobRoot, Jobs, SHORT_TIMEOUT, invalid, logs, process, rec
 /// No recovery, execution, or retention mutation occurs in this path.
 pub(crate) fn verify_review_receipt(
     state: &Path, reviewer: &str, request: &str, workspace: &Path,
-    spec: &super::ReviewProfile, expected_stdout: &str,
+    operation: &super::ScopedOperation, expected_stdout: &str,
 ) -> Result<(String, String), String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
+    let spec=&operation.profile;
+    if !operation.valid() || !operation.read_only || operation.request_id!=request {
+        return Err("Invalid review operation".into());
+    }
     let mut hash = Sha256::new();
     hash.update(reviewer.as_bytes());
     hash.update([0]);
@@ -53,7 +57,10 @@ pub(crate) fn verify_review_receipt(
                 || receipt.max_output_bytes != spec.max_output_bytes
                 || receipt.root != workspace || receipt.cwd != workspace
                 || receipt.full || receipt.yolo || !receipt.isolated
-                || receipt.oauth_family || receipt.ephemeral_worktree
+                || receipt.oauth_family || !receipt.ephemeral_worktree
+                || receipt.scoped_operation.as_ref()!=Some(operation) || !receipt.goal_pending
+                || !receipt.resource_ceilings_enforced || receipt.worktree_cleaned!=Some(true)
+                || receipt.worktree_repo.as_deref()!=Some(workspace)
                 || receipt.session.is_some() || receipt.oauth.is_some()
                 || receipt.native_authority.is_some() || receipt.broad.is_some()
                 || !receipt.sandbox_roots.is_empty() || receipt.head_tail
@@ -85,6 +92,29 @@ pub(crate) fn verify_review_receipt(
 const PAGE_SIZE: usize = 40;
 
 impl Jobs {
+    /// Read exact terminal stdout, verifying the signed digest and length under
+    /// the same transaction. Missing legacy digests fail closed.
+    pub(crate) fn verified_stdout(&self, owner:&str,id:&str,limit:usize)->io::Result<(Vec<u8>,bool)> {
+        use sha2::{Digest,Sha256};
+        use std::io::Read;
+        let _transaction=self.store.lock(false)?;
+        let job=self.store.job(id)?;
+        let receipt=self.owned_receipt(&job,owner)?;
+        if receipt.state!=super::receipt::State::Exited || receipt.exit_code!=Some(0)
+            || receipt.stdout_bytes>limit || receipt.head_tail {
+            return Err(invalid());
+        }
+        let _lease=job.idle_lease()?.ok_or_else(invalid)?;
+        let mut bytes=Vec::new();
+        job.open_log("stdout.log",rustix::fs::OFlags::RDONLY)?
+            .take(limit as u64+1).read_to_end(&mut bytes)?;
+        if bytes.len()!=receipt.stdout_bytes || bytes.len()>limit
+            || receipt.stdout_sha256.as_deref()!=Some(&format!("{:x}",Sha256::digest(&bytes))) {
+            return Err(invalid());
+        }
+        Ok((bytes,receipt.stdout_truncated))
+    }
+
     pub(crate) fn call(
         &self,
         tool: Tool,

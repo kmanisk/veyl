@@ -578,6 +578,7 @@ impl<'a> Controller<'a> {
             // runner revalidates this exact native grant before and during spawn.
             drop(policy);
             let job_policy = JobPolicy {
+                scoped_operation: None,
                 goal_binding: Some(&binding),
                 oauth_family: false,
                 oauth_bounded_workspace: false,
@@ -878,14 +879,11 @@ impl<'a> Controller<'a> {
                 None,
             );
         }
-        let mut log_args = serde_json::Map::new();
-        log_args.insert("max_bytes".into(), json!(MAX_OUTPUT));
-        let logs = self
-            .jobs
-            .owned_tool(Tool::JobLogs, &id, &goal.owner, &log_args)
-            .map_err(|_| "Iteration logs unavailable. Reconnect to reconcile")?;
-        let output = logs["stdout"].as_str().unwrap_or_default();
-        if logs["stdout_truncated"] == true || output.len() >= MAX_OUTPUT {
+        let (output,truncated)=match self.jobs.verified_stdout(&goal.owner,&id,MAX_OUTPUT) {
+            Ok(value)=>value,
+            Err(_)=>return self.hold_uncertain(active,"Iteration output digest or receipt unavailable"),
+        };
+        if truncated || output.len() >= MAX_OUTPUT {
             return self.finish(
                 active,
                 "failed",
@@ -894,7 +892,7 @@ impl<'a> Controller<'a> {
             );
         }
         let response: Response =
-            match crate::http::operator::parse_unique_json(output.as_bytes()).and_then(decode) {
+            match crate::http::operator::parse_unique_json(&output).and_then(decode) {
                 Ok(response) => response,
                 Err(_) => {
                     return self.finish(

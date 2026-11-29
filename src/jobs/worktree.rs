@@ -136,6 +136,7 @@ pub(super) struct Worktree {
     pub repo: PathBuf,
     pub path: PathBuf,
     armed: bool,
+    snapshot: bool,
 }
 impl Worktree {
     pub fn create(repo: &Path, id: &str) -> io::Result<Self> {
@@ -147,6 +148,7 @@ impl Worktree {
             repo: repo.to_owned(),
             path,
             armed: true,
+            snapshot: false,
         };
         git(
             repo,
@@ -164,12 +166,33 @@ impl Worktree {
     pub fn disarm(&mut self) {
         self.armed = false;
     }
+
+    pub fn snapshot(repo: &Path, id: &str, commit: &str, tree: &str) -> io::Result<Self> {
+        let path = base()?.join(id);
+        if path.try_exists()? || !super::store::valid_id(id) {
+            return Err(invalid());
+        }
+        let result = Self { repo:repo.to_owned(), path, armed:true, snapshot:true };
+        super::snapshot::export(repo,commit,tree,&result.path)?;
+        Ok(result)
+    }
 }
 impl Drop for Worktree {
     fn drop(&mut self) {
         if self.armed {
-            let _ = remove(&self.repo, &self.path);
+            let _ = if self.snapshot { remove_snapshot(&self.path) } else { remove(&self.repo, &self.path) };
         }
+    }
+}
+pub(super) fn remove_snapshot(path: &Path) -> io::Result<()> {
+    if path.parent() != Some(base()?.as_path())
+        || !path.file_name().and_then(|s|s.to_str()).is_some_and(super::store::valid_id) {
+        return Err(invalid());
+    }
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind()==ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 pub(super) fn remove(repo: &Path, path: &Path) -> io::Result<()> {

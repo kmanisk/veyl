@@ -1,5 +1,9 @@
 # Gate 3d status
 
+## CoS M8 development build — ready for independent audit (PARTIAL)
+
+Candidate candidate/cos-orchestration-m8, based on independently accepted Step 1 e6452f8. Scoped remote admission for fixed Standard worker/reviewer profiles; bounded pinned Git exports, read-only reviewer snapshot, real concurrent isolated workers, receipt-gated ACK, signed stdout recovery. Exact optimized ../preview/veyl SHA256 1a68c77c47f447569c4035d28835f299ddaa9a2def239d0264576e9e0dc64933. BridgeDev 25/25 hook integration (including separate three-worker test), 15/15 applicable release integration, 163/163 Rust, guard 7/7, Clippy clean, original 28 + independent 10 supplemental pins verified. [Contract](COS_M8_DEVELOPMENT_CONTRACT.md), [handoff](COS_M8_BUILD_HANDOFF.md). Full locked runtime, active footprint, pinned M8 performance, scoped chaos/mutations and independent acceptance pending. No production changes.
+
 ## CoS combined M4–M7 increments (PARTIAL)
 
 Candidate candidate/cos-orchestration-m4-m7. Retention pin + resource/native authority binding fix; opt-in independent review gate, durable bounded worker inbox, head/tail output, bounded static read batch. Exact optimized ../preview/veyl SHA256 4dd2351910c503e94e228b9918eed034583394cc7da79cc9088d45c82ecc28ba. BridgeDev 23/23 hook integration, 14/14 applicable release integration, 163/163 Rust, Clippy clean, 28/28 locked pins. [Receipt](COS_M4_M7_ACCEPTANCE.md), [contract](COS_M5_M7_CONTRACT.md). M3b remote job admission, actual M5 worker execution, immutable M4 check checkout, broader OAuth/Code Mode and final M8 remain open. No production changes.

@@ -2270,10 +2270,23 @@ fn dispatch_tools(
             }
             let tool = tool?;
             #[cfg(target_os = "linux")]
+            if tool == Tool::ReviewRun {
+                return Some(match crate::goals::review::launch(
+                    state.policy.path(),settings,client,state.jobs.as_ref(),
+                    args.cloned().unwrap_or_else(||serde_json::json!({})),
+                    |id,phase|state.mutations.record_runtime_mode(&client.id,
+                        &format!("review_run/{id}"),"standard",phase),
+                ){
+                    Ok(value)=>tool_text(false,&value.to_string()),
+                    Err(error)=>tool_text(true,&error),
+                });
+            }
+            #[cfg(target_os = "linux")]
             if tool == Tool::WorkerInbox {
                 return Some(match crate::goals::workers::call(
                     state.policy.path(), settings, client,
                     args.cloned().unwrap_or_else(|| serde_json::json!({})),
+                    state.jobs.as_ref(),
                     |id, phase| state.mutations.record_runtime_mode(&client.id,
                         &format!("worker_inbox/{id}"), "standard", phase),
                 ) {
@@ -2509,6 +2522,7 @@ fn dispatch_tools(
                         owner,
                         root,
                         JobPolicy {
+                            scoped_operation: None,
                             goal_binding: None,
                             oauth_family:oauth_owner.is_some(),
                             native_authority: None,
@@ -2676,6 +2690,7 @@ fn privileged_tool(
                             owner,
                             root,
                             JobPolicy {
+                                scoped_operation: None,
                                 goal_binding: None,
                                 native_authority: if full && oauth_grant.is_none() {
                                     client.yolo_revision.as_deref().map(|revision| (state.policy.path(), revision))
@@ -2919,7 +2934,7 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
 }
 
 fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
-    if tool == Tool::WorkerInbox {
+    if matches!(tool,Tool::WorkerInbox|Tool::ReviewRun) {
         #[cfg(target_os = "linux")]
         return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
             && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()

@@ -117,10 +117,9 @@ class DurableGoals(unittest.TestCase):
     def test_independent_review_requires_signed_check_and_operator(self):
         f = self.f
         f.stop(self.gateway)
-        f.doc["clients"][1]["tools"].extend(["job_start", "job_wait", "job_logs", "job_status"])
         # Preserve the already approved primary mode instead of rewriting its grant.
         config = json.loads(f.config.read_text())
-        config["clients"][1]["tools"] = f.doc["clients"][1]["tools"]
+        config["clients"][1]["tools"] = ["review_run","job_wait","job_logs","job_status","list_jobs"]
         config["job_profiles"]["check"] = {
             "executable": "/usr/bin/cat", "args": ["expected.txt"], "timeout_seconds": 4}
         f.config.write_text(json.dumps(config))
@@ -148,16 +147,25 @@ class DurableGoals(unittest.TestCase):
         review("prepare", gid, goal["revision"], "secondary", "check", digest, success=False)
         review("prepare", gid, goal["revision"], "primary", "check", digest, "--confirm-review", success=False)
         wrong = review("prepare", gid, goal["revision"], "secondary", "check", "0"*64, "--confirm-review")
-        wrong_job = self.call("job_start", {"profile":"check","request_id":wrong["review"]["request_id"]}, other=True)
+        wrong_job = self.call("review_run", {"goal_id":gid,"request_id":wrong["review"]["request_id"]}, other=True)
         self.call("job_wait", {"job_id":wrong_job["job_id"],"timeout_seconds":5}, other=True)
-        review("accept", gid, wrong["revision"], "--confirm-review", success=False)
-        plan = review("prepare", gid, wrong["revision"], "secondary", "check", digest, "--confirm-review")
+        wrong_rev=self.call("goal_get",{"goal_id":gid})["revision"]
+        review("accept", gid, wrong_rev, "--confirm-review", success=False)
+        plan = review("prepare", gid, wrong_rev, "secondary", "check", digest, "--confirm-review")
         self.assertEqual(plan["state"], "paused")
         rev = plan["revision"]
         review("accept", gid, rev, "--confirm-review", success=False)
         self.call("goal_complete", {"goal_id": gid, "revision": rev}, fail=True)
-        job = self.call("job_start", {"profile": "check", "request_id": plan["review"]["request_id"]}, other=True)
+        self.call("job_start", {"profile":"check","request_id":plan["review"]["request_id"]},other=True,fail=True)
+        # Change the source after preparation; the job must still see the
+        # original committed bytes in its private read-only snapshot.
+        (f.workspace/"expected.txt").write_text("changed after preparation\n")
+        job = self.call("review_run", {"goal_id":gid, "request_id": plan["review"]["request_id"]}, other=True)
+        self.assertEqual(self.call("review_run",{"goal_id":gid,"request_id":plan["review"]["request_id"]},other=True)["job_id"],job["job_id"])
         self.call("job_wait", {"job_id": job["job_id"], "timeout_seconds": 5}, other=True)
+        self.assertEqual(self.call("job_logs",{"job_id":job["job_id"]},other=True)["stdout"],"fixture verified\n")
+        (f.workspace/"expected.txt").write_text("fixture verified\n")
+        rev=self.call("goal_get",{"goal_id":gid})["revision"]
         review("accept", gid, rev - 1, "--confirm-review", success=False)
         (f.workspace / "untracked.txt").write_text("dirty")
         review("accept", gid, rev, "--confirm-review", success=False)

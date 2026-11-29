@@ -126,6 +126,16 @@ impl Jobs {
             hash.update(id.as_bytes());
             format!("{:x}", hash.finalize())
         });
+        if let Some(operation) = policy.scoped_operation
+            && (!operation.valid() || request_id != Some(operation.request_id.as_str())
+                || worktree_repo != Some(root.path()) || policy.full || policy.yolo
+                || policy.native_authority.is_some() || policy.oauth_family || policy.session.is_some()
+                || policy.broad.is_some() || !policy.workspace_mounts.is_some_and(|r| r.is_empty())
+                || policy.goal_binding.is_some() || self.scopes.is_none()
+                || !operation.matches_profile(&name, &profile))
+        {
+            return Err(invalid());
+        }
         if let Some(expected) = policy.goal_binding
             && (request_key.is_none() || name != "task_run" || !policy.full
                 || policy.native_authority.is_none()
@@ -142,6 +152,7 @@ impl Jobs {
                 if request_key.is_some() && receipt.request_key == request_key {
                     if receipt.client_id != owner
                         || receipt.goal_binding.as_deref() != policy.goal_binding
+                        || receipt.scoped_operation.as_ref() != policy.scoped_operation
                         || receipt.oauth_family != policy.oauth_family
                         || receipt.oauth_bounded_workspace != policy.oauth_bounded_workspace
                         || receipt.ephemeral_worktree != worktree_repo.is_some()
@@ -208,7 +219,10 @@ impl Jobs {
         }
         let job_id = random_hex()?;
         let mut worktree = worktree_repo
-            .map(|repo| super::worktree::Worktree::create(repo, &job_id))
+            .map(|repo| match policy.scoped_operation {
+                Some(operation) => super::worktree::Worktree::snapshot(repo, &job_id, &operation.commit, &operation.tree),
+                None => super::worktree::Worktree::create(repo, &job_id),
+            })
             .transpose()?;
         let worktree_root = worktree
             .as_ref()
@@ -248,7 +262,8 @@ impl Jobs {
             launch_nonce: random_hex()?,
             request_key,
             goal_binding: policy.goal_binding.map(str::to_owned),
-            goal_pending: policy.goal_binding.is_some(),
+            goal_pending: policy.goal_binding.is_some() || policy.scoped_operation.is_some(),
+            scoped_operation: policy.scoped_operation.cloned(),
             runner: None,
             child: None,
             cancel_requested: false,
@@ -306,6 +321,7 @@ impl Jobs {
             isolated: receipt.isolated,
             broad: receipt.broad.clone(),
             sandbox_roots,
+            scoped_operation: receipt.scoped_operation.clone(),
         };
         if start_runner(launch, lease, scope).is_err() {
             let mut failed = receipt;

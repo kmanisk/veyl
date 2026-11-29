@@ -64,6 +64,8 @@ pub(super) struct Receipt {
     pub goal_binding: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_operation: Option<super::ScopedOperation>,
     pub runner: Option<Identity>,
     pub child: Option<Identity>,
     pub cancel_requested: bool,

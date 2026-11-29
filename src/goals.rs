@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::tools::registry::Tool;
 
 mod handoff;
-mod review;
+pub(crate) mod review;
 mod runner;
 pub(crate) mod workers;
 

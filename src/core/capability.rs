@@ -6,6 +6,7 @@ pub enum Action {
     ListTools,
     BatchRead,
     WorkerInbox,
+    ReviewRun,
     ReadFile,
     SearchFiles,
     GitInspect,

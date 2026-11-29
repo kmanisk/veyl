@@ -117,13 +117,16 @@ explicit retry decision. Remote runner admission fencing and evidence-gated
 completion are not implemented by this checkpoint. See
 development/COS_M2_CONTRACT_ADDENDUM.md.
 
-## Combined orchestration candidate (M4–M7 increments)
+## Combined orchestration candidate (M8 development)
 
 New foreground goal receipts remain retention-pinned until durable result
 publication. Recovery checks the original native authorization revision,
 resource ceilings, command and workspace. A crash after result publication
 can leave a conservative pin; reopening that controller retries release.
 Old unmarked receipts are not retroactively protected.
+Controller recovery verifies terminal stdout against the signed length and
+SHA-256 digest before accepting a result. Missing or mismatched evidence
+holds the operation uncertain without automatic replay.
 
 ### Independent review
 
@@ -137,14 +140,18 @@ veyl goal review prepare ID REVISION REVIEWER PROFILE EXPECTED_STDOUT_SHA256 --c
 veyl goal review accept ID REVIEW_REVISION --confirm-review
 ```
 
-Between those commands the reviewer starts the named configured job profile
-using the returned review request_id and waits for its terminal receipt. The
-accept command requires exit 0, exact stdout hash, empty stderr, no truncation,
-matching signed profile/owner/workspace receipt, unchanged clean Git snapshot
-and explicit signoff. Ordinary goal revisions invalidate a prepared check.
-The review is a snapshot check, not a hermetic proof of the checkout during
-execution. Independent immutable worktree admission and multiple independent
-checks remain future work. Handoff import never transfers review proof.
+Grant the distinct Standard reviewer `review_run` and only its own job
+observation/cancellation tools. Do not grant generic execution or file tools
+to that principal. Call `review_run` with the prepared goal_id and request_id.
+Admission persists the intent before starting the configured check; repeated
+calls only reconcile the original signed receipt. The check runs against a
+bounded, private, read-only export of the pinned Git commit/tree, without
+checkout filters, symlinks, submodules or .git metadata. The accept command
+requires successful execution, exact stdout hash, empty stderr, no truncation,
+matching scoped receipt, unchanged clean source commit/tree and explicit local
+signoff at the current revision. Ordinary goal revisions invalidate a plan.
+Handoff import never transfers review proof. The snapshot is not a hermetic
+build environment or a defense against ambient unsandboxed same-UID processes.
 
 ### Worker inbox
 
@@ -176,6 +183,26 @@ of up to eight individually permitted native read calls with name and
 arguments. It stops on errors or budget (32 KiB input, 128 KiB inner JSON
 result, three-second cooperative inter-call deadline). No scripts, mutations,
 upstream tools or recursive batching. No automatic OAuth grant.
+
+### Scoped worker execution
+
+Use the optional `--profile PROFILE` on a confirmed worker offer to bind
+a fixed configured noninteractive job to the current clean Git commit/tree.
+The worker must be a dedicated Standard principal with explicit worker_inbox
+and only its own job observation/cancellation tools. An offer without a
+profile remains context-only. After polling, use action dispatch with the
+same goal_id, sequence and claim. The server chooses the profile, snapshot
+and resource limits; no caller-supplied command or mode is accepted. A
+persisted dispatch can reconcile only its exact signed receipt, not relaunch.
+The worker executes offline in its own disposable writable snapshot with
+CPU/memory ceilings enforced by a transient user scope. An ack for a
+profile-bound offer requires a successful terminal receipt and cleanup.
+The source checkout is not modified and worker edits are not merged.
+Pause/cancel fences new dispatch and acknowledgement; already admitted jobs
+retain the ordinary job cancellation lifecycle. Uncertain or abandoned
+receipts can remain conservatively pinned pending operator reconciliation.
+These new paths require working Bubblewrap and local user resource scopes;
+they refuse admission when isolation is unavailable.
 
 ## Run a goal from the terminal
 

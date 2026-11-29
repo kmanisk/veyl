@@ -9,6 +9,7 @@ pub enum Tool {
     ReadFile,
     BatchRead,
     WorkerInbox,
+    ReviewRun,
     SearchFiles,
     GitInspect,
     SystemInfo,
@@ -92,10 +93,11 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 83] = [
+    pub const ALL: [Self; 84] = [
         Self::ReadFile,
         Self::BatchRead,
         Self::WorkerInbox,
+        Self::ReviewRun,
         Self::SearchFiles,
         Self::GitInspect,
         Self::SystemInfo,
@@ -187,6 +189,7 @@ impl Tool {
             Self::ReadFile => "read_file",
             Self::BatchRead => "batch_read",
             Self::WorkerInbox => "worker_inbox",
+            Self::ReviewRun => "review_run",
             Self::SearchFiles => "search_files",
             Self::GitInspect => "git_inspect",
             Self::SystemInfo => "system_info",
@@ -275,6 +278,7 @@ impl Tool {
             Self::ReadFile => Action::ReadFile,
             Self::BatchRead => Action::BatchRead,
             Self::WorkerInbox => Action::WorkerInbox,
+            Self::ReviewRun => Action::ReviewRun,
             Self::SearchFiles => Action::SearchFiles,
             Self::GitInspect => Action::GitInspect,
             Self::SystemInfo => Action::SystemInfo,
@@ -478,10 +482,15 @@ impl Tool {
 
     pub fn schema(self) -> Value {
         match self {
+            Self::ReviewRun => json!({
+                "name":self.name(),"description":"Run or reconcile an exact prepared independent review against a read-only pinned Git snapshot. No caller-supplied command.",
+                "inputSchema":{"type":"object","properties":{"goal_id":{"type":"string"},"request_id":{"type":"string","minLength":64,"maxLength":64}},"required":["goal_id","request_id"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false}
+            }),
             Self::WorkerInbox => json!({
-                "name":self.name(),"description":"Poll or acknowledge an exact locally offered worker task. Does not grant jobs or owner authority.",
+                "name":self.name(),"description":"Poll, dispatch an operator-approved fixed profile, or acknowledge an exact locally offered worker task. Does not inherit owner authority.",
                 "inputSchema":{"type":"object","properties":{
-                    "action":{"enum":["poll","ack"]},"goal_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
+                    "action":{"enum":["poll","dispatch","ack"]},"goal_id":{"type":"string"},"sequence":{"type":"integer","minimum":1},
                     "claim":{"type":"string","minLength":32,"maxLength":32},"result":{"type":"string","maxLength":1024}},
                     "required":["action","goal_id","sequence"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false}

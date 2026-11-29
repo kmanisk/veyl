@@ -6,14 +6,15 @@ use crate::http::operator::{PolicyFile, verify_approvals};
 use mcp_gateway::security::audit::AuditSink;
 use mcp_gateway::security::policy::ExecutionMode;
 use std::ffi::OsString;
+use crate::jobs::{Jobs, ScopedOperation, review_snapshot, scoped_root_safe};
 
 const MAX_ACTIVE: usize = 3;
 const MAX_RETAINED: usize = 12;
-const USAGE: &str = "Usage: veyl goal worker offer ID REVISION CLIENT MESSAGE --confirm-offer [--config PATH]";
+const USAGE: &str = "Usage: veyl goal worker offer ID REVISION CLIENT MESSAGE [--profile PROFILE] --confirm-offer [--config PATH]";
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase { Offered, Claimed, Acknowledged, Cancelled }
+enum Phase { Offered, Claimed, Dispatching, Acknowledged, Cancelled }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,18 +28,30 @@ struct Offer {
     claim: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<ScopedOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<WorkerProof>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerProof { job_id:String, receipt_sha256:String }
+
 impl Offer {
-    fn active(&self) -> bool { matches!(self.phase, Phase::Offered | Phase::Claimed) }
+    fn active(&self) -> bool { matches!(self.phase, Phase::Offered | Phase::Claimed | Phase::Dispatching) }
     fn valid(&self) -> bool {
         self.sequence > 0 && text(&self.worker, 128) && hex(&self.binding, 64)
             && text(&self.message, 1024)
             && self.claim.as_ref().is_none_or(|s| hex(s, 32))
             && self.result.as_ref().is_none_or(|s| text(s, 1024))
+            && self.operation.as_ref().is_none_or(|o|o.valid() && !o.read_only)
+            && self.proof.as_ref().is_none_or(|p|is_id(&p.job_id) && hex(&p.receipt_sha256,64))
+            && (self.proof.is_some() == (self.operation.is_some() && self.phase==Phase::Acknowledged))
             && match self.phase {
                 Phase::Offered => self.claim.is_none() && self.result.is_none(),
                 Phase::Claimed => self.claim.is_some() && self.result.is_none(),
+                Phase::Dispatching => self.operation.is_some() && self.claim.is_some() && self.result.is_none(),
                 Phase::Acknowledged => self.claim.is_some() && self.result.is_some(),
                 Phase::Cancelled => self.result.is_none(),
             }
@@ -83,7 +96,7 @@ impl Inbox {
         }
         self.sequence = sequence;
         self.offers.push(Offer { sequence, worker: worker.into(), binding, message,
-            phase: Phase::Offered, claim: None, result: None });
+            phase: Phase::Offered, claim: None, result: None, operation:None, proof:None });
         Ok(sequence)
     }
 }
@@ -113,11 +126,12 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     let worker_id = words.next().ok_or(USAGE)??;
     let message = words.next().ok_or(USAGE)??;
     if !is_id(id) || revision == 0 || !text(message, 1024) { return Err(USAGE.into()); }
-    let (mut config, mut confirm) = (None, false);
+    let (mut config, mut confirm, mut profile) = (None, false, None);
     while let Some(word) = words.next() {
         match word? {
             "--config" if config.is_none() => config = Some(PathBuf::from(words.next().ok_or(USAGE)??)),
             "--confirm-offer" if !confirm => confirm = true,
+            "--profile" if profile.is_none() => profile=Some(words.next().ok_or(USAGE)??),
             _ => return Err(USAGE.into()),
         }
     }
@@ -142,7 +156,18 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         .ok_or("Choose a distinct enabled static Standard worker with matching workspace and explicit inbox grant")?;
     let seq = goal.workers.sequence.checked_add(1).ok_or("Worker sequence exhausted")?;
     let key = binding(goal, worker, seq);
+    let operation=if let Some(name)=profile {
+        if !scoped_root_safe(&settings){return Err("Private snapshot overlaps configured Standard roots".into());}
+        let (_,profiles)=settings.jobs.as_ref().ok_or("Jobs unavailable")?;
+        let spec=profiles.review_profile(name).ok_or("Bounded configured worker profile required")?;
+        let (commit,tree)=review_snapshot(&goal.workspace).map_err(|_|"Worker offer requires clean Git workspace")?;
+        let request_id=format!("{:x}",Sha256::digest(json!(["veyl-worker-dispatch-v1",key,spec,commit,tree]).to_string().as_bytes()));
+        let op=ScopedOperation{request_id,commit,tree,profile:spec,read_only:false};
+        if !op.eligible(worker){return Err("Worker needs explicit bounded Standard job grant".into());}
+        Some(op)
+    }else{None};
     goal.workers.offer(worker_id, key, message.into())?;
+    goal.workers.offers.last_mut().ok_or("Offer unavailable")?.operation=operation;
     goal.revision = revision.checked_add(1).ok_or("Goal revision overflow")?;
     goal.updated_at = crate::http::unix_seconds().max(goal.updated_at);
     publish(&store, &registry, id, &|id, phase| audit.record_runtime_mode(
@@ -156,16 +181,19 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Poll { goal_id: String, sequence: u64 },
+    Dispatch { goal_id:String, sequence:u64, claim:String },
     Ack { goal_id: String, sequence: u64, claim: String, result: String },
 }
 
 pub(crate) fn call(
     config: &Path, settings: &Configuration, worker: &Client, args: Value,
+    jobs:Option<&Jobs>,
     record: impl Fn(&str, AuditPhase) -> bool,
 ) -> Result<Value, String> {
     let request: Request = decode(args)?;
     let (id, seq) = match &request {
-        Request::Poll { goal_id, sequence } | Request::Ack { goal_id, sequence, .. } => (goal_id, *sequence),
+        Request::Poll { goal_id, sequence } | Request::Ack { goal_id, sequence, .. }
+        | Request::Dispatch {goal_id,sequence,..} => (goal_id,*sequence),
     };
     const DENIED: &str = "Worker offer unavailable or stale";
     if !is_id(id) || seq == 0 { return Err(DENIED.into()); }
@@ -175,11 +203,34 @@ pub(crate) fn call(
     if !eligible(worker, goal) || !running(goal.state) || goal.execution.is_active()
         || !settings.clients.iter().any(|c| c.id == goal.owner && c.root == goal.workspace
             && !c.is_disabled() && c.expires_at > crate::http::unix_seconds())
-    { return Err(DENIED.into()); }
+    { let _=record(&format!("{id}/{seq}/denied"),AuditPhase::Failure); return Err(DENIED.into()); }
     let key = binding(goal, worker, seq);
     let offer = goal.workers.offers.iter_mut().find(|o| o.sequence == seq
-        && o.worker == worker.id && o.binding == key).ok_or(DENIED)?;
+        && o.worker == worker.id && o.binding == key).ok_or_else(|| {
+            let _=record(&format!("{id}/{seq}/denied"),AuditPhase::Failure); DENIED
+        })?;
+    if let Request::Dispatch {ref claim,..}=request {
+        if offer.claim.as_ref()!=Some(claim) || !matches!(offer.phase,Phase::Claimed|Phase::Dispatching) {
+            let _=record(&format!("{id}/{seq}/denied"),AuditPhase::Failure);
+            return Err(DENIED.into());
+        }
+        let operation=offer.operation.clone().ok_or("Context-only offer cannot dispatch jobs")?;
+        if !operation.eligible(worker) || !scoped_root_safe(settings){return Err(DENIED.into());}
+        let jobs=jobs.ok_or("Scoped jobs unavailable")?;
+        if offer.phase==Phase::Dispatching {
+            return jobs.scoped_status(&worker.id,&goal.workspace,&operation)?
+                .ok_or("Scoped dispatch uncertain; no automatic replay".into());
+        }
+        offer.phase=Phase::Dispatching;
+        goal.revision=goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
+        goal.updated_at=crate::http::unix_seconds().max(goal.updated_at);
+        publish(&store,&registry,id,&|id,phase|record(&format!("{id}/{seq}/dispatch"),phase))?;
+        // The goal-store lock is retained through receipt publication. A
+        // repeated request only reconciles; no persisted dispatch can relaunch.
+        return jobs.scoped_start(worker,&operation);
+    }
     let mut changed = false;
+    let mut release=None;
     match request {
         Request::Poll { .. } => {
             if offer.phase == Phase::Offered {
@@ -188,7 +239,7 @@ pub(crate) fn call(
                 offer.claim = Some(nonce.iter().map(|b| format!("{b:02x}")).collect());
                 offer.phase = Phase::Claimed;
                 changed = true;
-            } else if offer.phase != Phase::Claimed {
+            } else if !matches!(offer.phase,Phase::Claimed|Phase::Dispatching) {
                 return Err(DENIED.into());
             }
         }
@@ -196,7 +247,24 @@ pub(crate) fn call(
             if !hex(claim, 32) || !text(result, 1024) || offer.claim.as_ref() != Some(claim) {
                 return Err(DENIED.into());
             }
-            if offer.phase == Phase::Claimed {
+            if offer.phase == Phase::Dispatching {
+                let operation=offer.operation.as_ref().ok_or(DENIED)?;
+                let jobs=jobs.ok_or("Scoped jobs unavailable")?;
+                let status=jobs.scoped_status(&worker.id,&goal.workspace,operation)?
+                    .ok_or("Scoped dispatch uncertain; no automatic replay")?;
+                if status["state"]!="completed" || status["exit_code"]!=0
+                    || status["worktree_cleaned"]!=true || status["resource_ceilings"]["cpu_percent"]!=operation.profile.cpu_percent
+                    || status["resource_ceilings"]["memory_bytes"]!=operation.profile.memory_bytes {
+                    return Err("Scoped job has no verified successful terminal receipt".into());
+                }
+                let job_id=status["job_id"].as_str().ok_or(DENIED)?.to_owned();
+                let receipt_sha256=status["receipt_sha256"].as_str().ok_or(DENIED)?.to_owned();
+                offer.proof=Some(WorkerProof{job_id:job_id.clone(),receipt_sha256});
+                release=Some((job_id,operation.clone()));
+                offer.phase=Phase::Acknowledged;
+                offer.result=Some(result.clone());
+                changed=true;
+            } else if offer.phase == Phase::Claimed && offer.operation.is_none() {
                 offer.phase = Phase::Acknowledged;
                 offer.result = Some(result.clone());
                 changed = true;
@@ -204,9 +272,11 @@ pub(crate) fn call(
                 return Err(DENIED.into());
             }
         }
+        Request::Dispatch {..} => unreachable!(),
     }
     let response = json!({"goal_id":id,"sequence":seq,"phase":offer.phase,
-        "claim":offer.claim,"message":offer.message,"reported_result":offer.result});
+        "claim":offer.claim,"message":offer.message,"reported_result":offer.result,
+        "operation":offer.operation,"proof":offer.proof});
     if changed {
         goal.revision = goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
         goal.updated_at = crate::http::unix_seconds().max(goal.updated_at);
@@ -216,6 +286,9 @@ pub(crate) fn call(
         if !record(&key, AuditPhase::Intent) || !record(&key, AuditPhase::Success) {
             return Err("Worker inbox audit unavailable".into());
         }
+    }
+    if let Some((job_id,op))=release && let Some(jobs)=jobs {
+        let _=jobs.release_scoped_pin(&worker.id,&job_id,&op);
     }
     Ok(response)
 }

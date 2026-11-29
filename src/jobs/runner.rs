@@ -49,6 +49,8 @@ pub(super) struct Launch {
     pub isolated: bool,
     pub broad: Option<super::broad::Broad>,
     pub sandbox_roots: Vec<RootIdentity>,
+    #[serde(default)]
+    pub scoped_operation: Option<super::ScopedOperation>,
 }
 
 pub(crate) fn run_worker() -> io::Result<()> {
@@ -104,6 +106,11 @@ pub(crate) fn run_worker() -> io::Result<()> {
             || receipt.isolated != launch.isolated
             || receipt.broad != launch.broad
             || receipt.sandbox_roots != launch.sandbox_roots
+            || receipt.scoped_operation != launch.scoped_operation
+            || receipt.scoped_operation.as_ref().is_some_and(|operation|
+                !operation.valid() || !operation.matches_profile(&receipt.profile, &launch.profile)
+                || !launch.scoped || !launch.isolated || receipt.full || receipt.yolo
+                || !receipt.ephemeral_worktree || !launch.sandbox_roots.is_empty())
         {
             return Err(invalid());
         }
@@ -224,6 +231,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
                 &launch.sandbox_roots,
                 executable,
                 args,
+                launch.scoped_operation.as_ref().is_some_and(|op|op.read_only),
             ) {
                 Ok(sandbox) => sandbox,
                 Err(_) => return finish(&job, &mut audit, receipt, State::Failed),

@@ -136,12 +136,13 @@ impl Sandbox {
         others: &[RootIdentity],
         executable: &str,
         args: &[String],
+        read_only: bool,
     ) -> io::Result<Self> {
         validate_executable(executable)?;
         let mut sandbox = Self::new()?;
-        sandbox.mount(root, cwd)?;
+        sandbox.mount(root, cwd, read_only)?;
         for candidate in others {
-            sandbox.mount(candidate, &candidate.handle()?)?;
+            sandbox.mount(candidate, &candidate.handle()?, false)?;
         }
         sandbox.command.arg("--chdir").arg(root.path());
         sandbox
@@ -151,7 +152,7 @@ impl Sandbox {
         Ok(sandbox)
     }
 
-    fn mount(&mut self, root: &RootIdentity, handle: &OwnedFd) -> io::Result<()> {
+    fn mount(&mut self, root: &RootIdentity, handle: &OwnedFd, read_only: bool) -> io::Result<()> {
         let path = root.path();
         let reserved = [
             "/usr", "/lib", "/lib64", "/bin", "/proc", "/dev", "/etc", "/sys", "/run",
@@ -164,7 +165,7 @@ impl Sandbox {
             return Err(unsupported());
         }
         no_nested_mount(path)?;
-        self.pass("--bind-fd", handle)?;
+        self.pass(if read_only {"--ro-bind-fd"} else {"--bind-fd"}, handle)?;
         self.command.arg(path);
         Ok(())
     }
