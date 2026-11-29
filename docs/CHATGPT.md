@@ -1,14 +1,43 @@
 # Connect ChatGPT to Veyl through Tailscale Funnel
 
+## Set up an independent hostname
+
+Install the distribution's Tailscale package. Use your own Tailscale
+account on a tailnet with MagicDNS, HTTPS and Funnel enabled.
+
+```sh
+veyl tailnet login --hostname veyl
+veyl up --managed-tailnet --public-port 443
+```
+
+Follow the Tailscale sign-in prompt and use the exact public MCP URL
+printed by Veyl. The name is a configurable host label and Tailscale
+supplies the full DNS hostname. Port 443 is the verified ChatGPT
+setup. The gateway can also select authorized ports 8443 or 10000
+for clients that support them. Use `veyl up --service` for startup at
+user service boot, `veyl status` for health, and `veyl down` to stop.
+The private userspace daemon exits with the gateway. Version 0.9.2-beta
+retains the systemd sandbox and verifies fixed Tailscale executables before
+namespace entry. When upgrading an existing generated unit, finish active
+jobs, stop Veyl, update the executable, and run `veyl service install`
+before starting the managed issuer. Custom unit overrides are refused;
+the byte-exact legacy generated unit is backed up during migration.
+
+For an existing issuer, follow the
+[managed Tailnet migration procedure](development/MANAGED_TAILNET_2026-11-29.md).
+
 ## Connect with one code
 
 1. From the workspace you want to share, run `veyl up`. Veyl reuses your
    saved workspace and HTTPS endpoint on later starts. You can select a
-   workspace on first run with `--root PATH`.
+   workspace on first run with `--root PATH`. Select an independent Funnel
+   port using `--tailscale --public-port 443|8443|10000` (choose one number).
+   If omitted on fresh setup, Veyl selects a free authorized port. It never
+   shares another service's listener in this independent flow.
 2. In ChatGPT, add a custom MCP plugin using the `PUBLIC_MCP_URL` printed
-   by Veyl. For a shared HTTPS :443 installation, the URL is
-   `https://<host>/veyl-oauth/mcp`. Select OAuth if ChatGPT asks, then
-   start the tool scan or connection.
+   by Veyl, for example `https://<host>:10000/mcp` (standard HTTPS port 443
+   has no port suffix). Select OAuth, then start the connection. Advanced
+   OAuth settings are not part of the intended workflow.
 3. The Veyl authorization page opened by ChatGPT displays a code. Run
    `veyl connect` in another terminal and paste the code at the prompt.
    `veyl connect CODE` also works. The prompt keeps it out of shell history.
@@ -44,6 +73,22 @@ authorization page as part of the connection. Account and workspace
 settings control custom plugin and tool availability.
 [OpenAI authentication guide](https://developers.openai.com/plugins/build/auth)
 
+## Diagnose automatic OAuth discovery
+
+For a temporary, approved service run, set `VEYL_OAUTH_HTTP_TRACE=1`
+in the gateway process environment at startup. Then retry the same URL
+in ChatGPT and read the OAuth events:
+
+```sh
+journalctl --user -u veyl.service --since '5 minutes ago'   --grep 'VEYL_OAUTH_HTTP'
+```
+
+An event starts once Hyper has parsed an OAuth HTTP request. It reports
+a fixed route and stage, response status and duration. Confirm the trace
+with a metadata GET or an anonymous MCP request before retrying in
+ChatGPT. The first 128 public requests are recorded. The trace does not
+include raw paths, addresses, authorization headers, tokens or codes.
+
 ## Existing bearer and secret-path compatibility
 
 Veyl's public MCP route is opt-in. Use a dedicated Veyl client and
@@ -51,6 +96,10 @@ credential. Keep the dashboard on private Tailscale Serve. Funnel
 requires a tailnet that permits the existing node to expose a supported
 HTTPS port. Veyl reserves the node's existing port 443 and accepts 8443
 or 10000 for its public MCP route. See [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel).
+
+## Change the independent public port
+
+Stop Veyl after active jobs finish. Run `veyl serve change-funnel-port --public-port 10000 --yes` (choose 443, 8443 or 10000), then `veyl up --service`. Use the newly printed URL to create and approve a new OAuth connection. The command retains the old registry, revokes its tokens, preserves static client policy and job/goal records, and selects a fresh registry generation, even when returning to a previously used port. It refuses an occupied target or concurrent gateway and never changes unrelated routes. Retry an interrupted transaction with the same port. This changes the issuer and requires re-pairing; do not edit the state files manually. Tailscale controls the node hostname and supported ports, not Veyl.
 
 ## Configure the dedicated client
 

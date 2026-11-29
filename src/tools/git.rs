@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::http::admission::{Client, Configuration};
 use crate::jobs::GitToolRequest;
-use crate::protected_paths::{Kind, OPTIONAL_DEFAULTS, READONLY_DEFAULTS, is_mandatory};
+use crate::protected_paths::denies_host_path;
 use crate::tools::registry::{Tool, tool_text};
 
 fn pathspec_valid(value: &str) -> bool {
@@ -185,45 +185,6 @@ fn is_readonly_op(tool: Tool, args: &Map<String, Value>) -> bool {
     }
 }
 
-fn is_protected(path: &Path, config: &Path, settings: &Configuration, readonly: bool) -> bool {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if is_mandatory(config, settings, path)
-        || settings
-            .skills
-            .as_ref()
-            .is_some_and(|skills| path.starts_with(skills.path()))
-        || settings
-            .protected_paths
-            .selected(Kind::Optional)
-            .iter()
-            .any(|rule| path.starts_with(&rule.path))
-        || home.as_ref().is_some_and(|home| {
-            OPTIONAL_DEFAULTS
-                .iter()
-                .any(|dir| path.starts_with(home.join(dir)))
-        })
-    {
-        return true;
-    }
-    if !readonly
-        && (settings
-            .protected_paths
-            .selected(Kind::ReadOnly)
-            .iter()
-            .any(|rule| path.starts_with(&rule.path))
-            || home.as_ref().is_some_and(|home| {
-                READONLY_DEFAULTS
-                    .iter()
-                    .any(|dir| path.starts_with(home.join(dir)))
-            }))
-    {
-        return true;
-    }
-    false
-}
-
-
-
 fn resolve_repo(
     requested: Option<&str>,
     config: &Path,
@@ -243,14 +204,14 @@ fn resolve_repo(
         }
     };
     let canonical = fs::canonicalize(&base).map_err(|_| "Repository directory unavailable")?;
-    if !canonical.is_dir() || is_protected(&canonical, config, settings, readonly) {
+    if !canonical.is_dir() || denies_host_path(&canonical, config, settings, readonly) {
         return Err("Protected or unavailable repository directory".into());
     }
 
     match client.mode {
         ExecutionMode::Yolo => {
             let repo = find_git_repo_bounded(&canonical, None)?;
-            if is_protected(&repo, config, settings, readonly) {
+            if denies_host_path(&repo, config, settings, readonly) {
                 return Err("Protected repository root".into());
             }
             let _ = open_absolute_dir(&repo).map_err(|_| "Cannot open repository directory")?;
@@ -276,7 +237,7 @@ fn resolve_repo(
             let _ = open_beneath_dir(&root_fd, rel)
                 .map_err(|_| "Operation outside an approved scope")?;
             let repo = find_git_repo_bounded(&canonical, Some(matching_root))?;
-            if is_protected(&repo, config, settings, readonly) {
+            if denies_host_path(&repo, config, settings, readonly) {
                 return Err("Protected repository root".into());
             }
             Ok(repo)

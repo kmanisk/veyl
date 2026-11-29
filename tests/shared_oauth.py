@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Shared HTTPS OAuth lifecycle & crash-safety suite (fake LocalAPI daemon)."""
 import copy
+import errno
 import hashlib
 import http.server
 import http.client
@@ -272,6 +273,105 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
         self.run_cli("down")
         self.assertEqual(p.wait(timeout=8), 0)
 
+    def test_service_waits_for_tailscale_boot_readiness(self):
+        fk, sock = self.start_fake_tailscale()
+        fk.allow_shared = True
+        listen = "127.0.0.1:" + str(reserved_free_port())
+        p, _, _, _ = self.start_bg(
+            "up", "--root", str(self.workspace), "--tailscale",
+            "--funnel-port", "443", "--funnel-socket", str(sock),
+            "--listen", listen, "--no-ui",
+        )
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        self.assert_routes_disabled(fk)
+        before = fk.snapshot()
+        posts_before = fk.posts
+        fk.backend_state = "Starting"
+        posts_at_readiness = []
+        def become_ready():
+            posts_at_readiness.append(fk.posts)
+            fk.backend_state = "Running"
+        timer = threading.Timer(1.5, become_ready)
+        timer.start()
+        try:
+            p, _, _, _ = self.start_bg(
+                "serve", "--funnel-socket", str(sock), "--listen", listen,
+                env=dict(self.env, INVOCATION_ID="0123456789abcdef0123456789abcdef"),
+            )
+        finally:
+            timer.cancel()
+            timer.join()
+        self.assertEqual(fk.backend_state, "Running")
+        self.assertEqual(posts_at_readiness, [posts_before])
+        self.assertGreater(fk.posts, posts_before)
+        self.assert_routes_active(fk, listen)
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        self.assert_routes_disabled(fk)
+        self.assertEqual(fk.snapshot(), before)
+
+    def test_service_waits_for_missing_localapi_socket(self):
+        fk, sock = self.start_fake_tailscale()
+        fk.allow_shared = True
+        listen = "127.0.0.1:" + str(reserved_free_port())
+        p, _, _, _ = self.start_bg(
+            "up", "--root", str(self.workspace), "--tailscale",
+            "--funnel-port", "443", "--funnel-socket", str(sock),
+            "--listen", listen, "--no-ui",
+        )
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        self.assert_routes_disabled(fk)
+        before = fk.snapshot()
+        posts_before = fk.posts
+        hidden = sock.with_suffix(".waiting")
+        sock.rename(hidden)
+        posts_at_readiness = []
+        def become_ready():
+            posts_at_readiness.append(fk.posts)
+            hidden.rename(sock)
+        timer = threading.Timer(1.5, become_ready)
+        timer.start()
+        try:
+            p, _, _, _ = self.start_bg(
+                "serve", "--funnel-socket", str(sock), "--listen", listen,
+                env=dict(self.env, INVOCATION_ID="0123456789abcdef0123456789abcdef"),
+            )
+        finally:
+            timer.cancel()
+            timer.join()
+            if hidden.exists():
+                hidden.rename(sock)
+        self.assertEqual(posts_at_readiness, [posts_before])
+        self.assert_routes_active(fk, listen)
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        self.assertEqual(fk.snapshot(), before)
+
+    def test_service_does_not_wait_for_permanent_funnel_denial(self):
+        fk, sock = self.start_fake_tailscale()
+        fk.allow_shared = True
+        listen = "127.0.0.1:" + str(reserved_free_port())
+        p, _, _, _ = self.start_bg(
+            "up", "--root", str(self.workspace), "--tailscale",
+            "--funnel-port", "443", "--funnel-socket", str(sock),
+            "--listen", listen, "--no-ui",
+        )
+        self.run_cli("down")
+        self.assertEqual(p.wait(timeout=8), 0)
+        before = fk.snapshot()
+        posts_before = fk.posts
+        fk.funnel_allowed = False
+        r = self.run_cli(
+            "serve", "--funnel-socket", str(sock), "--listen", listen,
+            env=dict(self.env, INVOCATION_ID="0123456789abcdef0123456789abcdef"),
+            ok=False, timeout=5,
+        )
+        self.assertIn("Funnel permission for 443 unavailable", r.stderr)
+        self.assertEqual(fk.posts, posts_before)
+        self.assertEqual(fk.snapshot(), before)
+
     def test_ephemeral_port_rejected(self):
         fk, sock = self.start_fake_tailscale()
         fk.allow_shared = True
@@ -383,6 +483,41 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
         self.assertEqual(p2.wait(timeout=8), 0)
         self.assert_routes_disabled(fk)
 
+    def test_guard_pins_port_during_localapi_outage(self):
+        fk, sock = self.start_fake_tailscale()
+        fk.allow_shared = True
+        port = reserved_free_port()
+        listen = f"127.0.0.1:{port}"
+        p, _, _, _ = self.start_bg(
+            "up", "--root", str(self.workspace), "--tailscale", "--funnel-port", "443",
+            "--funnel-socket", str(sock), "--listen", listen, "--no-ui",
+        )
+        self.assert_routes_active(fk, listen)
+        fk.serve_config_unavailable = True
+        try:
+            p.kill()
+            self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
+            for _ in range(8):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    with self.assertRaises(OSError) as error:
+                        probe.bind(("127.0.0.1", port))
+                    self.assertEqual(error.exception.errno, errno.EADDRINUSE)
+                time.sleep(0.05)
+            self.assert_routes_active(fk, listen)
+        finally:
+            fk.serve_config_unavailable = False
+
+        deadline = time.monotonic() + 5
+        while True:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    self.assertLess(time.monotonic(), deadline, fk.snapshot())
+            time.sleep(0.05)
+        self.assert_routes_disabled(fk)
+
     def start_isolated_session_bg(self, *args):
         cmd = [str(self.BIN), *args]
         p = subprocess.Popen(
@@ -492,6 +627,18 @@ class SharedOAuth(u.UnifiedLifecycleSuite):
             "--funnel-socket", str(sock), "--listen", listen, "--no-ui", ok=False,
         )
         self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(fk.snapshot(), before)
+        # A foreign handler forwarding elsewhere does not require pinning our failed listener.
+        port = int(listen.split(":")[1])
+        deadline = time.monotonic() + 3
+        while True:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
         self.assertEqual(fk.snapshot(), before)
 
         # Foreground :443 conflict must also fail cleanly without modifying routes.

@@ -266,6 +266,29 @@ pub(super) fn lock_empty_issuer(dir:&Path, origin:&str, binding:&str)->Result<St
     Ok(store)
 }
 
+/// Retain the old registry and its audit, but revoke every old token family
+/// before an explicitly authorized issuer cutover. Keep its lifetime lock
+/// until the policy publisher has finished. The existing durable revoke
+/// intent is recoverable and closes runner admission before publication.
+pub(super) fn retire_stopped_issuer(
+    dir: &Path, origin: &str, binding: &str, local: &str,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let store = Store::open_oauth_state(dir)?;
+    let resource = Resource::new(origin).map_err(|_| "Invalid old issuer")?;
+    let (mut durable, registry, _) = Durable::open_locked(
+        store, resource, local, binding, None, false, Some("revoke"),
+    )?;
+    let now = Instant::now();
+    let epoch = durable.begin("revoke", now)
+        .map_err(|_| "Cannot publish issuer retirement intent")?;
+    durable.finish(
+        Transition { operation: "revoke", status: 200, client: None, now, epoch },
+        &registry, &GrantStore::default(),
+    ).map_err(|_| "Cannot confirm old issuer retirement")?;
+    publish()
+}
+
 /// Revoke a single OAuth client from a stopped managed profile cleanly.
 pub(super) fn revoke_stopped_client(
     dir: &Path,

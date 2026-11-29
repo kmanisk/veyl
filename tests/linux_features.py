@@ -163,7 +163,8 @@ class LinuxFeatures(unittest.TestCase):
         session = self.f.connect()
         self.assertFalse(self.f.call("read_file", {"path": str(outside)}, session).get("isError"))
         for target in (self.f.config, secret):
-            self.assertFalse(self.f.call("read_file", {"path": str(target)}, session).get("isError"))
+            self.assertTrue(self.f.call("read_file", {"path": str(target)}, session).get("isError"), target)
+        # The native Linux job below still observes the same two synthetic paths.
         self.assertTrue(self.f.call("write_file", {
             "path": str(readonly / "current"), "content": "unexpected",
         }, session).get("isError"))

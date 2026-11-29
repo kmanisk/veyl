@@ -233,8 +233,13 @@ pub(crate) fn run_worker() -> io::Result<()> {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("LC_ALL", "C");
-            if let Some(home) = launch.native_home.as_ref().filter(|_| receipt.full) {
-                standard.env("HOME", home).env("PATH", format!("{}/.local/bin:{}/.cargo/bin:/usr/local/bin:/usr/bin:/bin", home.display(), home.display()));
+            if receipt.full {
+                if let Some(home) = &launch.native_home {
+                    standard.env("HOME", home);
+                }
+                if let Ok(path) = std::env::join_paths(super::native_search_path(launch.native_home.as_deref())) {
+                    standard.env("PATH", path);
+                }
             }
             &mut standard
         };

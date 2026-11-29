@@ -48,6 +48,7 @@ class FakeDaemon(socketserver.ThreadingUnixStreamServer):
         self.posts = 0
         self.reject_post = False
         self.no_etag = False
+        self.serve_config_unavailable = False
         self.funnel_allowed = True
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
@@ -98,10 +99,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             caps={"funnel":[], "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000":[]}
             if not s.funnel_allowed:
                 caps={}
-            self.send_json(200,{"BackendState":"Running","Self":{"DNSName":HOST+".","CapMap":caps},"CertDomains":[HOST]})
+            self.send_json(200,{"BackendState":getattr(s, "backend_state", "Running"),"Self":{"DNSName":HOST+".","CapMap":caps},"CertDomains":[HOST]})
         elif self.path == API:
             with s.lock:
-                self.send_json(200,s.state,None if s.no_etag else f'"{s.revision}"')
+                if s.serve_config_unavailable:
+                    self.send_json(503, {})
+                else:
+                    self.send_json(200,s.state,None if s.no_etag else f'"{s.revision}"')
         elif self.path == WATCH:
             sid=secrets.token_hex(16)
             with s.lock:

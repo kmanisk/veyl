@@ -27,13 +27,14 @@ pub(crate) fn runtime_health(config: &Path, runtime: &Value) -> Value {
     let result = || -> Result<Value,String> {
         let uri: hyper::Uri = url.parse().map_err(|_|"Invalid runtime URL")?;
         let host = uri.host().ok_or("Missing runtime host")?;
-        let port = uri.port_u16().filter(|p|matches!(p,8443|10000)).ok_or("Invalid runtime port")?;
+        let port = uri.port_u16().unwrap_or(443);
+        if !matches!(port,443|8443|10000) { return Err("Invalid runtime port".into()); }
         let target: SocketAddrV4 = runtime["mcp_listen"].as_str().ok_or("Missing listener")?.parse().map_err(|_|"Invalid listener")?;
         let socket = runtime["tailscale_localapi_socket"].as_str().map(PathBuf::from).unwrap_or_else(||PathBuf::from(SOCKET));
         if !socket.is_absolute() || !socket.symlink_metadata().is_ok_and(|m|std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())) {
             return Err("Runtime LocalAPI socket unavailable".into());
         }
-        let plan = Plan{socket,origin:format!("https://{host}:{port}"),host:host.into(),port};
+        let plan = Plan{socket,origin:dedicated_origin(host,port),host:host.into(),port};
         let expected = plan.config(target)?;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"LocalAPI runtime unavailable")?;
         let (state,_) = rt.block_on(local_request(&plan.socket,Method::GET,API,None,vec![]))?;
@@ -87,29 +88,229 @@ fn free_port(state: &Value, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+// Startup retries are restricted to read-only readiness probes. Do not
+// retry policy, ownership, permission, or configuration failures.
+struct DetectionError {
+    message: String,
+    transient: bool,
+}
+
+impl DetectionError {
+    fn transient(message: impl Into<String>) -> Self {
+        Self { message: message.into(), transient: true }
+    }
+
+    fn local_api(message: String) -> Self {
+        match message.as_str() {
+            "Cannot reach local tailscaled socket"
+            | "Tailscale LocalAPI handshake failed"
+            | "Tailscale LocalAPI request failed"
+            | "Tailscale LocalAPI timed out" => Self::transient(message),
+            _ => message.into(),
+        }
+    }
+}
+
+impl From<String> for DetectionError {
+    fn from(message: String) -> Self {
+        Self { message, transient: false }
+    }
+}
+
+impl From<&str> for DetectionError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+pub(crate) fn dedicated_origin(host:&str, port:u16)->String {
+    if port == 443 {format!("https://{host}")} else {format!("https://{host}:{port}")}
+}
+
+fn is_retired_veyl_443_handler(key: &str, value: &Value) -> bool {
+    let Some(text) = value.as_object().filter(|m| m.len() == 1).and_then(|m| m.get("Text")).and_then(Value::as_str) else {
+        return false;
+    };
+    match key {
+        "/veyl/" => text == "Veyl public MCP disabled",
+        "/veyl/.well-known/veyl-serve" => text.starts_with("Veyl route "),
+        "/veyl-oauth/"
+        | "/.well-known/oauth-protected-resource/veyl-oauth/mcp"
+        | "/.well-known/oauth-authorization-server/veyl-oauth" => text == "Veyl OAuth MCP disabled",
+        "/veyl-oauth/.well-known/veyl-serve" => text.starts_with("Veyl shared OAuth route "),
+        _ => false,
+    }
+}
+
+/// Remove leftover disabled Veyl-only :443 route placeholders when no root `/`
+/// or foreign handler remains on port 443. Never touches BridgeDev or other routes.
+pub(crate) fn clear_retired_veyl_443_tombstones(socket: Option<&Path>) -> Result<(), String> {
+    let socket = socket.unwrap_or_else(|| Path::new(SOCKET));
+    if !socket.is_absolute()
+        || !socket
+            .symlink_metadata()
+            .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()))
+    {
+        return Ok(());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "LocalAPI runtime unavailable")?;
+    rt.block_on(async {
+        let (status, _) = local_request(socket, Method::GET, STATUS, None, vec![]).await?;
+        let host = hostname(&status)?;
+        let (state, etag) = local_request(socket, Method::GET, API, None, vec![]).await?;
+        let mut next = state_object(state)?;
+        let authority = format!("{host}:443");
+        for (_, fg) in entries(&next, "Foreground")? {
+            if entries(fg, "TCP")?.any(|(k, _)| k == "443")
+                || entries(fg, "Web")?.any(|(k, _)| *k == authority)
+            {
+                return Ok(());
+            }
+        }
+        let Some(handlers) = next["Web"].get(&authority).and_then(|v| v.get("Handlers")).and_then(Value::as_object) else {
+            return Ok(());
+        };
+        if handlers.is_empty() || !handlers.iter().all(|(k, v)| is_retired_veyl_443_handler(k, v)) {
+            return Ok(());
+        }
+        if etag.is_empty() || etag == "*" {
+            return Err("Conditional Serve version unavailable".into());
+        }
+        if let Some(web) = next["Web"].as_object_mut() {
+            web.remove(&authority);
+        }
+        if let Some(af) = next.get_mut("AllowFunnel").and_then(Value::as_object_mut) {
+            af.remove(&authority);
+        }
+        if let Some(tcp) = next.get_mut("TCP").and_then(Value::as_object_mut) {
+            tcp.remove("443");
+        }
+        local_request(
+            socket,
+            Method::POST,
+            API,
+            Some(&etag),
+            serde_json::to_vec(&next).map_err(|_| "Invalid Serve config")?,
+        )
+        .await?;
+        Ok(())
+    })
+}
+
 impl Plan {
-    pub fn detect(socket:Option<PathBuf>, requested:Option<u16>)->Result<Self,String>{
-        if requested.is_some_and(|p|!matches!(p,443|8443|10000)){
+    pub(crate) fn retire_shared_for_migration(&self, config: &Path) -> Result<(), String> {
+        if !matches!(self.port, 8443 | 10000) {
+            return Err("Migration requires a dedicated Funnel port".into());
+        }
+        shared::retire_for_migration(config, &self.socket, &self.host)
+    }
+
+    pub fn detect(socket: Option<PathBuf>, requested: Option<u16>) -> Result<Self, String> {
+        Self::detect_once(socket, requested, false).map_err(|error| error.message)
+    }
+
+    pub fn detect_dedicated(socket: Option<PathBuf>, requested: Option<u16>, service: bool) -> Result<Self,String> {
+        if service {Self::detect_service_mode(socket,requested,true)}
+        else {Self::detect_once(socket,requested,true).map_err(|e|e.message)}
+    }
+    pub fn is_shared(&self)->bool {self.port==443 && self.origin.ends_with("/veyl-oauth")}
+
+    /// User units may start before tailscaled is ready. Wait only at startup,
+    /// before publishing routes; no periodic monitor or permission expansion.
+    pub fn detect_for_service(
+        socket: Option<PathBuf>,
+        requested: Option<u16>,
+    ) -> Result<Self, String> {
+        Self::detect_service_mode(socket,requested,false)
+    }
+    fn detect_service_mode(socket:Option<PathBuf>, requested:Option<u16>, dedicated:bool)->Result<Self,String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut reported = false;
+        loop {
+            match Self::detect_once(socket.clone(), requested,dedicated) {
+                Ok(plan) => return Ok(plan),
+                Err(error) if error.transient => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(format!("Tailscale startup readiness timed out: {}", error.message));
+                    }
+                    if !reported {
+                        eprintln!("Veyl: waiting for Tailscale startup readiness: {}", error.message);
+                        reported = true;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+                }
+                Err(error) => return Err(error.message),
+            }
+        }
+    }
+
+    fn detect_once(
+        socket: Option<PathBuf>,
+        requested: Option<u16>,
+        dedicated: bool,
+    ) -> Result<Self, DetectionError> {
+        if requested.is_some_and(|p| !matches!(p, 443 | 8443 | 10000)) {
             return Err("Use shared Funnel port 443 or dedicated port 8443 or 10000".into());
         }
-        let socket=socket.unwrap_or_else(||PathBuf::from(SOCKET));
-        if !socket.is_absolute() || !socket.symlink_metadata().is_ok_and(|m|std::os::unix::fs::FileTypeExt::is_socket(&m.file_type())){
-            return Err("Tailscaled socket unavailable (start the tailscaled service and confirm /run/tailscale/tailscaled.sock is accessible)".into());
+        let socket = socket.unwrap_or_else(|| PathBuf::from(SOCKET));
+        const SOCKET_ERROR: &str = "Tailscaled socket unavailable (start the tailscaled service and confirm /run/tailscale/tailscaled.sock is accessible)";
+        if !socket.is_absolute() {
+            return Err(SOCKET_ERROR.into());
         }
-        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|"LocalAPI runtime unavailable")?;
-        rt.block_on(async {
-            let (status,_)=local_request(&socket,Method::GET,STATUS,None,vec![]).await?;
-            let host=hostname(&status)?;
-            let (state,_)=local_request(&socket,Method::GET,API,None,vec![]).await?;
-            let state=state_object(state)?;
-            if requested==Some(443) {
-                if !node_allows_funnel(&status,443) {return Err("Funnel permission for 443 unavailable".into());}
-                shared::validate(&state,&host)?;
-                return Ok(Self{socket,origin:format!("https://{host}/veyl-oauth"),host,port:443});
+        match socket.symlink_metadata() {
+            Ok(meta) if std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(DetectionError::transient(SOCKET_ERROR));
             }
-            let port=[8443,10000].into_iter().find(|p|requested.is_none_or(|r|r==*p) && node_allows_funnel(&status,*p) && free_port(&state,*p).is_ok())
-                .ok_or("No authorized, unoccupied dedicated Funnel port; existing routes were preserved (ensure your tailnet ACL grants funnel permission and ports 8443 or 10000 are free)")?;
-            Ok(Self{socket,origin:format!("https://{host}:{port}"),host,port})
+            _ => return Err(SOCKET_ERROR.into()),
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "LocalAPI runtime unavailable")?;
+        rt.block_on(async {
+            let (status, _) = local_request(&socket, Method::GET, STATUS, None, vec![])
+                .await
+                .map_err(DetectionError::local_api)?;
+            let host = hostname(&status).map_err(|error| {
+                if matches!(status["BackendState"].as_str(), Some("Starting" | "NoState")) {
+                    DetectionError::transient(error)
+                } else {
+                    error.into()
+                }
+            })?;
+            let (state, _) = local_request(&socket, Method::GET, API, None, vec![])
+                .await
+                .map_err(DetectionError::local_api)?;
+            let state = state_object(state)?;
+            if requested == Some(443) && !dedicated {
+                if !node_allows_funnel(&status, 443) {
+                    return Err("Funnel permission for 443 unavailable".into());
+                }
+                shared::validate(&state, &host)?;
+                return Ok(Self {
+                    socket,
+                    origin: format!("https://{host}/veyl-oauth"),
+                    host,
+                    port: 443,
+                });
+            }
+            let ports:&[u16] = if dedicated {&[443,8443,10000]} else {&[8443,10000]};
+            let port = ports.iter().copied()
+                .find(|p| requested.is_none_or(|r| r == *p)
+                    && node_allows_funnel(&status, *p)
+                    && free_port(&state, *p).is_ok())
+                .ok_or("No authorized, unoccupied dedicated Funnel port; existing routes were preserved (check Funnel permission and ports 443, 8443 or 10000)")?;
+            Ok(Self {
+                socket,
+                origin: dedicated_origin(&host,port),
+                host,
+                port,
+            })
         })
     }
     pub fn port(&self)->u16 {self.port}
@@ -131,7 +332,7 @@ impl Plan {
             return Err("Tailscale node or Funnel permission changed".into());
         }
         let mut lease=Lease::connect(&self.socket).await?;
-        if self.port==443 {
+        if self.is_shared() {
             lease.shared=Some(shared::SharedLease::activate(&self.socket,&self.host,target,config,listener).await?);
             return Ok(lease);
         }

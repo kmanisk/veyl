@@ -105,6 +105,33 @@ class DynamicJobs(unittest.TestCase):
                         {"command": "true", "unknown": True}):
             self.call("task_run", invalid, error=True)
 
+    def test_native_argv_finds_user_executable_and_preserves_deduplication(self):
+        f = self.f
+        bin_dir = f.base / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        executable = bin_dir / "veyl-dynamic-fixture"
+        executable.write_text('#!/usr/bin/sh\nprintf "%s|%s" "$HOME" "$1"\n')
+        executable.chmod(0o700)
+
+        args = {"argv": [executable.name, "canary"], "request_id": "native-user-bin",
+                "timeout_seconds": 8, "wait_seconds": 5}
+        self.call("task_run", args, error=True)
+        subprocess.run([product.BIN, "mode", "yolo", "primary", "--confirm-native", "--config", f.config],
+                       env=dict(os.environ, HOME=str(f.base)), check=True, capture_output=True, timeout=10)
+
+        first = self.call("task_run", args)
+        self.assertEqual(first["exit_code"], 0, first)
+        self.assertEqual(first["stdout"], f"{f.base}|canary")
+        self.assertEqual(self.call("job_status", {"job_id": first["job_id"]})["exit_code"], 0)
+        replay = self.call("task_run", dict(args, argv=[str(executable), "canary"]))
+        self.assertTrue(replay["idempotent_replay"], replay)
+        self.assertEqual(replay["job_id"], first["job_id"])
+        self.call("task_run", dict(args, argv=[executable.name, "different"]), error=True)
+        self.call("job_status", {"job_id": first["job_id"]}, other=True, error=True)
+        missing = self.call("task_run", {"argv": ["veyl-missing-fixture-program"]}, error=True)
+        self.assertIn("executable", missing["content"][0]["text"].lower())
+        self.assertNotIn("job not found", missing["content"][0]["text"].lower())
+
     def test_ephemeral_worktree_isolates_and_cleans_up(self):
         repo = self.f.workspace
         self.call("task_run", {"command": "true", "ephemeral_worktree": True}, error=True)

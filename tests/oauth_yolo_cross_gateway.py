@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Additional independent synthetic control-plane and re-consent regressions."""
-import os
 import shlex
 import json
 import unittest
 from oauth_yolo_lifecycle import OAuthYoloLifecycle
 
 class CrossGateway(OAuthYoloLifecycle):
-    def test_native_state_is_masked(self):
+    def test_file_tools_protect_native_state(self):
         paths = []
         for rel in (".local/state/veyl", ".local/state/mcp-gateway", ".config/mcp-gateway", ".veyl-update-backups"):
             directory = self.base / rel
@@ -23,14 +22,15 @@ class CrossGateway(OAuthYoloLifecycle):
         for path in paths:
             self.assertTrue(self.call_tool(token, session, "read_file", {"path": str(path)}).get("isError"), str(path))
             self.assertTrue(self.call_tool(token, session, "write_file", {"path": str(path), "content": "blocked"}).get("isError"), str(path))
-        command = " && ".join("test ! -e " + shlex.quote(str(path)) for path in paths) + " && printf masked"
+        # Native Linux processes retain ordinary same-UID filesystem visibility.
+        command = " && ".join("test -e " + shlex.quote(str(path)) for path in paths) + " && printf native"
         result = self.call_tool(token, session, "exec_command", {"command": command, "timeout_seconds": 8})
         self.assertFalse(result.get("isError"), result)
         payload = json.loads(result["content"][0]["text"])
         if payload["state"] == "running":
             payload = json.loads(self.call_tool(token, session, "job_wait", {"job_id": payload["job_id"], "timeout_seconds": 2})["content"][0]["text"])
         self.assertEqual(payload["exit_code"], 0, payload)
-        self.assertEqual(payload["stdout"], "masked", payload)
+        self.assertEqual(payload["stdout"], "native", payload)
         self.assertTrue(all(path.read_text() == "synthetic-native-policy" for path in paths))
         self.stop_funnel()
 
@@ -51,5 +51,5 @@ class CrossGateway(OAuthYoloLifecycle):
         self.stop_funnel()
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite(CrossGateway(name) for name in ("test_native_state_is_masked", "test_reconsent_never_revives_old_yolo"))
+    suite = unittest.TestSuite(CrossGateway(name) for name in ("test_file_tools_protect_native_state", "test_reconsent_never_revives_old_yolo"))
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

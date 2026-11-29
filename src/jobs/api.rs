@@ -2,6 +2,7 @@
 
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -488,7 +489,11 @@ impl Jobs {
                     && program != "."
                     && program != ".."
                 {
-                    format!("/usr/bin/{program}")
+                    if policy.full {
+                        native_executable(program)?
+                    } else {
+                        format!("/usr/bin/{program}")
+                    }
                 } else {
                     return Err(argument_error(
                         "Use an absolute executable or a name in /usr/bin",
@@ -544,7 +549,13 @@ impl Jobs {
                 super::config::default_memory()
             },
         };
-        profile.validate(policy.full)?;
+        profile.validate(policy.full).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                argument_error("Command executable not found")
+            } else {
+                error
+            }
+        })?;
         // Revalidate original approved handles before resolving a nested cwd.
         root.identity().handle()?;
         for mount in policy.workspace_mounts.unwrap_or_default() {
@@ -657,6 +668,20 @@ pub(super) fn request_id(args: &serde_json::Map<String, Value>) -> io::Result<Op
             .map(Some)
             .ok_or_else(|| argument_error("Invalid request_id")),
     }
+}
+
+fn native_executable(program: &str) -> io::Result<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    super::native_search_path(home.as_deref())
+        .into_iter()
+        .map(|dir| dir.join(program))
+        .find(|path| {
+            path.metadata().is_ok_and(|meta| {
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            })
+        })
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| argument_error("Command executable not found on the native execution PATH"))
 }
 
 fn resolve_cwd(

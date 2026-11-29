@@ -1,6 +1,7 @@
 //! Compare-and-swap updates to the local Tailscale Serve configuration.
 
 pub(crate) mod oauth_provider;
+pub(crate) mod managed;
 
 use std::{
     ffi::OsString,
@@ -39,6 +40,10 @@ pub(crate) struct Settings {
     pub shared_funnel: bool,
     #[serde(default)]
     pub standalone_funnel: bool,
+    #[serde(default)]
+    pub foreground_oauth_443: bool,
+    #[serde(default)]
+    pub managed_node: bool,
 }
 
 impl Settings {
@@ -65,6 +70,12 @@ impl Settings {
             return Err(
                 "Use a MagicDNS .ts.net hostname and two distinct unprivileged HTTPS ports".into(),
             );
+        }
+        if parsed.managed_node && (parsed.funnel.is_some() || parsed.shared_funnel || parsed.standalone_funnel || !matches!(parsed.mcp_https_port,443|8443|10000) || parsed.mcp_https_port==443 && !parsed.foreground_oauth_443) {
+            return Err("Managed Tailscale requires dedicated OAuth ingress".into());
+        }
+        if parsed.foreground_oauth_443 && (parsed.mcp_https_port != 443 || parsed.funnel.is_some() || parsed.shared_funnel || parsed.standalone_funnel) {
+            return Err("Exclusive OAuth port 443 cannot use a legacy shared route".into());
         }
         if parsed.funnel.is_some() && !matches!(parsed.mcp_https_port, 8443 | 10000) {
             return Err("Veyl Funnel requires a dedicated MCP port of 8443 or 10000".into());

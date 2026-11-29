@@ -604,8 +604,24 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
         UnifiedTunnelLaunch::None => TunnelCfg::None,
         UnifiedTunnelLaunch::Tailscale { socket, port } => {
             let port = port.or_else(|| config.tailnet.as_ref().map(|t| t.mcp_https_port));
-            let plan = crate::tailnet::oauth_provider::Plan::detect(socket, port)
-                .map_err(recover_on_err)?;
+            let managed = config.tailnet.as_ref().filter(|tailnet| tailnet.managed_node);
+            let plan = if managed.is_some() {
+                crate::tailnet::oauth_provider::Plan::detect_dedicated(socket, port, true)
+            } else if config.tailnet.as_ref().is_some_and(|t|t.foreground_oauth_443) {
+                if port!=Some(443) {return Err("Configured exclusive port is 443; migrate the issuer first".into());}
+                crate::tailnet::oauth_provider::Plan::detect_dedicated(socket,port,options.systemd_unit)
+            } else if options.systemd_unit {
+                crate::tailnet::oauth_provider::Plan::detect_for_service(socket, port)
+            } else {
+                crate::tailnet::oauth_provider::Plan::detect(socket, port)
+            }
+            .map_err(recover_on_err)?;
+            if let Some(tailnet) = managed
+                && plan.origin() != crate::tailnet::oauth_provider::dedicated_origin(
+                    &tailnet.hostname, tailnet.mcp_https_port)
+            {
+                return Err("Managed Tailscale hostname changed; explicit issuer migration required".into());
+            }
             TunnelCfg::Tailscale(plan)
         }
         UnifiedTunnelLaunch::Cloudflare => {
@@ -631,6 +647,9 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
             )
         }
         TunnelCfg::Tailscale(plan) => {
+            if plan.is_shared() {
+                crate::tailnet::oauth_provider::recover_shared(&options.path, Some(plan.socket()))?;
+            }
             let origin = plan.origin().to_owned();
             if let Some(o) = &config.oauth
                 && !options.initialize_oauth
@@ -797,7 +816,7 @@ fn run_loop(
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|_| "cannot register SIGINT handler")?;
         #[cfg(target_os = "linux")]
-        if funnel.as_ref().is_some_and(|p| p.port() == 443) {
+        if funnel.as_ref().is_some_and(|p| p.is_shared()) {
             let std::net::SocketAddr::V4(v4) = addr else {
                 return Err("Expected IPv4 loopback".into());
             };
@@ -907,6 +926,12 @@ fn run_loop(
             let mcp_url = format!("{}/mcp", plan.origin());
             eprintln!("OAUTH_FUNNEL_URL={mcp_url}");
             eprintln!("Funnel route configured; external HTTPS reachability has not been verified.");
+            if plan.port() != 443 {
+                eprintln!(
+                    "Note: Public HTTPS port {} is nonstandard; ChatGPT cloud OAuth discovery has failed on nonstandard ports in testing and may time out before reaching Veyl (free port 443 and run `veyl serve change-funnel-port --public-port 443 --yes` or use --cloudflare).",
+                    plan.port()
+                );
+            }
             if onboarded && copy_clipboard(&mcp_url) {
                 eprintln!("Copied MCP URL to clipboard.");
             } else if onboarded {
@@ -1008,6 +1033,13 @@ fn run_loop(
         }
         #[cfg(target_os = "linux")]
         let admin_permits = Arc::new(Semaphore::new(8));
+        #[cfg(target_os = "linux")]
+        let transport_diag = Arc::new(
+            state
+                .oauth
+                .as_ref()
+                .and_then(|_| mcp_gateway::http_common::oauth_http::TransportDiagnostics::from_env()),
+        );
         let (shutdown, _) = watch::channel(false);
         let (control_shutdown_tx, mut control_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         let mut connections = JoinSet::new();
@@ -1089,15 +1121,31 @@ fn run_loop(
             let (stream, peer) = event.map_err(|_| "loopback accept failed")?;
             while connections.try_join_next().is_some() {}
             #[cfg(target_os = "linux")]
+            if !is_admin
+                && let Some(diag) = transport_diag.as_ref()
+            {
+                diag.record("tcp_accept", "public");
+            }
+            #[cfg(target_os = "linux")]
             let selected = if is_admin { &admin_permits } else { &permits };
             #[cfg(not(target_os = "linux"))]
             let selected = &permits;
             let Ok(permit) = selected.clone().try_acquire_owned() else {
+                #[cfg(target_os = "linux")]
+                if !is_admin
+                    && let Some(diag) = transport_diag.as_ref()
+                {
+                    diag.record("busy_drop", "max_connections");
+                }
                 drop(stream);
                 continue;
             };
             let state = state.clone();
             let mut stopping = shutdown.subscribe();
+            #[cfg(target_os = "linux")]
+            let conn_diag = transport_diag.clone();
+            #[cfg(target_os = "linux")]
+            let err_diag = transport_diag.clone();
             connections.spawn(async move {
                 #[cfg(target_os = "linux")]
                 let oauth_preview_connection = state.oauth.is_some();
@@ -1105,6 +1153,8 @@ fn run_loop(
                 let oauth_preview_connection = false;
                 let service = service_fn(move |request| {
                     let state = state.clone();
+                    #[cfg(target_os = "linux")]
+                    let req_diag = conn_diag.clone();
                     async move {
                         #[cfg(target_os = "linux")]
                         let mut call = None;
@@ -1130,6 +1180,12 @@ fn run_loop(
                                     return server.handle(request, None, |request| async {
                                         serve_admitted(request, state.clone(), peer.ip(), false, None, true, &mut call, &extend).await
                                     }).await;
+                                }
+                                #[cfg(target_os = "linux")]
+                                if !is_admin
+                                    && let Some(diag) = req_diag.as_ref()
+                                {
+                                    diag.record("non_oauth_route", "serve");
                                 }
                                 serve(
                                     request,
@@ -1180,8 +1236,10 @@ fn run_loop(
                 let mut connection =
                     std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
                 let mut changed = std::pin::pin!(stopping.changed());
+                let mut conn_outcome = None;
                 let completed = poll_fn(|cx| {
-                    if connection.as_mut().poll(cx).is_ready() {
+                    if let Poll::Ready(res) = connection.as_mut().poll(cx) {
+                        conn_outcome = Some(res);
                         return Poll::Ready(true);
                     }
                     changed.as_mut().poll(cx).map(|_| false)
@@ -1189,7 +1247,23 @@ fn run_loop(
                 .await;
                 if !completed {
                     connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
+                    conn_outcome = Some(connection.await);
+                }
+                #[cfg(target_os = "linux")]
+                if !is_admin
+                    && let Some(Err(err)) = conn_outcome
+                    && let Some(diag) = err_diag.as_ref()
+                {
+                    let detail = if err.is_timeout() {
+                        "timeout"
+                    } else if err.is_incomplete_message() {
+                        "incomplete"
+                    } else if err.is_body_write_aborted() {
+                        "body_aborted"
+                    } else {
+                        "parse_or_io"
+                    };
+                    diag.record("http_error", detail);
                 }
                 drop(permit);
             });
@@ -2719,9 +2793,17 @@ fn client_file_tool(
     {
         return None;
     }
-    if client.mode != ExecutionMode::Yolo
-        && operator::policy_path(state.policy.path(), &root.path().join(relative))
-    {
+    let target = root.path().join(relative);
+    if if native {
+        crate::protected_paths::denies_host_path(
+            &target,
+            state.policy.path(),
+            settings,
+            tool == Tool::ReadFile,
+        )
+    } else {
+        operator::policy_path(state.policy.path(), &target)
+    } {
         return None;
     }
     let relative = relative.to_str()?;

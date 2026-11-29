@@ -308,6 +308,43 @@ pub(crate) fn is_mandatory(config: &Path, settings: &Configuration, path: &Path)
         || is_mandatory_core(config, settings, path)
 }
 
+pub(crate) fn denies_host_path(path: &Path, config: &Path, settings: &Configuration, readonly: bool) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if is_mandatory(config, settings, path)
+        || settings
+            .skills
+            .as_ref()
+            .is_some_and(|skills| path.starts_with(skills.path()))
+        || settings
+            .protected_paths
+            .selected(Kind::Optional)
+            .iter()
+            .any(|rule| path.starts_with(&rule.path))
+        || home.as_ref().is_some_and(|home| {
+            OPTIONAL_DEFAULTS
+                .iter()
+                .any(|dir| path.starts_with(home.join(dir)))
+        })
+    {
+        return true;
+    }
+    if !readonly
+        && (settings
+            .protected_paths
+            .selected(Kind::ReadOnly)
+            .iter()
+            .any(|rule| path.starts_with(&rule.path))
+            || home.as_ref().is_some_and(|home| {
+                READONLY_DEFAULTS
+                    .iter()
+                    .any(|dir| path.starts_with(home.join(dir)))
+            }))
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn is_mandatory_for_skills(
     config: &Path,
     settings: &Configuration,

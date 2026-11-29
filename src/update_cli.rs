@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const PERSISTENT_FORMAT: &str = "veyl-linux-state-4";
 pub(crate) const OAUTH_PERSISTENT_FORMAT: &str = "veyl-oauth-persistent-connections-1";
+pub(crate) const MANAGED_TAILNET_FORMAT: &str = "veyl-managed-tailnet-1";
 const FORMAT_FILE: &str = "persistent-format";
 const FORWARD_HELP: &str = "Use the verified compatible bundle's veyl update --recover-forward BUNDLE";
 const NAMES: [&str; 3] = ["veyl", "veyl-monitor", "mcp-gateway"];
@@ -617,8 +618,15 @@ fn has_persistent_oauth_connections(
     }
 }
 
-fn supports_compatible_state(executable: &Path, persistent_oauth: bool) -> bool {
+fn has_managed_tailnet(policy: Option<&crate::http::operator::PolicyFile>) -> Result<bool, String> {
+    Ok(policy.map(|policy| policy.snapshot()).transpose()?
+        .and_then(|settings| settings.tailnet)
+        .is_some_and(|tailnet| tailnet.managed_node))
+}
+
+fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_tailnet: bool) -> bool {
     supports_current_state(executable)
+        && (!managed_tailnet || supports_format(executable, "--managed-tailnet-format", MANAGED_TAILNET_FORMAT))
         && (!persistent_oauth
             || supports_format(
                 executable,
@@ -669,10 +677,11 @@ fn check_rollback(
         return Err(incompatible());
     }
     let persistent_oauth = has_persistent_oauth_connections(policy)?;
-    if state_floor(home, root, policy)? || persistent_oauth {
+    let managed_tailnet = has_managed_tailnet(policy)?;
+    if state_floor(home, root, policy)? || persistent_oauth || managed_tailnet {
         let mut verified = false;
         for path in backups {
-            if !supports_compatible_state(&path, persistent_oauth) {
+            if !supports_compatible_state(&path, persistent_oauth, managed_tailnet) {
                 return Err(format!("Rollback executable cannot read the current persistent state. {FORWARD_HELP}"));
             }
             verified = true;
@@ -1161,6 +1170,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         require_idle(policy)?;
     }
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
+    let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
     let mut stages = Vec::new();
     for dir in &journal.dirs {
         checked_dir(dir)?;
@@ -1168,7 +1178,7 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         clean_private_dir(dir, std::ffi::OsStr::new(&name))?;
         let mut stage = PrivateStage::create(dir.join(name))?;
         let binary = stage.write("veyl", binary, 0o755)?;
-        if !supports_compatible_state(&binary, persistent_oauth) {
+        if !supports_compatible_state(&binary, persistent_oauth, managed_tailnet) {
             return Err("Forward recovery executable cannot read the current persistent state".into());
         }
         stage.alias("mcp-gateway")?;
@@ -1390,9 +1400,10 @@ fn install(
         require_idle(policy)?;
     }
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
+    let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
     let staged_modern = supports_current_state(&changes[0].staged);
-    let staged_compatible = staged_modern && supports_compatible_state(&changes[0].staged, persistent_oauth);
-    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth) && !staged_compatible {
+    let staged_compatible = staged_modern && supports_compatible_state(&changes[0].staged, persistent_oauth, managed_tailnet);
+    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth || managed_tailnet) && !staged_compatible {
         return Err("Staged executable cannot read the current persistent state".into());
     }
     // Recheck staged data and the original files after draining admitted calls.

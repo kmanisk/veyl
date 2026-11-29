@@ -3,15 +3,46 @@
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::{Pid, Signal, kill_process_group},
+    process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open},
 };
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    let pidfd = Pid::from_raw(child.id() as i32)
+        .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(fd) = &pidfd {
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: remaining.as_secs() as i64,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+    }
+}
 
 pub(crate) fn capture_with_input(
     command: &mut Command,
@@ -158,15 +189,7 @@ pub(crate) fn capture_with_input(
                 )?;
             }
         }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, stdout, stderr));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        Ok((wait_until(&mut child, deadline)?, stdout, stderr))
     })();
     if result.is_err() {
         if let Some(pid) = Pid::from_raw(child.id() as i32) {
@@ -220,15 +243,7 @@ pub(crate) fn capture(
                 Err(error) => return Err(error),
             }
         }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, output));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        Ok((wait_until(&mut child, deadline)?, output))
     })();
     if result.is_err() {
         if let Some(pid) = Pid::from_raw(child.id() as i32) {

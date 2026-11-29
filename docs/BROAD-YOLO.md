@@ -12,6 +12,11 @@ revocation protect MCP admission. Audit and private state are writable by
 the same UID. Treat an approved native client as a remote shell for that
 account. Choose Standard for clients that need workspace isolation.
 
+The typed file, inspection and Git tools apply protected-path rules,
+including Veyl control state and the default credential directories.
+The file and Git tools allow reads and deny changes at read-only paths.
+Native commands keep the ordinary access of the gateway UID.
+
 ## Upgrade and local confirmation
 
 An older sandboxed YOLO entry has scoped Standard access on candidate

@@ -33,6 +33,10 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         println!("{}", update_cli::OAUTH_PERSISTENT_FORMAT);
         return Ok(());
     }
+    if args == ["--managed-tailnet-format"] {
+        println!("{}", update_cli::MANAGED_TAILNET_FORMAT);
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "update") {
         return update_cli::run(&args[1..]);
@@ -113,6 +117,14 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "state") {
         return state_cli::run(&args[1..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "tailnet") {
+        return crate::tailnet::managed::run(&args[1..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "--managed-tailnet-child") {
+        return crate::tailnet::managed::child(&args[1..]);
     }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "serve") {

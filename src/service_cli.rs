@@ -514,6 +514,17 @@ fn render_veyl(
     listen: Option<SocketAddrV4>,
     funnel_socket: Option<&Path>,
 ) -> Result<String, String> {
+    let unit = render_veyl_legacy(executable, listen, funnel_socket)?;
+    let exe = quote(executable)?;
+    Ok(unit.replacen("[Service]\nType=simple\n", &format!(
+        "[Service]\nType=simple\nExecStartPre=+{exe} serve verify-managed-binaries\n"), 1))
+}
+
+fn render_veyl_legacy(
+    executable: &Path,
+    listen: Option<SocketAddrV4>,
+    funnel_socket: Option<&Path>,
+) -> Result<String, String> {
     let exe_quoted = quote(executable)?;
     let mut exec = format!("{exe_quoted} serve");
     let mut recover = format!("{exe_quoted} serve recover-shared-oauth");
@@ -603,7 +614,8 @@ fn owned_veyl_listener(path: &Path, executable: &Path) -> io::Result<Option<Sock
         }
     }
     let expected = render_veyl(executable, listen, socket.as_deref()).map_err(io::Error::other)?;
-    if content != expected {
+    let legacy = render_veyl_legacy(executable, listen, socket.as_deref()).map_err(io::Error::other)?;
+    if content != expected && content != legacy {
         return Err(io::Error::other("unit does not match generated veyl.service"));
     }
     Ok(Some(listen.unwrap_or_else(|| "127.0.0.1:7331".parse().unwrap())))
@@ -686,11 +698,37 @@ pub(crate) fn install_and_start_unified(
             owned_unit_named(&target, UNIT_VEYL, expected.as_bytes(), false).unwrap_or(false)));
     if !existing {
         if target.symlink_metadata().is_ok() {
-            return Err("Existing veyl.service does not match generated configuration; refusing overwrite".into());
+            // Only upgrade the byte-exact previously generated unit, stopped,
+            // with no overrides. Retain a durable private rollback copy.
+            let old_exe = installed_peers(home, &executable).into_iter().find(|exe|
+                render_veyl_legacy(exe, listen, funnel_socket).is_ok_and(|expected|
+                    owned_unit_named(&target, UNIT_VEYL, expected.as_bytes(), false).unwrap_or(false)))
+                .ok_or("Existing veyl.service does not match generated configuration; refusing overwrite")?;
+            let state = query_unit_named(UNIT_VEYL)?;
+            if !unit_matches(&state, &target) || state["NeedDaemonReload"] != "no"
+                || !matches!(state["ActiveState"].as_str(), Some("inactive" | "failed"))
+                || state["MainPID"] != "0" || crate::unified::is_serve_live(home)? {
+                return Err("Stop Veyl and remove unrelated unit overrides before updating the generated unit".into());
+            }
+            let legacy = render_veyl_legacy(&old_exe, listen, funnel_socket)?;
+            let backup = format!(".veyl-unit-pre-attestation-{}", mcp_gateway::core::session::random_id::<16>().map_err(|_| "Cannot generate unit transaction ID")?);
+            publish_new(&dir, OsStr::new(&backup), legacy.as_bytes())
+                .map_err(|_| "Cannot retain previous generated service")?;
+            let new_unit = render_veyl(&old_exe, listen, funnel_socket)?;
+            let staged = format!(".veyl-unit-next-{}", mcp_gateway::core::session::random_id::<16>().map_err(|_| "Cannot generate unit transaction ID")?);
+            publish_new(&dir, OsStr::new(&staged), new_unit.as_bytes())
+                .map_err(|_| "Cannot stage updated generated service")?;
+            if !owned_unit_named(&target, UNIT_VEYL, legacy.as_bytes(), false).unwrap_or(false) {
+                return Err("Generated service changed during upgrade".into());
+            }
+            fs::renameat(&dir, staged.as_str(), &dir, UNIT_VEYL)
+                .and_then(|()| fs::fsync(&dir)).map_err(|_| "Cannot publish updated generated service")?;
+            println!("SERVICE_UNIT=UPGRADED destination={}", target.display());
+        } else {
+            publish_new(&dir, OsStr::new(UNIT_VEYL), unit.as_bytes())
+                .map_err(|e| format!("User unit was not installed: {e}"))?;
+            println!("SERVICE_UNIT=WRITTEN destination={}", target.display());
         }
-        publish_new(&dir, OsStr::new(UNIT_VEYL), unit.as_bytes())
-            .map_err(|e| format!("User unit was not installed: {e}"))?;
-        println!("SERVICE_UNIT=WRITTEN destination={}", target.display());
     } else {
         println!("SERVICE_UNIT=UNCHANGED destination={}", target.display());
     }

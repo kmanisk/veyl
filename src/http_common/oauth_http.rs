@@ -1,4 +1,5 @@
 //! Shared loopback OAuth HTTP preview. No public tunnel activation.
+mod diagnostics;
 mod durable;
 use crate::platform::private_store::Store;
 use crate::{
@@ -16,6 +17,8 @@ use crate::{
     },
 };
 use bytes::Bytes;
+use diagnostics::{Diagnostics, Event};
+pub use diagnostics::TransportDiagnostics;
 use durable::{Durable, Transition};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -160,6 +163,7 @@ pub struct Server {
 type PolicyAdmission = dyn Fn() -> Result<Box<dyn Send>, Error> + Send + Sync;
 
 struct Shared {
+    diagnostics: Option<Diagnostics>,
     policy_admission: Option<Box<PolicyAdmission>>,
     state: Mutex<State>,
     public: Arc<Semaphore>,
@@ -1576,6 +1580,34 @@ where
     F: FnOnce(Request<Incoming>) -> Fut,
     Fut: std::future::Future<Output = Reply>,
 {
+    let mut trace = if admin {
+        None
+    } else {
+        shared
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.start(&req, ingress))
+    };
+    let response = handle_request(req, shared, authority, admin, ingress, native, &mut trace).await;
+    if let Some(trace) = &mut trace {
+        trace.finish(response.status());
+    }
+    response
+}
+
+async fn handle_request<F, Fut>(
+    req: Request<Incoming>,
+    shared: Arc<Shared>,
+    authority: &str,
+    admin: bool,
+    ingress: IngressKind,
+    native: F,
+    trace: &mut Option<Event>,
+) -> Reply
+where
+    F: FnOnce(Request<Incoming>) -> Fut,
+    Fut: std::future::Future<Output = Reply>,
+{
     let headers = req.headers();
     // A dedicated Funnel/Tunnel backend accepts the known proxy envelope but
     // never uses source IP or tunnel identity as execution authority.
@@ -1634,6 +1666,7 @@ where
     let method = req.method().clone();
     let auth = one(headers, "authorization").map(str::to_owned);
     let admission_auth = auth.clone();
+    Event::stage(trace, "admission");
     let admitted = shared
         .work(admin, move |state| {
             let budget = if admin {
@@ -1660,6 +1693,7 @@ where
         Ok(Some(response)) => return response,
         Err(e) => return oauth_error(e),
     }
+    Event::stage(trace, "route_validation");
     if admin {
         if !matches!(path.as_str(), "/inspect" | "/approve" | "/deny" | "/revoke")
             || query.is_some()
@@ -1677,6 +1711,7 @@ where
             return oauth_error(Error::InvalidRequest);
         }
         if route == Route::Mcp {
+            Event::stage(trace, "mcp_authentication");
             match shared
                 .work(false, move |state| {
                     if identity(state, auth.as_deref()).is_none() {
@@ -1690,6 +1725,7 @@ where
                 Ok(Some(response)) => return response,
                 Err(e) => return oauth_error(e),
             }
+            Event::stage(trace, "mcp_dispatch");
             let mut response = native(req).await;
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -1719,9 +1755,13 @@ where
             route,
             Route::ProtectedResource | Route::AuthorizationServer | Route::Authorize
         ) {
-            if method != Method::GET || !req.body().is_end_stream() {
+            let read_only = route != Route::Authorize;
+            if !(method == Method::GET || read_only && method == Method::HEAD)
+                || !req.body().is_end_stream()
+            {
                 return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
             }
+            Event::stage(trace, if read_only { "metadata" } else { "authorization" });
             return shared
                 .work(false, move |state| match route {
                     Route::ProtectedResource => json_reply(
@@ -1760,9 +1800,16 @@ where
     } else {
         "application/json"
     };
-    if one(req.headers(), "content-type") != Some(content) {
+    let content_type = one(req.headers(), "content-type");
+    let supported = if admin {
+        content_type == Some(content)
+    } else {
+        content_type.is_some_and(|value| oauth_content_type(value, content))
+    };
+    if !supported {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_content_type");
     }
+    Event::stage(trace, "body");
     let body = match tokio::time::timeout(
         REQUEST_TIMEOUT,
         Limited::new(req.into_body(), BODY_LIMIT).collect(),
@@ -1772,6 +1819,7 @@ where
         Ok(Ok(body)) => body.to_bytes(),
         _ => return error(StatusCode::BAD_REQUEST, "invalid_or_oversized_body"),
     };
+    Event::stage(trace, "transaction");
     shared
         .work(admin, move |state| {
             if admin {
@@ -1813,6 +1861,21 @@ where
         })
         .await
         .unwrap_or_else(oauth_error)
+}
+
+fn oauth_content_type(value: &str, expected: &str) -> bool {
+    let Some((media_type, parameter)) = value.split_once(';') else {
+        return value.eq_ignore_ascii_case(expected);
+    };
+    if !media_type.trim().eq_ignore_ascii_case(expected) {
+        return false;
+    }
+    let Some((name, charset)) = parameter.split_once('=') else {
+        return false;
+    };
+    name.trim().eq_ignore_ascii_case("charset")
+        && (charset.trim().eq_ignore_ascii_case("utf-8")
+            || charset.trim().eq_ignore_ascii_case("\"utf-8\""))
 }
 
 async fn listener(
@@ -1978,6 +2041,13 @@ pub fn recover_stopped_scope_rebind(
     durable::recover_stopped_scope_rebind(dir, local, current_binding, max_timeshift, retained_roots)
 }
 
+pub fn retire_stopped_issuer(
+    dir: &Path, origin: &str, binding: &str, local: &str,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    durable::retire_stopped_issuer(dir, origin, binding, local, publish)
+}
+
 pub fn lock_empty_issuer(dir:&Path,origin:&str,binding:&str)->Result<Store,String>{
     durable::lock_empty_issuer(dir,origin,binding)
 }
@@ -2047,6 +2117,7 @@ fn open_inner(
     let uri: hyper::Uri = origin.parse().map_err(|_| "Invalid origin")?;
     let authority = uri.authority().ok_or("Invalid origin")?.to_string();
     let shared = Arc::new(Shared {
+        diagnostics: Diagnostics::from_env(),
         policy_admission: None,
         public: Arc::new(Semaphore::new(8)),
         admin: Arc::new(Semaphore::new(4)),

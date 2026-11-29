@@ -6,6 +6,18 @@ commands, durable jobs, native diagnostics, skills and upstream MCP servers.
 
 **Linux · Native Rust · Local or Tailscale · Web dashboard + terminal monitor**
 
+## 0.9.2-beta — independent managed Tailnet candidate
+
+Use a separate userspace Tailscale identity for independent standard HTTPS
+port 443 without sharing another gateway's ingress. Existing system-node
+installations remain supported. Managed user services retain their existing
+sandbox; a fixed-path pre-start check verifies the root-owned Tailscale
+executables before the mount namespace is entered and binds those identities
+to the current systemd invocation. Stop the gateway and run
+`veyl service install` to upgrade an exact previously generated unit before
+starting a managed issuer. See [ChatGPT onboarding](docs/CHATGPT.md) and
+the [managed Tailnet checkpoint](docs/development/MANAGED_TAILNET_2026-11-29.md).
+
 ## 0.9.1-beta — performance and reliability checkpoint
 
 The browser dashboard now schedules refreshes only while visible and paired, backs off after request failures, retains unchanged rows, and updates telemetry cells in place. Idle activity/jobs views poll every 2.5 seconds; active or traced views retain one-second updates. Overview/settings status polls every 10 seconds. The TUI uses slower idle polling and keeps active trace refreshes responsive. Explicit refresh and existing authorization, session lifetime, audit and job guarantees are unchanged. Run the disposable comparison with `python3 -B tests/performance_monitor.py /path/to/0.9.0-beta/veyl /path/to/0.9.1-beta/veyl` using an installed Chromium-family browser. See the development status for measured results and limits.
@@ -103,7 +115,10 @@ veyl service enable --now       # explicitly enables and starts veyl.service
 ```
 
 Tunnel providers for `veyl up` / `veyl serve`:
-- `--tailscale` (default when Tailscale is available): manages an owned foreground Tailscale Funnel lease on a dedicated port (`8443`/`10000`), or when configured with `--funnel-port 443`, manages CAS-protected shared HTTPS routes under `/veyl-oauth/` (`https://<host>/veyl-oauth/mcp` plus RFC 8414/9728 discovery) alongside an existing `:443` root handler, with a socket-pinning child guard and systemd `ExecStopPost` recovery (`veyl serve recover-shared-oauth`) that disable owned routes before the local port can be reused after a crash. Use `--migrate-empty-oauth-issuer --funnel-port 443` when transitioning an empty unified OAuth state to `:443`.
+- `--managed-tailnet` starts an independent userspace node using the distribution's
+  Tailscale package. Run `veyl tailnet login --hostname veyl`, then
+  `veyl up --managed-tailnet --public-port 443`. See [onboarding](docs/CHATGPT.md).
+- `--tailscale` (default when Tailscale is available): owns an exclusive foreground Funnel lease, automatically selecting an authorized free port (`443`, `8443`, `10000` in that order) on fresh setup. Pin it with `veyl up --tailscale --public-port 10000 --service`. The printed `/mcp` HTTPS URL uses the actual node hostname; port 443 omits the suffix. No dependency on another gateway, root proxy, or new service. Existing port choices persist; stop Veyl, run `veyl serve change-funnel-port --public-port PORT --yes`, and start it again to change the issuer. Re-pair OAuth clients; old tokens are revoked, old registrations and owned job/goal records retained, static grants unchanged. An occupied port fails closed without touching foreign routes. The historical explicit `--funnel-port 443` shared route remains for compatibility only, not the independent setup; its persisted TCP forwarding has a cold-boot gap and should be migrated off, not used for new installs.
 - `--cloudflare`: requires an explicit named tunnel (`--cf-hostname`, `--cf-tunnel`, `--cf-credentials`); ephemeral `.trycloudflare.com` quick tunnels are refused and `cloudflared` is never downloaded automatically.
 - `--local`: binds local loopback only with no public tunnel.
 

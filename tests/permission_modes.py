@@ -130,7 +130,7 @@ class PermissionModes(unittest.TestCase):
         self.assertEqual(outside.read_text(), "permitted")
         for denied in ("apply_patch", "edit_file", "mcp_servers_call"):
             self.assertTrue(f.call(denied, {}, session)["isError"])
-        self.assertFalse(f.call("read_file", {"path": str(f.config)}, session)["isError"])
+        self.assertTrue(f.call("read_file", {"path": str(f.config)}, session)["isError"])
         started = f.call("job_start", {"profile": "probe"}, session)
         self.assertFalse(started["isError"], started)
         job = json.loads(started["content"][0]["text"])["job_id"]

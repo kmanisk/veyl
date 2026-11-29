@@ -117,7 +117,9 @@ fn patch_state(
     marker: &str,
     enabled: bool,
 ) -> Result<Value, String> {
-    validate(&state, host)?;
+    if enabled {
+        validate(&state, host)?;
+    }
     let authority = format!("{host}:443");
     let handlers = state["Web"][&authority]["Handlers"]
         .as_object_mut()
@@ -154,13 +156,23 @@ async fn apply_cas(
         if etag.is_empty() || etag == "*" {
             return Err("Conditional Serve version unavailable".into());
         }
-        if !enabled {
+        if !enabled && allow_absent_on_disable {
             let authority = format!("{host}:443");
-            if let Some(handlers) = state["Web"][&authority]["Handlers"].as_object() {
-                let absent = PATHS.iter().all(|k| !handlers.contains_key(*k));
-                if allow_absent_on_disable && absent {
-                    return Ok(false);
-                }
+            let handlers = &state["Web"][&authority]["Handlers"];
+            let backend = format!("http://{target}");
+            let forwards_to_target = |handler: &Value| {
+                handler["Proxy"].as_str().is_some_and(|proxy| {
+                    proxy.strip_prefix(&backend).is_some_and(|suffix| {
+                        suffix.is_empty() || suffix.starts_with('/')
+                    })
+                })
+            };
+            // A foreign handler can prevent activation without ever pointing
+            // at this listener. Do not keep a port pinned for that handler.
+            if handlers.is_null()
+                || handlers.is_object() && !PATHS.iter().any(|path| forwards_to_target(&handlers[*path]))
+            {
+                return Ok(false);
             }
         }
         let next = patch_state(state.clone(), host, target, marker, enabled)?;
@@ -278,8 +290,8 @@ fn spawn_guard(
 }
 
 /// Isolated crash-recovery guardian: holds the bound TCP listener socket (via
-/// inherited FD 1) open until Tailscale Serve routes are verified disabled,
-/// eliminating any SIGKILL/crash port-reuse window.
+/// inherited FD 1) open until its Tailscale routes stop forwarding. This pins
+/// the port across a gateway crash while the host and guardian remain up.
 pub(crate) fn guard_main(args: &[OsString]) -> Result<(), String> {
     if args.len() != 4 {
         return Err("Invalid shared route guardian arguments".into());
@@ -306,15 +318,30 @@ pub(crate) fn guard_main(args: &[OsString]) -> Result<(), String> {
         .ok_or("Invalid guardian marker")?
         .to_owned();
 
-    let mut signal = Vec::new();
-    let _ = std::io::stdin().read_to_end(&mut signal);
+    let mut signal = [0; 3];
+    if std::io::stdin().read_exact(&mut signal).is_ok() && &signal == b"OK\n" {
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Guardian runtime unavailable")?;
-    let result = rt.block_on(apply_cas(&socket, &host, target, &marker, false, true));
-    result.map(|_| ())
+    rt.block_on(async {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            if apply_cas(&socket, &host, target, &marker, false, true)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            // The LocalAPI may restart while the persisted proxy is still active.
+            // Keep the listener pinned until we can prove it is safe to close.
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(5));
+        }
+    })
 }
 
 pub(super) fn health(config: &Path, runtime: &Value) -> Result<Value,String> {
@@ -384,6 +411,46 @@ pub(crate) fn recover_if_owned(
     rt.block_on(apply_cas(&socket, &host, target, &marker, false, true))
 }
 
+/// Migration may leave only the exact owned non-forwarding tombstones (or
+/// no shared OAuth handlers). A foreign, partially changed or unowned route
+/// is not authorization to proceed with an issuer cutover.
+pub(super) fn retire_for_migration(
+    config: &Path, socket: &Path, host: &str,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        .map_err(|_| "LocalAPI runtime unavailable")?;
+    let (state, _) = rt.block_on(local_request(socket, Method::GET, API, None, vec![]))?;
+    let state = state_object(state)?;
+    validate(&state, host)?;
+    let authority = format!("{host}:443");
+    let handlers = &state["Web"][&authority]["Handlers"];
+    if PATHS.iter().all(|p| handlers.get(*p).is_none()) {
+        return Ok(());
+    }
+    let path = config.parent().ok_or("Invalid configuration path")?.join(ROUTE_DIR);
+    let receipt = Store::open_readonly(&path)?.read()?;
+    let (saved_host, target, marker, _) = parse_receipt(&receipt, Some(socket))?;
+    if saved_host != host {
+        return Err("Shared OAuth receipt hostname differs from the old issuer".into());
+    }
+    let disabled = routes_for(target, &marker, false);
+    let active = routes_for(target, &marker, true);
+    if !PATHS.iter().all(|p| handlers[*p] == active[*p])
+        && !PATHS.iter().all(|p| handlers[*p] == disabled[*p])
+    {
+        return Err("Shared OAuth route ownership or backend conflict".into());
+    }
+    recover_if_owned(config, Some(socket))?;
+    let (state, _) = rt.block_on(local_request(socket, Method::GET, API, None, vec![]))?;
+    let state = state_object(state)?;
+    validate(&state, host)?;
+    let handlers = &state["Web"][&authority]["Handlers"];
+    if !PATHS.iter().all(|p| handlers[*p] == disabled[*p]) {
+        return Err("Shared OAuth handlers are not verified retired; inspect ownership".into());
+    }
+    Ok(())
+}
+
 pub(super) struct SharedLease {
     socket: PathBuf,
     host: String,
@@ -395,21 +462,18 @@ pub(super) struct SharedLease {
 
 impl Drop for SharedLease {
     fn drop(&mut self) {
-        if let Some((mut child, pipe)) = self.guard.take() {
-            drop(pipe);
-            let _ = child.wait();
-        }
+        self.guard.take();
     }
 }
 
 impl SharedLease {
     fn stop_guard(&mut self, clean: bool) {
         if let Some((mut child, mut pipe)) = self.guard.take() {
-            if clean {
-                let _ = pipe.write_all(b"OK\n");
-            }
+            let notified = clean && pipe.write_all(b"OK\n").is_ok();
             drop(pipe);
-            let _ = child.wait();
+            if notified {
+                let _ = child.wait();
+            }
         }
     }
 
@@ -480,20 +544,10 @@ impl SharedLease {
             self.target,
             &self.marker,
             false,
-            false,
+            true,
         )
         .await;
-        let clean = res.is_ok();
-        if let Some((mut child, mut pipe)) = self.guard.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                if clean {
-                    let _ = pipe.write_all(b"OK\n");
-                }
-                drop(pipe);
-                let _ = child.wait();
-            })
-            .await;
-        }
+        self.stop_guard(res.is_ok());
         res.map(|_| ())
     }
 }

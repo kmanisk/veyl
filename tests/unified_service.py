@@ -85,6 +85,25 @@ try:
     st = cli("service", "status").stdout
     assert "ActiveState=inactive" in st and "UnitFileState=disabled" in st, st
 
+    # Upgrade the precise legacy generated unit, while stopped, without
+    # changing the existing listener or accepting arbitrary overrides.
+    pre = next(line for line in unit_text.splitlines(keepends=True) if line.startswith("ExecStartPre="))
+    legacy = unit_text.replace(pre, "", 1)
+    unit_file.write_text(legacy)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    foreign = legacy.replace("Restart=on-failure", "Restart=always")
+    unit_file.write_text(foreign)
+    assert cli("service", "install", "--listen", f"127.0.0.1:{port}", check=False).returncode != 0
+    assert unit_file.read_text() == foreign
+    unit_file.write_text(legacy)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    upgraded = cli("service", "install", "--listen", f"127.0.0.1:{port}").stdout
+    assert "SERVICE_UNIT=UPGRADED" in upgraded, upgraded
+    assert unit_file.read_text() == unit_text
+    backups = list(unit_file.parent.glob(".veyl-unit-pre-attestation-*"))
+    assert len(backups) == 1 and backups[0].read_text() == legacy
+    print("GENERATED_UNIT_MIGRATION_PASS", flush=True)
+
     # 2. Explicit `enable --now` activates service & preserves job receipts across restart!
     cli("service", "enable", "--now")
     assert "ActiveState=active" in cli("service", "status").stdout

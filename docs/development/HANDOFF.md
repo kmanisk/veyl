@@ -1,5 +1,52 @@
 # Gateway Milestone 1 — Working Handoff
 
+## 0.9.2-beta — repaired SIGKILL foreground recovery candidate ready for exact-SHA approval
+
+Repaired candidate `../release-092-r2/veyl`, SHA-256 `69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd` (evidence in `../evidence-092-r2/ACCEPTANCE_REPORT_092_R2.md`, source manifest `../release-092-r2/SOURCE_SHA256SUMS`), resolves the stale foreground Serve route defect after abrupt `SIGKILL` (`src/tailnet/managed.rs`: strict shape/host-verified `recover_state` under exclusive directory lock in `Node::start(..., false)` while keeping `adopt_preview`, `tailnet login`, `child()`, and persistent/foreign routes fail-closed).
+
+Physical reboot acceptance passed on live `0.9.2-beta` (`e03987cb... -> f82a2e9b...`, cold start `6.653s`, public relays `5.778s - 9.471s`, BridgeDev `PID 1020` unaffected). Production (`46516d02...`), `main`, GitHub, and crates.io are untouched pending operator/BridgeDev approval of the exact `69240a9e...` binary before deployment, canonical promotion, GitHub release, crates.io publication, and subsequent CoS source analysis.
+
+Next-version (0.9.3) queued requirements (recorded only, not implemented in 0.9.2-beta): clearer persistent user-level YOLO authorization wording (file modification, command execution, security boundaries, zero root implication) and explicit initial onboarding choices for persistent YOLO and systemd startup.
+
+## 0.9.2-beta — managed user-service namespace correction
+
+Candidate `../release-092/veyl`, SHA-256 `46516d027b6f6e871c47a6ec428557faa2b108bac51fd4a065f6a20dc9883097`. Corrects the actual managed service startup failure (host root maps to overflow UID in the generated user-service sandbox). Fixed-path, invocation-bound executable attestation preserves ProtectSystem and NoNewPrivileges; the generated-unit upgrade preserves the exact old unit. Crash-recovery tests now wait for bounded kernel lease release and handle procfs exit races. Clippy, 155 Rust tests, 9 exact-ELF focused cases (including real systemd namespace with missing/stale negative controls), nested generated-unit migration/lifecycle, updater rollback, and 3 fresh test-hook crash/migration runs PASS. Prior 28 locked hashes intact; historical matrix limitations unchanged. No authenticated managed production/reboot acceptance yet. Existing fallback service and BridgeDev unchanged. See the [managed Tailnet report](MANAGED_TAILNET_2026-11-29.md).
+
+## Managed independent Tailnet production checkpoint
+
+The managed userspace node has an exclusive identity lease and a dedicated foreground Funnel route. The candidate can adopt a stopped preview identity in place, migrate the saved issuer and return to a system-node issuer with a fresh OAuth registry. The live preview identity and BridgeDev remain under their current owners.
+
+Candidate `../release-managed/veyl`, SHA-256 `5ca278348730b291022b45fa924ac832adaa698310bdb66e6e622e522f2c9413`. See the [managed Tailnet report](MANAGED_TAILNET_2026-11-29.md) and release receipt. Production promotion requires exact approval, real ChatGPT acceptance on the managed service, and a physical reboot check.
+
+## 2026-11-29 — ChatGPT discovery timeout root cause & independent port-443 readiness
+
+Production `veyl.service` remains untouched on `0.9.1-beta` (`0dbc3b3f8e1aee680e1dca20a119ab1d4ccf1a4fb84bf83e70f3437532d42ec1`, PID `208391`, Funnel `:10000`). BridgeDev remains untouched on `:443` (`PID 974`, Tailscale root `/` handler plus 6 disabled legacy Veyl tombstones `/veyl/*`, `/veyl-oauth/*`).
+
+Live probing across all three public Funnel IPv4 relays (`176.58.90.46`, `176.58.90.63`, `176.58.90.145`), TLS/ALPN (`h2` & `http/1.1`), HTTP/1.0..HTTP/2, and wire OAuth routes confirms Funnel `:10000` delivers requests to Veyl (`0 ms` handler latency), whereas ChatGPT's cloud `oauth_config` times out after `~30.45 s` on both `:8443` and `:10000` while succeeding on `:443` on the same hostname. Root cause points externally to ChatGPT's standard-port `443` requirement (with external `AAAA` IPv6 relays on `:10000` unprobed from this IPv4-only host).
+
+Candidate `../release-chatgpt-443/veyl` (SHA-256 `bf71791abefdf8e0ce53522723db4391c5045eb402a3960ef7a7996941c55a1a`, `SOURCE_SHA256SUMS` recorded alongside) adds pre-handler `VEYL_OAUTH_TRANSPORT` diagnostics, non-443 Funnel compatibility advisories, and safe `veyl serve change-funnel-port --public-port 443 --yes` retired-tombstone cleanup (refusing fail-closed while BridgeDev `/` is present). Supported independent port-443 options once operator-authorized: (1) free `:443` from BridgeDev and switch Veyl Funnel to `https://onyx.tail646579.ts.net/mcp` via `--public-port 443`, or (2) configure Cloudflare Named Tunnel (`veyl up --cloudflare`). See `../ROOT_CAUSE_REPORT_2026-11-29.md`.
+
+## 2026-11-29 — Automatic OAuth discovery checkpoint
+
+Production Veyl is 0.9.1-beta on dedicated port 10000. BridgeDev is active on 443 with a separate bearer/secret-path transport. The candidate fixes metadata HEAD responses and OAuth UTF-8 media parameters and provides opt-in bounded request tracing. ChatGPT's cloud timeout remains unattributed. The required live pairing and authenticated invocation await operator-approved testing on the same issuer.
+
+Candidate `../release-oauth-discovery/veyl`, SHA-256 `0dbc3b3f8e1aee680e1dca20a119ab1d4ccf1a4fb84bf83e70f3437532d42ec1`. See the [discovery report](OAUTH_DISCOVERY_2026-11-29.md) and the candidate receipt for exact verification. Keep production untouched until approval. Orchestration remains pending.
+
+## 2026-11-29 — Independent selectable public port candidate
+
+Supersedes the unaccepted shared Unix-socket experiment; no new proxy, privilege or service dependencies. Fresh independent setup auto-selects authorized free 443/8443/10000, or pins `--public-port PORT`. Offline `veyl serve change-funnel-port --public-port PORT --yes` uses a unique retained policy/issuer generation, revokes old tokens, retains jobs/goals/static grants, refuses conflicts, active jobs and direct runtime overrides; existing explicit legacy shared behavior retained only for backward compatibility. Exact release `../release-independent/veyl`, SHA-256 `c14f6275694eeb410e2dd3d3bdf6c25af77f33d004d8b2bf345744f8bfb91867`. Guarded release and 26/26 exact ELF focused tests PASS, process `mx1u3hpa-leze66` exit 0: independent 2/2 (repeated 8443↔10000 and exclusive 443↔10000, conflicts, stale token rejection, crash cleanup, override denial), legacy migration 2/2, shared 16/16, unified 6/6. Existing production PID 162281 on 8443; BridgeDev PID 974 on 443; port 10000 unoccupied in last LocalAPI snapshot. Intended new URL `https://onyx.tail646579.ts.net:10000/mcp`. Full locked suite, independent acceptance, live ChatGPT automatic discovery and actual reboot not verified. Await exact artifact approval for controlled local cutover; no production mutation. Prior 8443 ChatGPT discovery failure not proven to be port-specific.
+
+## 2026-11-29 — Dedicated foreground ingress successor
+
+Exact isolated 0.9.1-beta ELF `../release-final/veyl`, SHA-256 `2001fded9d0ab46e62984c8354169e2540c5aeef5c43cdb4c6f9c1562b214979`. 64/64 focused exact-ELF tests, including both issuer migration ports, complete advanced Funnel, simulated cold boot, existing locked two-mode; 153 Rust tests and Clippy PASS. Old live shared forwarding handlers quarantined on operator authorization, unrelated Tailscale config and BridgeDev PID unchanged. Production Veyl still stopped; new issuer not activated. See [dedicated ingress verification and limitations](DEDICATED_INGRESS_2026-11-29.md). Await exact artifact approval before controlled offline migration, install, start and fresh pairing. Preserve signed idle-job requirement and old records. Fresh independent acceptance and physical reboot pending.
+
+
+## 2026-11-29 — Stability acceptance checkpoint
+
+The isolated 0.9.1-beta stability candidate is in `../release-stability/veyl` relative to the source root. Its SHA-256 is `b73b81d9fdb3bdbafdbbd07a386954b4d84ddeeafcc172bf99f9b70ec0754de6`. See the [stability report](STABILITY_ACCEPTANCE_2026-11-29.md) for fixes and runtime evidence, the [benchmark](STABILITY_BENCHMARK_2026-11-29.md) for measurements and the candidate receipt for the test matrix.
+
+Acceptance remains **PARTIAL**. The live Veyl unit has failed. The shared issuer can route to its fixed port before the user service runs on a cold boot. Keep BridgeDev available. Production ingress recovery, service restart and ChatGPT re-verification require separate operator approval. Keep CoS work pending until the stability gates pass.
+
 ## 2026-11-29 — Performance 0.9.1-beta candidate
 
 Current production and public release: 0.9.0-beta, commit `71a4db3899f6430c0be911bf1bba6aa700d1adf8`. New candidate `../release-final/veyl` SHA-256 `d803266de9158960f82dd56afbd338ccf782039a8cddc08f02f11ff75b909d24`. See STATUS and `../VERIFICATION.json`. Await exact approval before native updater, live verification, canonical promotion and publication. Preserve BridgeDev, current permissions, and rollback. Further performance work must be measured and avoid security weakening or persistent monitoring.

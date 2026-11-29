@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Broad native YOLO must not reach the separate managed OAuth control plane."""
-import json
+"""Native YOLO file tools protect the separate OAuth control plane."""
 import os
 import shlex
 import socket
@@ -25,21 +24,22 @@ class ManagedStateIsolation(dynamic.DynamicJobs):
         (managed / "control.sock").chmod(0o600)
         control.listen(1)
         outside = f.base / "outside.txt"
-        outside.write_text("ordinary-broad-file")
-        subprocess.run([product.BIN, "mode", "yolo", "primary", "--config", f.config],
+        outside.write_text("ordinary-host-file")
+        subprocess.run([product.BIN, "mode", "yolo", "primary", "--confirm-native", "--config", f.config],
                        env=dict(os.environ, HOME=str(f.base)), check=True,
                        capture_output=True, timeout=10)
         self.assertEqual(f.call("read_file", {"path": str(outside)}, self.session)
-                         ["content"][0]["text"], "ordinary-broad-file")
+                         ["content"][0]["text"], "ordinary-host-file")
         self.assertTrue(f.call("read_file", {"path": str(secret)}, self.session)["isError"])
         self.assertTrue(f.call("write_file", {"path": str(secret), "content": "bad"},
                                self.session)["isError"])
-        command = ("test -e " + shlex.quote(str(outside)) + " && test ! -e "
-                   + shlex.quote(str(secret)) + " && test ! -e "
-                   + shlex.quote(str(managed / "control.sock")) + " && printf masked")
+        # Native Linux processes retain ordinary same-UID filesystem visibility.
+        command = ("test -e " + shlex.quote(str(outside)) + " && test -e "
+                   + shlex.quote(str(secret)) + " && test -e "
+                   + shlex.quote(str(managed / "control.sock")) + " && printf native")
         result = self.call("exec_command", {"command": command, "timeout_seconds": 8})
         self.assertEqual(result["exit_code"], 0, result)
-        self.assertEqual(result["stdout"], "masked")
+        self.assertEqual(result["stdout"], "native")
         self.assertEqual(secret.read_text(), "managed-control-plane-canary")
 
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Direct OAuth onboarding UX, genuine per-connection Broad YOLO, mode switching,
-escalation re-auth, immediate downgrade, and individual vs all-client logout tests.
+"""Legacy managed OAuth onboarding, native YOLO and credential lifecycle.
+
+This legacy entry point retains escalation reauthorization.
 
 Run with the exact candidate mcp-gateway binary argument.
 """
 import json
 import os
 import shlex
-import subprocess
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -122,7 +123,7 @@ class OAuthYoloLifecycle(managed.ManagedLogin):
         self.config = self.profile / "clients.json"
         self.wait_for(lambda: len(self.daemon.snapshot()["Foreground"]) == 2)
 
-    def test_standard_default_yolo_isolation_and_broad_protections(self):
+    def test_standard_and_native_yolo_isolation_and_lifecycle(self):
         self.start_managed(first=True)
 
         # Remote registration metadata cannot supply/elevate mode.
@@ -177,14 +178,39 @@ class OAuthYoloLifecycle(managed.ManagedLogin):
         bt = tok_b["access_token"]
         sess_b = self.connect(bt)
 
-        # Per-connection isolation: client A stays Standard while client B has genuine BroadYolo.
+        # Per-connection isolation: client A stays Standard while client B has locally authorized native YOLO.
         self.assertEqual(sorted(self.tools_list(at, sess_a).keys()), ["read_file"])
         tools_b = self.tools_list(bt, sess_b)
         for expected in ("read_file", "write_file", "edit_file", "exec_command", "task_run", "git_status"):
             self.assertIn(expected, tools_b)
-        self.assertNotIn("process_start", tools_b)
+        for expected in ("process_start", "process_input", "process_resize"):
+            self.assertIn(expected, tools_b)
+        start = self.call_tool(bt, sess_b, "process_start", {"profile": "pty", "timeout_seconds": 8})
+        self.assertFalse(start.get("isError", False), start)
+        process = json.loads(start["content"][0]["text"])
+        self.assertEqual(process["transport"], "pty")
+        jid = {"job_id": process["job_id"]}
+        self.assertTrue(self.call_tool(at, sess_a, "process_input", jid).get("isError"))
+        deadline = time.monotonic() + 5
+        while True:
+            status = self.call_tool(bt, sess_b, "job_status", jid)
+            if json.loads(status["content"][0]["text"])["state"] == "running":
+                break
+            self.assertLess(time.monotonic(), deadline, status)
+            time.sleep(0.025)
+        resized = self.call_tool(bt, sess_b, "process_resize", dict(jid, rows=32, cols=76))
+        self.assertFalse(resized.get("isError", False), resized)
+        sent = self.call_tool(bt, sess_b, "process_input",
+                              dict(jid, sequence=0, data="printf '%s-%s\n' native pty; exit\n"))
+        self.assertFalse(sent.get("isError", False), sent)
+        while True:
+            logs = self.call_tool(bt, sess_b, "job_logs", jid)
+            if "native-pty" in json.loads(logs["content"][0]["text"])["stdout"]:
+                break
+            self.assertLess(time.monotonic(), deadline, logs)
+            time.sleep(0.025)
 
-        # Genuine BroadYolo works outside workspace root (failing-old negative control for broad.rs mask check!).
+        # Native file tools can reach permitted paths outside the workspace.
         wr = self.call_tool(bt, sess_b, "write_file", {"path": str(self.outside), "content": "yolo-ok"})
         self.assertFalse(wr.get("isError", False), wr)
         rd = self.call_tool(bt, sess_b, "read_file", {"path": str(self.outside)})
@@ -212,13 +238,21 @@ class OAuthYoloLifecycle(managed.ManagedLogin):
                 bt, sess_b, "write_file", {"path": str(self.bashrc), "content": "pwnd"}
             ).get("isError")
         )
+        self.assertEqual(self.bashrc.read_text(), "# readonly canary\n")
+        self.assertFalse(self.call_tool(bt, sess_b, "read_file", {"path": str(self.bashrc)}).get("isError"))
+        alias = self.base / "ssh-alias"
+        alias.symlink_to(self.ssh_dir, target_is_directory=True)
+        self.assertTrue(
+            self.call_tool(bt, sess_b, "read_file", {"path": str(alias / self.ssh_secret.name)}).get("isError")
+        )
 
-        # Sandboxed exec_command in BroadYolo masks ~/.veyl-login and ~/.ssh cleanly and sees cgroup limits.
+        # Native commands execute as the gateway UID with ordinary host visibility.
         cmd = (
+            f'test "$(id -u)" = {os.getuid()} && '
+            "grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status && "
             f"test -e {shlex.quote(str(self.outside))} && "
-            f"test ! -e {shlex.quote(str(self.profile / 'clients.json'))} && "
-            f"test ! -e {shlex.quote(str(self.ssh_secret))} && "
-            f"printf broad-exec-ok"
+            f"test -e {shlex.quote(str(self.ssh_secret))} && "
+            "printf native-exec-ok"
         )
         exec_res = self.call_tool(
             bt,
@@ -235,18 +269,15 @@ class OAuthYoloLifecycle(managed.ManagedLogin):
                 )["content"][0]["text"]
             )
         self.assertEqual(payload["exit_code"], 0, payload)
-        self.assertEqual(payload["stdout"], "broad-exec-ok", payload)
-        ceilings = payload.get("resource_ceilings", {})
-        self.assertEqual(ceilings.get("cpu_percent"), 100, payload)
-        self.assertEqual(ceilings.get("memory_bytes"), 268435456, payload)
+        self.assertEqual(payload["stdout"], "native-exec-ok", payload)
 
-        # FULL mode is strictly disallowed for managed OAuth.
-        full_refused = self.execute([str(self.veyl), "mode", "full", client_b, "--confirm-full"])
+        # FULL is no longer a selectable mode.
+        full_refused = self.execute([str(self.veyl), "mode", "full", client_b, "--managed", "--confirm-full"])
         self.assertNotEqual(full_refused.returncode, 0)
 
         # Verify persisted mode across restart.
         self.stop_funnel()
-        listed = self.execute([str(self.veyl), "mode"])
+        listed = self.execute([str(self.veyl), "mode", "list", "--managed"])
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertIn(f"{client_a}\tstandard", listed.stdout)
         self.assertIn(f"{client_b}\tyolo", listed.stdout)
@@ -256,7 +287,7 @@ class OAuthYoloLifecycle(managed.ManagedLogin):
         self.assertIn("write_file", self.tools_list(bt, sess_b2))
 
         # Escalating Standard -> YOLO via `veyl mode yolo` revokes Standard tokens (fresh auth required).
-        esc = self.execute([str(self.veyl), "mode", "yolo", client_a])
+        esc = self.execute([str(self.veyl), "mode", "yolo", client_a, "--managed", "--confirm-native"])
         self.assertEqual(esc.returncode, 0, esc.stderr)
         self.assertIn("reauthorization_required=true", esc.stdout)
         self.assertEqual(self.rpc(at, "tools/list", sess_a)[0], 401)
@@ -349,7 +380,7 @@ if __name__ == "__main__":
             OAuthYoloLifecycle(name)
             for name in (
                 "test_tailscale_guidance_and_cwd_default",
-                "test_standard_default_yolo_isolation_and_broad_protections",
+                "test_standard_and_native_yolo_isolation_and_lifecycle",
                 "test_offline_single_vs_all_client_logout",
             )
         ]

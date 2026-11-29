@@ -123,6 +123,15 @@ impl Jobs {
         self.scopes.is_some() && self.available()
     }
 }
+fn native_search_path(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut entries = Vec::with_capacity(5);
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        entries.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
+    }
+    entries.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(std::path::PathBuf::from));
+    entries
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -18,13 +18,15 @@ use crate::http::operator::{PolicyFile, parse_document, verify_approvals};
 use crate::http::{UnifiedRuntimeOptions, UnifiedTunnelLaunch};
 use crate::unified;
 
-const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --cloudflare] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer | --migrate-empty-oauth-issuer] [--open-ui] [--local] [--listen 127.0.0.1:PORT] [--funnel-port 443|8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
-                       Initialize unified ~/.local/state/veyl state (or resume existing state), configure the tunnel, print the public MCP URL, and run the gateway.";
+const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --managed-tailnet | --cloudflare] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer | --migrate-empty-oauth-issuer] [--open-ui] [--local] [--listen 127.0.0.1:PORT] [--public-port 443|8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
+                       Initialize or resume Veyl, selecting an exclusive free public HTTPS port (auto: 443, 8443, 10000). --public-port pins an explicit choice. --funnel-port 443 is a historical shared-route option; use --public-port for independent ingress.";
 const DOWN_HELP: &str = "Usage: veyl down\nGracefully stop the running unified Veyl gateway (foreground serve or veyl.service) and tear down only its owned tunnel.";
 const STATUS_HELP: &str = "Usage: veyl status [--config PATH] [--json]\nDisplay unified registry state, default_mode, active runtime/service, tunnel, static clients, and OAuth registrations.";
 const CLIENTS_HELP: &str = "Usage: veyl clients [list | revoke <ID_OR_NAME> | remove <STATIC_ID>] [--yes] [--config PATH]\nDisconnect with veyl disconnect <ID_OR_NAME>. Remove an already disabled static client with veyl clients remove <STATIC_ID>.";
 const SERVE_HELP: &str = "Usage: veyl serve [--config PATH] [--listen 127.0.0.1:PORT] [--tailscale | --cloudflare | --local] [--funnel-port 443|8443|10000] [--funnel-socket PATH] [--open-ui]\n\
                           veyl serve recover-shared-oauth [--config PATH] [--funnel-socket PATH]\n\
+                          veyl serve change-funnel-port --public-port 443|8443|10000 --yes [--funnel-socket PATH]\n\
+                          veyl serve migrate-dedicated-oauth --funnel-port 8443|10000 --yes [--funnel-socket PATH]\n\
                           veyl serve plan --config PATH [--listen 127.0.0.1:PORT] [--live] [--state-file PATH] [--wait-seconds N]\n\
                           Run the single unified Veyl gateway runtime in the foreground (invoked by `veyl up` and `veyl.service`).";
 
@@ -82,6 +84,15 @@ fn select_workspace(candidate: PathBuf, state_dir: &Path) -> Result<PathBuf, Str
 }
 
 pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
+    if args == ["verify-managed-binaries"] {
+        return crate::tailnet::managed::verify_service_binaries();
+    }
+    if args.first().and_then(|a| a.to_str()) == Some("change-funnel-port") {
+        return migrate_dedicated_issuer(&args[1..], true);
+    }
+    if args.first().and_then(|a| a.to_str()) == Some("migrate-dedicated-oauth") {
+        return migrate_dedicated_issuer(&args[1..], false);
+    }
     if args.first().and_then(|a| a.to_str()) == Some("recover-shared-oauth") {
         let mut cfg = None;
         let mut sock = None;
@@ -208,7 +219,20 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
     let policy = PolicyFile::lock(&cfg_path, false)?;
     let settings = policy.snapshot()?;
     verify_approvals(&settings)?;
+    if !force_local && !force_cloudflare && funnel_port.is_some_and(|p| settings.tailnet.as_ref().is_some_and(|t|t.mcp_https_port!=p)) {
+        return Err("Configured public port differs; use veyl serve change-funnel-port --public-port PORT --yes while stopped".into());
+    }
     drop(policy);
+
+    let managed = !force_local && !force_cloudflare && settings.tailnet.as_ref().is_some_and(|t|t.managed_node);
+    let _managed_node = if managed {
+        if funnel_socket.is_some() || cfg_path != unified::config_path(&home) {
+            return Err("Managed node uses its saved private socket and unified policy".into());
+        }
+        let node = crate::tailnet::managed::Node::start(&home, false)?;
+        funnel_socket=Some(crate::tailnet::managed::socket(&home));
+        Some(node)
+    } else {None};
 
     let tunnel = if force_local {
         UnifiedTunnelLaunch::None
@@ -231,13 +255,13 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         .as_ref()
         .is_some_and(|o| o.enabled && !o.state_dir.join("oauth-state.json").exists());
 
-    let is_shared_443 = funnel_port == Some(443)
-        || (funnel_port.is_none() && settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443));
+    let is_shared_443 = !settings.tailnet.as_ref().is_some_and(|t|t.foreground_oauth_443) && (funnel_port == Some(443)
+        || (funnel_port.is_none() && settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443)));
     let listen = listen_override.unwrap_or_else(|| {
         // Preserve the conventional local endpoint for migrated static clients.
         // OAuth-only profiles need no fixed local MCP port.
         if !settings.clients.is_empty()
-            || settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443)
+            || settings.tailnet.as_ref().is_some_and(|t| t.mcp_https_port == 443 && !t.foreground_oauth_443)
             || (settings.oauth.is_none() && settings.tailnet.is_none() && settings.cloudflare.is_none())
         {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7331)
@@ -260,6 +284,213 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         status_path: unified::runtime_status_path(&home),
         systemd_unit,
     })
+}
+
+/// Explicit offline migration from shared :443 OAuth to a dedicated lease.
+/// A new issuer must never reuse an old credential or owner identity.
+fn migrate_dedicated_issuer(args: &[OsString], change_port: bool) -> Result<(), String> {
+    use mcp_gateway::core::lifecycle::AuditPhase;
+    use mcp_gateway::security::linux_fs::publish_new;
+    use rustix::fs::{self, Mode};
+    let help = if change_port {"Usage: veyl serve change-funnel-port --public-port 443|8443|10000 --yes [--managed-tailnet HOST | --system-tailnet HOST] [--funnel-socket PATH] (gateway stopped; retires old OAuth tokens; re-pair required)"} else {"Usage: veyl serve migrate-dedicated-oauth --funnel-port 8443|10000 --yes [--funnel-socket PATH] (gateway stopped; retires old token families; fresh local approval required)"};
+    if args.iter().any(|a| a == "--help") {
+        println!("{help}");
+        return Ok(());
+    }
+    if rustix::process::geteuid().is_root() {
+        return Err("Run issuer migration as the gateway user".into());
+    }
+    let (mut port, mut socket, mut yes) = (None, None, false);
+    let mut target_node: Option<(bool, String)> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--funnel-port" | "--public-port") if port.is_none() => {
+                port = Some(iter.next().and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| matches!(p,8443|10000) || change_port && *p==443).ok_or(help)?);
+            }
+            Some("--funnel-socket") if socket.is_none() => {
+                socket = Some(PathBuf::from(iter.next().ok_or(help)?));
+            }
+            Some(provider @ ("--managed-tailnet" | "--system-tailnet")) if change_port && target_node.is_none() => {
+                let name = iter.next().and_then(|v| v.to_str()).ok_or(help)?;
+                crate::tailnet::Settings::parse(&json!({
+                    "hostname":name,"mcp_https_port":8443,"admin_https_port":9443
+                }))?;
+                target_node = Some((provider == "--managed-tailnet", name.to_owned()));
+            }
+            Some("--yes") if !yes => yes = true,
+            _ => return Err(help.into()),
+        }
+    }
+    let port = port.ok_or(help)?;
+    let target_managed = target_node.as_ref().is_some_and(|(managed, _)| *managed);
+    if !yes || target_managed && socket.is_some() {return Err(help.into());}
+    let target_domain = target_node.as_ref().map(|(_, host)| host.as_str());
+    let home = unified::home_dir()?;
+    if crate::service_cli::legacy_unit_is_active(&home)?
+        || crate::service_cli::veyl_unit_is_active(&home)?
+        || unified::is_serve_live(&home)?
+    {
+        return Err("Stop the gateway before issuer migration".into());
+    }
+    let _runtime = unified::acquire_serve_lock(&home)?;
+    let state = unified::state_root(&home);
+    let cfg = unified::config_path(&home);
+    if state.join(".migration-pending").symlink_metadata().is_ok() {
+        return Err("Resolve interrupted unified migration first".into());
+    }
+    let policy = PolicyFile::lock(&cfg, true)?;
+    let pending = policy.pending_client()?;
+    // Unique generation per migration; a return to a previous port never
+    // reuses the old registry, owner identity or policy backup.
+    let generation = if change_port {
+        use sha2::{Digest, Sha256};
+        let prefix = if let Some((managed, host)) = &target_node {
+            // Bound the transaction marker without truncating the hostname.
+            let domain = format!("{:x}", Sha256::digest(host.as_bytes()));
+            let provider = if *managed { "managed" } else { "system" };
+            format!("@port-change-{port}-{provider}-{domain}-")
+        } else {
+            format!("@port-change-{port}-")
+        };
+        let id = match pending.as_deref() {
+            Some(p) => p.strip_prefix(&prefix).filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("Resolve existing policy transaction first")?.to_owned(),
+            None => crate::http::operator::revision().map_err(|_| "Cannot allocate migration generation")?,
+        };
+        Some((format!("{prefix}{id}"), id))
+    } else { None };
+    let marker = generation.as_ref().map_or_else(|| format!("@dedicated-oauth-{port}"), |(marker, _)| marker.clone());
+    if pending.as_deref().is_some_and(|p|p!=marker) {return Err("Resolve existing policy transaction first".into());}
+    let current_bytes = policy.bytes()?;
+    let backup_name = generation.as_ref().map_or_else(||format!("clients.pre-dedicated-{port}.json"),|(_, id)|format!("clients.pre-port-{port}-{id}.json"));
+    let backup_path = state.join(&backup_name);
+    let old_bytes = if pending.is_some() {
+        crate::http::admission::read_config(&backup_path)?
+    } else {
+        current_bytes.clone()
+    };
+    let old = parse_clients(&cfg, &old_bytes)?;
+    verify_approvals(&old)?;
+    if let Some(job_state) = old.job_state_path()
+        && crate::jobs::has_active_jobs(job_state).map_err(|_| "Cannot verify signed job state")?
+    {
+        return Err("Wait for active or uncertain jobs to finish before issuer migration".into());
+    }
+    if old.cloudflare.is_some() {
+        return Err("Resolve the configured Cloudflare ingress before Tailscale issuer migration".into());
+    }
+    let tail = old.tailnet.as_ref().filter(|t| matches!(t.mcp_https_port,443|8443|10000)
+        && t.funnel.is_none() && !t.shared_funnel)
+        .ok_or("Migration requires an existing native Tailscale OAuth profile")?;
+    let old_shared=tail.mcp_https_port==443 && !tail.foreground_oauth_443;
+    if !change_port && !old_shared {return Err("Migration requires existing shared OAuth on 443; use change-funnel-port instead".into());}
+    if tail.managed_node && target_node.is_none() {
+        return Err("Specify --managed-tailnet HOST or --system-tailnet HOST to change the managed issuer".into());
+    }
+    if old_shared && target_node.is_some() {
+        return Err("Move legacy shared ingress to a dedicated port on its original node before changing nodes".into());
+    }
+    if tail.mcp_https_port == port && target_node.as_ref().is_none_or(|(managed, host)| {
+        *managed == tail.managed_node && host == &tail.hostname
+    }) {
+        return Err("Requested issuer is already configured; use veyl up to resume".into());
+    }
+    let managed = if target_managed {
+        Some(crate::tailnet::managed::Node::start(&home, false)?)
+    } else { None };
+    let oauth = old.oauth.as_ref().filter(|o| o.enabled)
+        .ok_or("Missing enabled OAuth profile")?;
+    let old_origin = if old_shared {format!("https://{}/veyl-oauth",tail.hostname)} else {crate::tailnet::oauth_provider::dedicated_origin(&tail.hostname,tail.mcp_https_port)};
+    let (binding, _) = crate::http::oauth::unified_state_binding(&old, &cfg)?;
+    if change_port && port == 443 && target_node.is_none() {
+        crate::tailnet::oauth_provider::clear_retired_veyl_443_tombstones(socket.as_deref())?;
+    }
+    let plan = if let Some(node) = &managed {
+        node.plan(port)?
+    } else {
+        crate::tailnet::oauth_provider::Plan::detect_dedicated(socket, Some(port), false)?
+    };
+    if plan.origin() != crate::tailnet::oauth_provider::dedicated_origin(target_domain.unwrap_or(&tail.hostname),port) {
+        return Err("Detected Tailscale hostname differs from the requested issuer".into());
+    }
+
+    let name = generation.as_ref().map_or_else(||format!("oauth-dedicated-{port}"),|(_, id)|format!("oauth-port-{port}-{id}"));
+    let new_state = state.join(&name);
+    if oauth.state_dir == new_state {
+        return Err("New issuer directory conflicts with the old registry".into());
+    }
+    let mut doc = parse_document(&old_bytes)?;
+    doc["tailscale_serve"]["mcp_https_port"] = json!(port);
+    if let Some((managed, host)) = &target_node {
+        doc["tailscale_serve"]["hostname"] = json!(host);
+        if *managed {
+            doc["tailscale_serve"]["managed_node"] = json!(true);
+        } else {
+            doc["tailscale_serve"].as_object_mut().ok_or("Invalid tailnet policy")?.remove("managed_node");
+        }
+    }
+    if port==443 {doc["tailscale_serve"]["foreground_oauth_443"]=json!(true);} else {doc["tailscale_serve"].as_object_mut().ok_or("Invalid tailnet policy")?.remove("foreground_oauth_443");}
+    doc["oauth"]["state_dir"] = json!(new_state);
+    let mut encoded = serde_json::to_vec_pretty(&doc).map_err(|_| "Cannot encode new issuer policy")?;
+    encoded.push(b'\n');
+    let _ = parse_clients(&cfg, &encoded)?;
+    if current_bytes != old_bytes && current_bytes != encoded {
+        return Err("Interrupted migration policy differs from retained source or target".into());
+    }
+    let dir = open_operator_dir(&state).map_err(|_| "Private state unavailable")?;
+    match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) if crate::http::admission::read_config(&backup_path)? == old_bytes => (),
+        Ok(_) => return Err("Existing migration backup differs; never overwrite it".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && pending.is_none() => {
+            publish_new(&dir, std::ffi::OsStr::new(&backup_name), &old_bytes)
+                .map_err(|_| "Cannot retain original policy")?;
+        }
+        Err(_) => return Err("Original policy backup unavailable".into()),
+    }
+    match std::fs::symlink_metadata(&new_state) {
+        Ok(meta) if meta.file_type().is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.permissions().mode() & 0o7777 == 0o700
+            && std::fs::read_dir(&new_state).is_ok_and(|mut d| d.next().is_none()) => (),
+        Ok(_) => return Err("New issuer directory is not an empty private directory".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::mkdirat(&dir, name.as_str(), Mode::from_raw_mode(0o700))
+                .map_err(|_| "Cannot create fresh issuer directory")?;
+            fs::fsync(&dir).map_err(|_| "Cannot sync fresh issuer directory")?;
+        }
+        Err(_) => return Err("Cannot inspect fresh issuer directory".into()),
+    }
+    let audit = AuditSink::open_with_limits(old.audit_log.as_deref().ok_or("Missing audit ledger")?, old.audit_limits)
+        .map_err(|_| "Cannot open audit ledger")?;
+    let record = |phase| audit.record_runtime_mode("local_operator", "dedicated_oauth_issuer_migration",
+        "standard", phase, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+    // Publish a fail-closed policy intent before retiring the old route or
+    // credentials. Retrying this same command recovers either publication side.
+    record(AuditPhase::Intent).map_err(|_| "Cannot persist issuer migration intent")?;
+    if pending.is_none() {
+        policy.begin(&marker).map_err(|_| "Cannot persist issuer migration marker")?;
+    }
+    if old_shared {plan.retire_shared_for_migration(&cfg)?;}
+    oauth_http::retire_stopped_issuer(&oauth.state_dir, &old_origin, &binding, &oauth.local_client, || {
+        if current_bytes != encoded {
+            policy.replace(&encoded).map_err(|_| "Issuer policy publication requires recovery")?;
+        }
+        record(AuditPhase::Success).map_err(|_| "Issuer migration audit requires recovery")?;
+        policy.finish().map_err(|_| "Issuer migration marker requires recovery")?;
+        Ok(())
+    })?;
+    println!("Retired old OAuth token families; preserved registrations, jobs, goals, audit and original policy.");
+    println!("PUBLIC_MCP_URL={}/mcp", plan.origin());
+    if port != 443 {
+        eprintln!(
+            "Note: Port {port} is nonstandard HTTPS; ChatGPT cloud OAuth discovery has failed on nonstandard ports in testing and may time out on {port} before reaching Veyl (free port 443 and run `veyl serve change-funnel-port --public-port 443 --yes` or use --cloudflare)."
+        );
+    }
+    println!("Start Veyl separately, then pair and approve a new OAuth client locally.");
+    Ok(())
 }
 
 /// Archive the empty prior issuer by switching the authoritative policy to a
@@ -356,6 +587,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
 
     let mut root = None;
     let mut use_tailscale = false;
+    let mut use_managed = false;
     let mut use_cloudflare = false;
     let mut local_only = false;
     let mut yolo = false;
@@ -366,6 +598,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     let mut open_ui = false;
     let mut listen: Option<SocketAddrV4> = None;
     let mut funnel_port = None;
+    let mut public_port = false;
     let mut funnel_socket = None;
     let mut cf_hostname = None;
     let mut cf_tunnel = None;
@@ -380,6 +613,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 root = Some(PathBuf::from(options.next().ok_or(UP_HELP)?));
             }
             Some("--tailscale") => use_tailscale = true,
+            Some("--managed-tailnet") => use_managed = true,
             Some("--cloudflare") => use_cloudflare = true,
             Some("--local") => local_only = true,
             Some("--yolo") => yolo = true,
@@ -393,14 +627,11 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 let raw = options.next().and_then(|v| v.to_str()).ok_or(UP_HELP)?;
                 listen = Some(raw.parse::<SocketAddrV4>().map_err(|_| "Invalid IPv4 127.0.0.1 listener")?);
             }
-            Some("--funnel-port") if funnel_port.is_none() => {
-                let port = options
-                    .next()
-                    .and_then(|v| v.to_str())
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .filter(|p| matches!(p, 443 | 8443 | 10000))
-                    .ok_or("Funnel port must be 443, 8443 or 10000")?;
-                funnel_port = Some(port);
+            Some("--funnel-port" | "--public-port") if funnel_port.is_none() => {
+                public_port=arg=="--public-port";
+                let port = options.next().and_then(|v|v.to_str()).and_then(|v|v.parse::<u16>().ok())
+                    .filter(|p|matches!(p,443|8443|10000)).ok_or("Public Funnel port must be 443, 8443 or 10000")?;
+                funnel_port=Some(port);
             }
             Some("--funnel-socket") if funnel_socket.is_none() => {
                 funnel_socket = Some(PathBuf::from(options.next().ok_or(UP_HELP)?));
@@ -424,10 +655,12 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
         }
     }
 
-    if usize::from(use_tailscale) + usize::from(use_cloudflare) + usize::from(local_only) > 1 {
+    if usize::from(use_tailscale) + usize::from(use_managed) + usize::from(use_cloudflare) + usize::from(local_only) > 1 {
         return Err("Choose at most one of --tailscale, --cloudflare, or --local".into());
     }
 
+    if use_managed && (funnel_socket.is_some() || adopt_oauth_issuer || migrate_empty_issuer || funnel_port==Some(443) && !public_port){return Err("Managed node uses dedicated ingress and its private socket; choose --public-port".into());}
+    if use_managed {use_tailscale=true;}
     if adopt_oauth_issuer && (use_cloudflare || funnel_port.is_some() || cf_hostname.is_some()
         || cf_tunnel.is_some() || cf_credentials.is_some() || cf_config.is_some() || cf_bin.is_some())
     {
@@ -436,7 +669,8 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     if migrate_empty_issuer && (adopt_oauth_issuer || funnel_port != Some(443) || use_cloudflare || local_only || yolo) {
         return Err("Use --migrate-empty-oauth-issuer with --funnel-port 443 alone; do not change permission mode or provider concurrently".into());
     }
-    if !local_only && funnel_port == Some(443)
+    if public_port && (local_only || use_cloudflare || migrate_empty_issuer) {return Err("--public-port selects dedicated Tailscale ingress only".into());}
+    if !public_port && !local_only && funnel_port == Some(443)
         && let Some(addr) = listen
     {
         crate::tailnet::oauth_provider::validate_shared_port(addr.port())?;
@@ -497,6 +731,14 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
         }
     }
 
+    if use_managed && cfg_path.exists() {
+        let saved = PolicyFile::preview(&cfg_path)?;
+        if saved.cloudflare.is_some() || saved.oauth.as_ref().is_some_and(|oauth| oauth.enabled)
+            && !saved.tailnet.as_ref().is_some_and(|tailnet| tailnet.managed_node)
+        {
+            return Err("Existing issuer: stop Veyl and use serve change-funnel-port --managed-tailnet HOST --public-port PORT --yes".into());
+        }
+    }
     if need_bootstrap {
         if !cfg_path.exists() {
             unified::ensure_minimal_empty_registry(&home)?;
@@ -537,7 +779,10 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 "local_client": "veyl-oauth",
             });
         } else if !local_only && (use_tailscale || doc.get("cloudflare_tunnel").is_none()) {
-            let plan = crate::tailnet::oauth_provider::Plan::detect(funnel_socket.clone(), funnel_port)?;
+            let managed_node=if use_managed {Some(crate::tailnet::managed::Node::start(&home,false)?)} else {None};
+            let plan = if let Some(node)=managed_node.as_ref(){node.plan(funnel_port.unwrap_or(443))?} else if public_port || funnel_port!=Some(443) {
+                crate::tailnet::oauth_provider::Plan::detect_dedicated(funnel_socket.clone(),funnel_port,false)?
+            } else {crate::tailnet::oauth_provider::Plan::detect(funnel_socket.clone(),funnel_port)?};
             let uri: hyper::Uri = plan.origin().parse().map_err(|_| "Invalid Tailscale origin")?;
             let host = uri.host().unwrap_or_default().to_owned();
             let port = uri.port_u16().unwrap_or(443);
@@ -547,6 +792,8 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 "mcp_https_port": port,
                 "admin_https_port": admin_port,
             });
+            if plan.port()==443 && !plan.is_shared() {doc["tailscale_serve"]["foreground_oauth_443"]=json!(true);}
+            if use_managed {doc["tailscale_serve"]["managed_node"]=json!(true);}
             doc["oauth"] = json!({
                 "enabled": true,
                 "state_dir": oauth_dir,
@@ -593,16 +840,19 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
 
     // Print expected endpoints clearly before starting runtime/service.
     let current = PolicyFile::preview(&cfg_path)?;
-    if funnel_port.is_some_and(|p| current.tailnet.as_ref().is_none_or(|t|t.mcp_https_port!=p)) {
-        return Err("Configured Funnel port differs; migrate the saved issuer explicitly rather than overriding it".into());
+    if funnel_port.is_some_and(|p| current.tailnet.as_ref().is_none_or(|t|t.mcp_https_port!=p || public_port && p==443 && !t.foreground_oauth_443)) {
+        return Err("Configured Funnel port or route differs; use veyl serve change-funnel-port --public-port PORT --yes while stopped".into());
     }
     if !local_only {
         if let Some(cf) = &current.cloudflare {
             println!("PUBLIC_MCP_URL={}/mcp", cf.origin());
-        } else if let Ok(plan) = crate::tailnet::oauth_provider::Plan::detect(
+        } else if let Some(t)=current.tailnet.as_ref().filter(|t|t.managed_node) {
+            if funnel_socket.is_some(){return Err("Managed node uses its saved private socket".into());}
+            println!("PUBLIC_MCP_URL={}/mcp",crate::tailnet::oauth_provider::dedicated_origin(&t.hostname,t.mcp_https_port));
+        } else if let Ok(plan) = if current.tailnet.as_ref().is_some_and(|t|t.foreground_oauth_443) {crate::tailnet::oauth_provider::Plan::detect_dedicated(funnel_socket.clone(),Some(443),false)} else {crate::tailnet::oauth_provider::Plan::detect(
             funnel_socket.clone(),
             funnel_port.or_else(|| current.tailnet.as_ref().map(|t| t.mcp_https_port)),
-        ) {
+        )} {
             println!("PUBLIC_MCP_URL={}/mcp", plan.origin());
         }
     }
