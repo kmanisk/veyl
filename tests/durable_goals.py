@@ -86,6 +86,42 @@ class DurableGoals(unittest.TestCase):
         cli = json.loads(f.cli("goal", "get", first["id"]))
         self.assertEqual(cli["revision"], final["revision"])
 
+    def test_provider_neutral_handoff_snapshot(self):
+        f = self.f
+        created = self.call("goal_create", {
+            "request_id": "portable-handoff", "description": "Continue after context rotation",
+            "acceptance_criteria": [{"description": "Verify the original task"}],
+            "roadmap": [{"id": "verify", "description": "Verify"}]})
+        gid = created["id"]
+        def export(*args, ok=True):
+            p = subprocess.run([product.BIN, "goal", "handoff", gid, "--config", f.config, *args],
+                               capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode == 0, ok, p.stderr)
+            return json.loads(p.stdout) if ok else p.stderr
+        first = export("--client", "primary")
+        self.assertEqual(first["schema"], "veyl-goal-handoff-v1")
+        self.assertTrue(first["context_only"])
+        self.assertEqual(first["revision"], 1)
+        self.assertEqual(first["objective"], created["description"])
+        self.assertEqual(first["acceptance_criteria"], created["acceptance_criteria"])
+        self.assertEqual(export("--expect", first["snapshot_sha256"]), first)
+        export("--expect", "f" * 64, ok=False)
+        self.assertIn("Goal unavailable", export("--client", "secondary", ok=False))
+        export("--client", "unknown", ok=False)
+        saved = self.call("goal_checkpoint", {"goal_id": gid, "revision": 1,
+            "handoff": {"completed_work": "Recorded objective", "outstanding_work": "Verify",
+                        "test_results": "Not run", "next_action": "Run fixture"}})
+        self.assertIn("stale", export("--expect", first["snapshot_sha256"], ok=False))
+        latest = export()
+        self.assertEqual(latest["revision"], saved["revision"])
+        self.assertEqual(latest["latest_checkpoint"]["handoff"]["next_action"], "Run fixture")
+        self.assertNotEqual(latest["snapshot_sha256"], first["snapshot_sha256"])
+        f.stop(self.gateway)
+        self.gateway = f.start()
+        self.session = f.connect()
+        self.assertEqual(export("--expect", latest["snapshot_sha256"]), latest)
+        self.assertEqual(self.call("goal_get", {"goal_id": gid})["revision"], saved["revision"])
+
     def test_corrupt_and_interrupted_storage(self):
         args = {"request_id": "corruption", "description": "Protect interrupted goal state",
                 "acceptance_criteria": [{"description": "Check corruption detection"}]}

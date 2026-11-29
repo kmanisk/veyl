@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## CoS orchestration M1a — provider-neutral context handoff
+
+Pinned CoS v2.1.57 (7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec); [source mapping and staged Rust architecture](COS_PORT_PLAN.md). The isolated candidate adds a read-only `veyl goal handoff ID [--expect SHA256]` command using existing ownership checks and durable goal data. Optimized preview `../preview/veyl`, SHA-256 `09f92f319e26ce9f44f3bd979120fff44fc6ea5c2cc24ab28eb96b21848ed5f2`. Fresh integration 4/4 (snapshot, stale digest, foreign/unknown client, checkpoint persistence, isolated restart; existing goal and job controls), strict digest unit test 1/1, Clippy zero warnings, locked pins 28/28. Production 0.9.2-beta and BridgeDev untouched. Rust Anything report and bounded REA evidence under ../evidence. Native MCP analyzer rejected calls; CLI fallback succeeded. Full CoS runtime and behavioral parity not claimed. Next: durable session and transactional continuation, then worker broker. No version bump or promotion.
+
 ## 0.9.2-beta — repaired SIGKILL foreground recovery candidate ready for exact-SHA approval
 
 Repaired candidate `../release-092-r2/veyl`, SHA-256 `69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd` (evidence in `../evidence-092-r2/ACCEPTANCE_REPORT_092_R2.md`, source manifest `../release-092-r2/SOURCE_SHA256SUMS`), resolves the stale foreground Serve route defect after abrupt `SIGKILL` (`src/tailnet/managed.rs`: strict shape/host-verified `recover_state` under exclusive directory lock in `Node::start(..., false)` while keeping `adopt_preview`, `tailnet login`, `child()`, and persistent/foreign routes fail-closed).

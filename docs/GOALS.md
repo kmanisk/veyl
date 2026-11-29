@@ -57,6 +57,23 @@ policy. Verify a recovered goal with `veyl goal get GOAL_ID --config PATH`.
 Its revision and linked job IDs should match the checkpoint recorded
 before recovery.
 
+## Provider-neutral context handoff (development candidate)
+
+```sh
+veyl goal handoff GOAL_ID
+veyl goal handoff GOAL_ID --expect SNAPSHOT_SHA256
+```
+
+Exports a bounded JSON context capsule from the current durable goal. Use
+`--client ID` to apply the same enabled static client ownership filter as
+operator goal-get. The capsule records revision, objective, roadmap, reported
+evidence, blockers, linked job IDs and latest checkpoint. The digest binds
+the stored snapshot, not the receiving model's identity. The command never
+changes the goal or grants access; `--expect` refuses a stale snapshot.
+Review user-authored context for sensitive information before sharing.
+A recipient must reread the current goal revision before a mutation.
+This is not yet an automatic provider-session rebind or a worker broker.
+
 ## Run a goal from the terminal
 
 ```sh

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::tools::registry::Tool;
 
+mod handoff;
 mod runner;
 
 const MAX_GOALS: usize = 128;
@@ -685,6 +686,9 @@ pub(crate) fn operator_call(
 
 pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::io::Read;
+    if args.first().is_some_and(|arg| arg == "handoff") {
+        return handoff::cli(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "run" || arg == "retry")
@@ -692,7 +696,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         return runner::cli(args);
     }
 
-    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
+    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
