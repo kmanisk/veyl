@@ -59,9 +59,11 @@ class WorkspaceJobs(unittest.TestCase):
         self.process = f.start()
         self.session = f.connect()
 
-    def assert_inventory(self, session):
+    def assert_inventory(self, session, *, yolo=False):
         _, reply = self.f.rpc("tools/list", session, pf.TOKEN)
         expected = NATIVE | {f"{provider}__{tool}" for provider, tools in PROVIDERS.items() for tool in tools}
+        if yolo:
+            expected -= {"review_run", "worker_inbox"}
         actual = [t["name"] for t in reply["result"]["tools"]]
         self.assertEqual(len(actual), len(expected), "duplicate tool registrations")
         self.assertEqual(set(actual), expected)
@@ -101,7 +103,7 @@ class WorkspaceJobs(unittest.TestCase):
         f.cli("mode", "yolo", "primary", "--confirm-native")
         for provider in ("rea", "rust-anything"):
             f.cli("mcp-servers", "workspace", "primary", provider, str(self.scope))
-        self.assert_inventory(self.session)
+        self.assert_inventory(self.session, yolo=True)
         self.assert_workspace(self.session)
         saved = self.scope.with_name("project-original")
         self.scope.rename(saved)

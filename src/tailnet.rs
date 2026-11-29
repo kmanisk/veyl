@@ -539,26 +539,23 @@ async fn local_request(
         let (mut sender, connection) = http1::Builder::new().max_buf_size(32_768).handshake(TokioIo::new(socket))
             .await.map_err(|_| "Tailscale LocalAPI handshake failed")?;
         let _driver = LocalApiDriver(tokio::spawn(connection));
-        let result = async {
-            let mut builder = Request::builder().method(method).uri(path)
-                .header(header::HOST, "local-tailscaled.sock").header(header::CONNECTION, "close");
-            if let Some(etag) = etag {
-                builder = builder.header(header::IF_MATCH, etag).header(header::CONTENT_TYPE, "application/json");
-            }
-            let request = builder.body(Full::new(Bytes::from(body))).map_err(|_| "Invalid LocalAPI request")?;
-            let reply = sender.send_request(request).await.map_err(|_| "Tailscale LocalAPI request failed")?;
-            match reply.status() {
-                StatusCode::OK => (),
-                StatusCode::PRECONDITION_FAILED => return Err("Serve changed concurrently. Review the new state before retrying."),
-                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => return Err("Tailscale denied this operation. Use the existing authorized local operator."),
-                _ => return Err("Tailscale rejected the request"),
-            }
-            let etag = reply.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
-            let bytes = Limited::new(reply.into_body(), 1_048_576).collect().await.map_err(|_| "Invalid or oversized Tailscale reply")?.to_bytes();
-            let value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).map_err(|_| "Invalid Tailscale JSON")? };
-            Ok((value, etag))
-        }.await;
-        result
+        let mut builder = Request::builder().method(method).uri(path)
+            .header(header::HOST, "local-tailscaled.sock").header(header::CONNECTION, "close");
+        if let Some(etag) = etag {
+            builder = builder.header(header::IF_MATCH, etag).header(header::CONTENT_TYPE, "application/json");
+        }
+        let request = builder.body(Full::new(Bytes::from(body))).map_err(|_| "Invalid LocalAPI request")?;
+        let reply = sender.send_request(request).await.map_err(|_| "Tailscale LocalAPI request failed")?;
+        match reply.status() {
+            StatusCode::OK => (),
+            StatusCode::PRECONDITION_FAILED => return Err("Serve changed concurrently. Review the new state before retrying."),
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => return Err("Tailscale denied this operation. Use the existing authorized local operator."),
+            _ => return Err("Tailscale rejected the request"),
+        }
+        let etag = reply.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
+        let bytes = Limited::new(reply.into_body(), 1_048_576).collect().await.map_err(|_| "Invalid or oversized Tailscale reply")?.to_bytes();
+        let value = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).map_err(|_| "Invalid Tailscale JSON")? };
+        Ok((value, etag))
     }).await.map_err(|_| "Tailscale LocalAPI timed out")?.map_err(str::to_owned)
 }
 

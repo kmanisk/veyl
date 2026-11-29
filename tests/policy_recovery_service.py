@@ -134,7 +134,9 @@ try:
     broken = base / "broken"
     broken.mkdir(mode=0o700)
     source = base / "broken.c"
-    source.write_text('#include <stdio.h>\n#include <string.h>\nint main(int n,char **a){if(n==2 && !strcmp(a[1],"--persistent-format")){puts("veyl-linux-state-4");return 0;}return 1;}\n')
+    persistent = run(new / "veyl", "--persistent-format").stdout.strip()
+    assert persistent == "veyl-linux-state-5"
+    source.write_text('#include <stdio.h>\n#include <string.h>\nint main(int n,char **a){if(n==2 && !strcmp(a[1],"--persistent-format")){puts(' + json.dumps(persistent) + ');return 0;}return 1;}\n')
     subprocess.run(["/usr/bin/cc", str(source), "-o", str(broken/"veyl")], check=True)
     (broken / "SHA256SUMS").write_text(hashlib.sha256((broken/"veyl").read_bytes()).hexdigest()+"  veyl\n")
     failure = run(new / "veyl", "update", "--recover-forward", str(broken), expect=False)

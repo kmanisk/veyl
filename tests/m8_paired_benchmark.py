@@ -52,7 +52,7 @@ def trial(path, seed, cpu):
         for goal in data["goals"].values():
             goal["workspace"] = str(fixture.workspace)
         goals = store / "goals.json"
-        goals.write_text(json.dumps(data))
+        goals.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")))
         goals.chmod(0o600)
         start = time.perf_counter_ns()
         gateway = fixture.start()
@@ -67,8 +67,15 @@ def trial(path, seed, cpu):
                 raise RuntimeError(f"{name}: {reply}")
             return reply["content"][0]["text"]
 
-        owner_count = len(json.loads(call(0, "goal_list", {}))["goals"])
-        if not 1 <= owner_count <= HISTORY:
+        owner_count = 0
+        args = {}
+        while True:
+            page = json.loads(call(0, "goal_list", args))
+            owner_count += len(page["goals"])
+            if not page["next_cursor"] or owner_count > HISTORY:
+                break
+            args = {"cursor": page["next_cursor"]}
+        if owner_count != HISTORY:
             raise RuntimeError("Goal history was not loaded")
         time.sleep(.05)
         idle = memory(gateway.pid)
@@ -111,7 +118,8 @@ def seed_history(baseline):
     fixture.setUp()
     try:
         fixture.doc["policy_version"] = 4
-        fixture.doc["clients"][0].update(mode="standard", disabled=False, tools=["goal_create"])
+        for client in fixture.doc["clients"]:
+            client.update(mode="standard", disabled=False, tools=["goal_create"])
         fixture.write_config()
         for i in range(HISTORY):
             fixture.cli("goal", "create", f"Benchmark objective {i}", "--criterion",

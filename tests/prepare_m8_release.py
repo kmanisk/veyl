@@ -34,8 +34,10 @@ def build(out, hooks, identity):
         directory = out / label
         directory.mkdir(mode=0o700)
         shutil.copy2(target, directory / "veyl")
-        if source_identity() != identity or digest(target) != digest(directory / "veyl"):
+        sha = digest(directory / "veyl")
+        if source_identity() != identity or digest(target) != sha:
             raise ValueError("Build artifact changed before publication")
+        (directory / "SHA256SUMS").write_text(f"{sha}  veyl\n")
         return 0
 
     rc = guard.main(flags, executor=execute)

@@ -918,11 +918,14 @@ fn update_boundary(_phase: &str) {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 fn injected_replace_failure() -> bool {
-    #[cfg(feature = "test-hooks")]
-    if std::env::var_os("VEYL_TEST_UPDATE_REPLACE_FAILURE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return true;
-    }
+    std::env::var_os("VEYL_TEST_UPDATE_REPLACE_FAILURE").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn injected_replace_failure() -> bool {
     false
 }
 

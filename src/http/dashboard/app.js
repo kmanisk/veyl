@@ -1444,8 +1444,9 @@ byId("client-default-save").onclick = async () => {
 };
 byId("grant-all-safe")?.addEventListener("click", () => {
   for (const cb of byId("native-grant-grid").querySelectorAll('input[type="checkbox"]')) {
-    // Snapshot retention and destructive rewind remain an explicit opt-in.
-    if (!cb.disabled && !['rewind','rewind_restore','rewind_clear'].includes(cb.value)) cb.checked = true;
+    // Snapshot and orchestration grants require an explicit selection.
+    if (!cb.disabled && !['rewind','rewind_restore','rewind_clear',
+      'worker_inbox','review_run','batch_read'].includes(cb.value)) cb.checked = true;
   }
   byId("native-grant-grid").dataset.dirty = "1";
 });

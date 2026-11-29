@@ -54,7 +54,11 @@ class TimeShift(unittest.TestCase):
     def test_signed_checkpoint_restore_restart_and_clear(self):
         _, reply = self.f.rpc("tools/list",self.session)
         names = {t["name"] for t in reply["result"]["tools"]}
-        self.assertEqual(len(names), 94)
+        explicit = fixture.NATIVE | REWIND | {
+            f"{provider}__{tool}" for provider, tools in fixture.PROVIDERS.items() for tool in tools
+        }
+        self.assertEqual(names, explicit)
+        self.assertEqual(len(reply["result"]["tools"]), len(explicit))
         self.assertTrue(REWIND <= names)
         self.write("second version\n")
         records = self.history()["checkpoints"]

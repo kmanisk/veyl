@@ -310,7 +310,7 @@ fn spawn_guard(
         .spawn()
         .map_err(|_| "Cannot spawn shared OAuth route guardian")?;
     let mut ready = [0];
-    if control.read_exact(&mut ready).is_err() || ready != [b'R'] {
+    if control.read_exact(&mut ready).is_err() || ready != *b"R" {
         let _ = child.kill();
         let _ = child.wait();
         return Err("Shared OAuth route guardian did not become ready".into());
