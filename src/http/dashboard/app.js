@@ -1939,6 +1939,61 @@ function renderMilestone(row, task) {
   row.textContent = (task.completed ? "Completed · " : "") + task.description;
   if (task.subtasks?.length) renderGoalItems(row, task.subtasks, renderMilestone);
 }
+// Only show the durable orchestration fields needed by the local operator.
+// Dispatching is an intent, not proof that a process is currently running.
+// Never display claim tokens, credential bindings, nonces or request keys.
+function renderGoalOrchestration(parent, goal) {
+  const workers = goal.workers?.offers;
+  const review = goal.review;
+  const continuation = goal.execution?.active?.continuation;
+  if (continuation) {
+    add(parent, "h3", "Continuation");
+    add(parent, "p", "Generation " + continuation.generation + " · " + continuation.phase);
+    if (continuation.phase === "uncertain") {
+      add(parent, "p", "Outcome uncertain. Reconcile or explicitly abandon locally; do not replay automatically.");
+    }
+  }
+  if (goal.require_review) {
+    add(parent, "h3", "Independent review");
+    if (!review) {
+      add(parent, "p", "Required · awaiting local operator preparation");
+    } else {
+      const status = review.proof ? "Accepted by operator" :
+        review.dispatching ? "Dispatch recorded · awaiting verified evidence and operator acceptance" :
+        "Prepared · awaiting reviewer dispatch";
+      add(parent, "p", status);
+      add(parent, "p", "Reviewer: " + review.reviewer + " · Profile: " + review.profile.name);
+      add(parent, "p", "Pinned commit: " + review.commit);
+      add(parent, "p", "Pinned tree: " + review.tree);
+      add(parent, "p", "Expected stdout SHA-256: " + review.expected_stdout_sha256);
+      if (review.proof) {
+        add(parent, "p", "Accepted job: " + review.proof.job_id);
+        add(parent, "p", "Receipt SHA-256: " + review.proof.receipt_sha256);
+      }
+    }
+  }
+  if (workers?.length) {
+    const active = workers.filter(offer =>
+      ["offered", "claimed", "dispatching"].includes(offer.phase)).length;
+    add(parent, "h3", "Worker inbox · " + active + " active offers");
+    add(parent, "p", "Durable offer phases, not live process status. Admitted jobs retain their own lifecycle.");
+    renderGoalItems(parent, workers, (row, offer) => {
+      row.textContent = "#" + offer.sequence + " · " + offer.worker + " · " + offer.phase;
+      add(row, "p", offer.message);
+      if (offer.operation) {
+        add(row, "p", "Scoped profile: " + offer.operation.profile.name +
+          " · Commit: " + offer.operation.commit);
+      } else {
+        add(row, "p", "Context only · no job admission");
+      }
+      if (offer.result) add(row, "p", "Reported result: " + offer.result);
+      if (offer.proof) {
+        add(row, "p", "Acknowledged job: " + offer.proof.job_id);
+        add(row, "p", "Receipt SHA-256: " + offer.proof.receipt_sha256);
+      }
+    });
+  }
+}
 async function showGoal(id, live = false) {
   const generation = ++goalGeneration;
   const goal = await request("goals?goal_id=" + encodeURIComponent(id));
@@ -1954,14 +2009,15 @@ async function showGoal(id, live = false) {
   state.className = "muted";
   const execution = goal.execution;
   if (execution?.active) {
-    add(detail, "p", "Iteration " + execution.active.number + " running"
-      + (execution.active.job_id ? " · " + execution.active.job_id.slice(0, 8) : " · Starting"));
+    add(detail, "p", "Active iteration " + execution.active.number
+      + (execution.active.job_id ? " · Job " + execution.active.job_id.slice(0, 8) : " · No attached receipt"));
   }
   if (execution?.stop_reason) add(detail, "p", execution.stop_reason);
   if (execution?.budget && !execution.stop_reason) {
     add(detail, "p", "Budget through iteration " + execution.budget.through
       + " · deadline " + new Date(execution.budget.deadline * 1000).toLocaleString());
   }
+  renderGoalOrchestration(detail, goal);
   if (goal.progress) add(detail, "p", goal.progress);
   if (goal.active_task) {
     const find = tasks => {
@@ -2006,6 +2062,9 @@ async function showGoal(id, live = false) {
   goalItems(detail, "Iteration history", execution?.history?.slice().reverse(), (row, turn) => {
     const seconds = turn.ended_at - turn.started_at;
     row.textContent = "#" + turn.number + " · " + turn.outcome + " · " + seconds + " s · " + turn.detail;
+    if (turn.continuation) {
+      add(row, "p", "Generation " + turn.continuation.generation + " · " + turn.continuation.phase);
+    }
   });
   goalItems(detail, "Jobs", goal.jobs, (row, job) => {
     const button = add(row, "button", "Logs for " + job.slice(0, 8));

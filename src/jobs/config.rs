@@ -221,6 +221,8 @@ struct JobClient {
     _job_retention_count: Option<usize>,
     #[serde(default, rename = "timeshift_retention_count")]
     _timeshift_retention_count: Option<usize>,
+    #[serde(default, rename = "automatic_project_checkpoints")]
+    _automatic_project_checkpoints: bool,
 }
 
 pub(crate) fn parse_settings(bytes: &[u8]) -> Result<(PathBuf, Profiles), String> {

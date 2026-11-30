@@ -189,32 +189,56 @@ pub fn reopen_regular(handle: impl AsFd, flags: OFlags) -> io::Result<OwnedFd> {
 
 /// Publish a private regular file durably without replacing an existing name.
 pub fn publish_new(parent: impl AsFd, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    publish_new_with(parent.as_fd(), name, &mut |file| file.write_all(bytes))
+}
+
+/// Durably publish bytes from a fallible writer without replacing an existing name.
+#[inline(never)]
+pub fn publish_new_with(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &OsStr,
+    write: &mut dyn FnMut(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    publish_new_with_deadline(parent, name, write, None)
+}
+
+/// Refuse publication after an expired cooperative capture budget, including
+/// time spent syncing the staged file. Kernel calls themselves may block.
+pub fn publish_new_with_deadline(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &OsStr,
+    write: &mut dyn FnMut(&mut File) -> io::Result<()>,
+    deadline: Option<std::time::Instant>,
+) -> io::Result<()> {
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| io::Error::other("secure randomness unavailable"))?;
     let temporary = format!(".mcp-publish-{:032x}", u128::from_le_bytes(nonce));
     let private = Mode::RUSR | Mode::WUSR;
     let mut file = File::from(fs::openat(
-        &parent,
+        parent,
         temporary.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         private,
     )?);
     let result = (|| {
         fs::fchmod(&file, private)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Capture budget exceeded"));
+        }
         fs::renameat_with(
-            &parent,
+            parent,
             temporary.as_str(),
-            &parent,
+            parent,
             name,
             RenameFlags::NOREPLACE,
         )?;
-        fs::fsync(&parent)?;
+        fs::fsync(parent)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::unlinkat(&parent, temporary.as_str(), AtFlags::empty());
+        let _ = fs::unlinkat(parent, temporary.as_str(), AtFlags::empty());
     }
     result
 }

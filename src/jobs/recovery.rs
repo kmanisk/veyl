@@ -10,12 +10,15 @@ use super::store::JobDir;
 use super::{Jobs, invalid, record};
 
 impl Jobs {
-    pub(super) fn recover(&self) -> io::Result<()> {
+    pub(super) fn recover(&self) -> io::Result<bool> {
         let _transaction = self.store.lock(false)?;
+        let mut scoped_pins=false;
         for id in self.store.jobs()? {
-            self.read_if_published(&self.store.job(&id)?)?;
+            if let Some(receipt)=self.read_if_published(&self.store.job(&id)?)? {
+                scoped_pins |= receipt.goal_pending && receipt.scoped_operation.is_some();
+            }
         }
-        Ok(())
+        Ok(scoped_pins)
     }
 
     pub(super) fn read_if_published(&self, job: &JobDir<'_>) -> io::Result<Option<Receipt>> {

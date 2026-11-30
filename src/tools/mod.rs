@@ -5,6 +5,8 @@ pub(crate) mod extensions;
 #[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
+pub(crate) mod image_view;
+#[cfg(target_os = "linux")]
 pub(crate) mod git;
 pub(crate) mod mutation;
 #[cfg(target_os = "linux")]

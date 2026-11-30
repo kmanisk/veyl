@@ -102,6 +102,7 @@ impl Trace {
         if matches!(
             name,
             "read_file"
+                | "view_image"
                 | "write_file"
                 | "apply_patch"
                 | "edit_file"

@@ -66,6 +66,8 @@ pub struct Client {
     #[cfg(target_os = "linux")]
     pub timeshift_retention_count: usize,
     #[cfg(target_os = "linux")]
+    pub automatic_project_checkpoints: bool,
+    #[cfg(target_os = "linux")]
     pub oauth_timeshift_retention: Option<usize>,
     #[cfg(target_os = "linux")]
     pub job_extra_roots: Vec<JobRoot>,
@@ -150,6 +152,7 @@ impl Client {
             job_output_limit_bytes: self.job_output_limit_bytes,
             job_retention_count: self.job_retention_count,
             timeshift_retention_count: self.timeshift_retention_count,
+            automatic_project_checkpoints: false,
             oauth_timeshift_retention: None,
             job_extra_roots: Vec::new(),
             job_root,
@@ -268,6 +271,7 @@ impl Client {
             job_output_limit_bytes: 65_536,
             job_retention_count: Some(32),
             timeshift_retention_count: 64,
+            automatic_project_checkpoints: false,
             oauth_timeshift_retention: yolo.then_some(approved_timeshift).flatten(),
             job_extra_roots: Vec::new(),
             job_root,
@@ -284,6 +288,7 @@ pub struct UnifiedOAuthSettings {
     pub local_client: String,
     pub workspace_edit: bool,
     pub workspace_tools: bool,
+    pub workspace_images: bool,
     pub workspace_jobs: bool,
     pub workspace_commands: bool,
     pub workspace_interactive: bool,
@@ -306,6 +311,7 @@ impl UnifiedOAuthSettings {
             "local_client",
             "workspace_edit",
             "workspace_tools",
+            "workspace_images",
             "workspace_jobs",
             "workspace_commands",
             "workspace_interactive",
@@ -369,6 +375,7 @@ impl UnifiedOAuthSettings {
         };
         let workspace_edit = bool_field("workspace_edit")?;
         let workspace_tools = bool_field("workspace_tools")?;
+        let workspace_images = bool_field("workspace_images")?;
         let workspace_jobs = bool_field("workspace_jobs")?;
         let workspace_commands = bool_field("workspace_commands")?;
         let workspace_interactive = bool_field("workspace_interactive")?;
@@ -398,6 +405,7 @@ impl UnifiedOAuthSettings {
             local_client,
             workspace_edit,
             workspace_tools,
+            workspace_images,
             workspace_jobs,
             workspace_commands,
             workspace_interactive,
@@ -660,6 +668,7 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             matches!(
                 action,
                 Action::ReadFile
+                    | Action::ViewImage
                     | Action::WriteFile
                     | Action::ApplyPatch
                     | Action::SearchFiles
@@ -797,6 +806,8 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
                 .get("job_output_limit_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(65_536) as usize,
+            #[cfg(target_os = "linux")]
+            automatic_project_checkpoints: entry["automatic_project_checkpoints"] == true,
             #[cfg(target_os = "linux")]
             timeshift_retention_count: entry
                 .get("timeshift_retention_count")

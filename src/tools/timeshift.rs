@@ -22,6 +22,9 @@ use super::patch::checksum;
 use super::write::{self, RecordStage};
 use MutationError::Rejected;
 
+#[path = "project_checkpoint.rs"]
+pub(super) mod project;
+
 const MAX_LIMIT: usize = 256;
 const MAX_RECORD: usize = 512 * 1024;
 
@@ -58,6 +61,7 @@ pub(super) struct Store {
     owner: String,
     key: [u8; 32],
     limit: usize,
+    project: bool,
 }
 
 fn private_dir(fd: &OwnedFd) -> io::Result<()> {
@@ -151,6 +155,10 @@ fn recover_stages(directory: &OwnedFd) -> io::Result<()> {
 
 impl Store {
     pub(super) fn open(config: &Path, owner: &str, limit: usize) -> Result<Self, MutationError> {
+        Self::open_kind(config, owner, limit, false)
+    }
+
+    fn open_kind(config: &Path, owner: &str, limit: usize, project: bool) -> Result<Self, MutationError> {
         (|| {
             if !(1..=MAX_LIMIT).contains(&limit) {
                 return Err(fail());
@@ -160,7 +168,9 @@ impl Store {
             let base = child_dir(&parent, "timeshift")?;
             let config_name = config.to_str().ok_or_else(fail)?;
             let namespace = child_dir(&base, &checksum(config_name))?;
-            let directory = child_dir(&namespace, &checksum(owner))?;
+            let owner_hash = checksum(owner);
+            let name = if project { format!("project-{owner_hash}") } else { owner_hash };
+            let directory = child_dir(&namespace, &name)?;
             fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
             recover_stages(&directory)?;
             let key = match read_private(&directory, "key", 32) {
@@ -184,6 +194,7 @@ impl Store {
                 owner: owner.to_owned(),
                 key,
                 limit,
+                project,
             })
         })()
         .map_err(denied)
@@ -195,6 +206,13 @@ impl Store {
             let item = item?;
             let name = item.file_name().to_str().map_err(|_| fail())?;
             if matches!(name, "." | ".." | "key") {
+                continue;
+            }
+            if self.project && name == "batches" {
+                let fd = fs::openat2(&self.directory, name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS)?;
+                private_dir(&fd)?;
                 continue;
             }
             let id = name

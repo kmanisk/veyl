@@ -411,6 +411,22 @@ fn load(store: &Store) -> Result<Registry, String> {
     Ok(registry)
 }
 
+/// Repair the narrow publication-before-unpin crash window, using only
+/// validated durable proofs. No dispatch, result inference or registry write.
+pub(crate) fn reconcile_published_pins(config:&Path,jobs:&crate::jobs::Jobs)->Result<(),String>{
+    let store=Store::open_goals(config)?;
+    let registry=load(&store)?;
+    let mut failed=false;
+    for goal in registry.goals.values(){
+        if let Some(review)=&goal.review {
+            failed |= review.release_published_pin(jobs).is_err();
+        }
+        failed |= goal.workers.release_published_pins(|owner,id,op,digest|
+            jobs.release_scoped_pin(owner,id,op,digest)).is_err();
+    }
+    if failed { Err("Some published receipt pins remain retained".into()) } else { Ok(()) }
+}
+
 pub(crate) fn execute(
     config: &Path,
     owner: Option<&Owner<'_>>,

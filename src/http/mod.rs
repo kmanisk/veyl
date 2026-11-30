@@ -800,6 +800,14 @@ fn run_loop(
         .transpose()?;
 
     #[cfg(target_os = "linux")]
+    if let Some(jobs)=&jobs && jobs.recovered_scoped_pins
+        && crate::goals::reconcile_published_pins(&path,jobs).is_err() {
+        // Conservative retention on unavailable or inconsistent proof. Never
+        // treat a cleanup failure as authorization to replay execution.
+        eprintln!("Published scoped receipt pin reconciliation incomplete");
+    }
+
+    #[cfg(target_os = "linux")]
     if config.managed && !diagnostic_only {
         operator::require_completed_legacy_jobs(&config)?;
     }
@@ -1930,7 +1938,7 @@ async fn serve_admitted(
                 &state,
                 &worker_client,
                 &current,
-                (trace_key, worker_identity.as_ref()),
+                (trace_key, worker_identity.as_ref(), Some(session_id.as_str())),
                 upstream_cancellation.as_deref(),
             )
         })
@@ -1950,7 +1958,7 @@ async fn serve_admitted(
         client,
         &settings,
         #[cfg(target_os = "linux")]
-        (None,None),
+        (None,None,None),
         #[cfg(target_os = "linux")]
         None,
     )
@@ -1962,9 +1970,10 @@ fn dispatch_tools(
     state: &State,
     client: &Client,
     settings: &Configuration,
-    #[cfg(target_os = "linux")] (trace_key, oauth_identity): (
+    #[cfg(target_os = "linux")] (trace_key, oauth_identity, checkpoint_session): (
         Option<(String, Instant)>,
         Option<&mcp_gateway::http_common::oauth_http::Identity>,
+        Option<&str>,
     ),
     #[cfg(target_os = "linux")] upstream_cancellation: Option<&crate::upstream::Cancellation>,
 ) -> Reply {
@@ -1983,6 +1992,17 @@ fn dispatch_tools(
     });
     #[cfg(not(target_os = "linux"))]
     let _ = settings;
+    // MCP request IDs are the fallback fence, not authenticated provider turns.
+    #[cfg(target_os = "linux")]
+    let auto_key = if client.automatic_project_checkpoints && oauth_identity.is_none() {
+        checkpoint_session.and_then(|session| {
+            use sha2::{Digest, Sha256};
+            let request = upstream_requests::request_key(&payload["id"])?;
+            if request.len() > 1024 { return None; }
+            let binding = serde_json::to_vec(&(session, &client.id, request)).ok()?;
+            Some(format!("auto:{:x}", Sha256::digest(binding)))
+        })
+    } else { None };
     let response = protocol.dispatch_with_tools(
         payload,
         || {
@@ -2022,6 +2042,8 @@ fn dispatch_tools(
                 .filter(|tool| if stable {
                     tool.in_yolo_preset(settings.jobs.is_some(), settings.skills.is_some())
                         || (tool.is_rewind() && timeshift_authorized)
+                        || (*tool == Tool::ViewImage
+                            && permit_tool(*tool, client, state, settings, audited, now, true).is_ok())
                 } else {
                     permit_tool(*tool, client, state, settings, audited, now, oauth_identity.is_some()).is_ok()
                 })
@@ -2269,6 +2291,37 @@ fn dispatch_tools(
                 return tool.map(|_| tool_text(true, reason));
             }
             let tool = tool?;
+            #[cfg(target_os = "linux")]
+            if tool == Tool::ProjectCheckpoint {
+                let action = args.and_then(|a| a.get("action")).and_then(Value::as_str);
+                if permits(Tool::ReadFile).is_err()
+                    || matches!(action,Some("restore"|"recover_delete"|"prune_dirs"|"restore_tree"|"recover_batch_delete")) && (permits(Tool::RewindRestore).is_err() || permits(Tool::WriteFile).is_err())
+                    || action == Some("clear") && permits(Tool::RewindClear).is_err()
+                {
+                    return Some(tool_text(true, "Project checkpoint requires explicit file and rewind grants"));
+                }
+                let Some(root) = client.mutation_root.as_ref().and_then(|root| root.strict_alias_scope().ok()) else {
+                    return Some(tool_text(true, "Project checkpoint workspace unavailable"));
+                };
+                return Some(state.mutations.project_checkpoint(
+                    args, &root, &client.id, now, |relative| {
+                        let path = root.path().join(relative);
+                        !crate::protected_paths::denies_host_path(&path, state.policy.path(), settings, false)
+                            && !settings.oauth.as_ref().is_some_and(|o| path.starts_with(&o.state_dir))
+                    },
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            if tool == Tool::ViewImage {
+                let record=|phase|state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id),name,"standard",phase);
+                if !record(AuditPhase::Intent) {
+                    return Some(tool_text(true,"Image audit unavailable"));
+                }
+                let result=client_file_tool(state,settings,client,tool,args,now)
+                    .unwrap_or_else(||tool_text(true,"Image outside approved scope or invalid arguments"));
+                let phase=if result["isError"]==true {AuditPhase::Failure}else{AuditPhase::Success};
+                return Some(if record(phase){result}else{tool_text(true,"Image audit outcome unavailable")});
+            }
             #[cfg(target_os = "linux")]
             if tool == Tool::ReviewRun {
                 return Some(match crate::goals::review::launch(
@@ -2575,13 +2628,23 @@ fn dispatch_tools(
                     };
                     &strict
                 } else {root};
-                return Some(state.mutations.call(
+                let allowed = |relative: &str| {
+                    let path = root.path().join(relative);
+                    !crate::protected_paths::denies_host_path(&path, state.policy.path(), settings, false)
+                        && !settings.oauth.as_ref().is_some_and(|o| path.starts_with(&o.state_dir))
+                };
+                let automatic = auto_key.as_deref().filter(|_| {
+                    matches!(tool, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile)
+                        && permits(Tool::ProjectCheckpoint).is_ok()
+                        && permits(Tool::ReadFile).is_ok()
+                }).map(|key| crate::tools::mutation::AutoCheckpoint { key, allowed: &allowed });
+                return Some(state.mutations.call_with_auto(
                     tool,
                     args,
                     root,
                     &client.id,
                     now,
-                    (client.mode, timeshift_limit(client, settings)),
+                    (client.mode, timeshift_limit(client, settings), automatic),
                 ));
             }
             Some(tool_text(true, "Mutation unavailable"))
@@ -2858,6 +2921,11 @@ fn client_file_tool(
         return None;
     }
     let relative = relative.to_str()?;
+    if tool == Tool::ViewImage {
+        if args.len()!=1 {return None;}
+        return Some(crate::tools::image_view::view(root,relative)
+            .unwrap_or_else(|message|tool_text(true,message)));
+    }
     if tool == Tool::ReadFile {
         if args.len() != 1 {
             return None;
@@ -2934,6 +3002,26 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
 }
 
 fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
+    if tool == Tool::ProjectCheckpoint {
+        #[cfg(target_os = "linux")]
+        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
+            && client.tools.contains(&Tool::ReadFile) && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty() && client.mutation_root.is_some()
+            && !crate::protected_paths::is_mandatory(state.policy.path(), settings, &client.root)
+            && !settings.oauth.as_ref().is_some_and(|o| o.state_dir.starts_with(&client.root) || client.root.starts_with(&o.state_dir))
+            && state.mutations.available();
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
+    if tool==Tool::ViewImage {
+        #[cfg(target_os="linux")]
+        return settings.managed && client.mode==ExecutionMode::Standard
+            && (!is_oauth || state.oauth.as_ref().is_some_and(|o| o.unified)
+                && settings.oauth.as_ref().is_some_and(|o| o.workspace_images))
+            && client.mutation_root.is_some() && state.mutations.available();
+        #[cfg(not(target_os="linux"))]
+        return false;
+    }
     if matches!(tool,Tool::WorkerInbox|Tool::ReviewRun) {
         #[cfg(target_os = "linux")]
         return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard

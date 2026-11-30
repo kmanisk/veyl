@@ -209,8 +209,10 @@ fn summary(tool: Option<Tool>) -> &'static str {
         Some(Action::CancelJob) => "Request job cancellation",
         Some(Action::JobLogs | Action::JobStatus | Action::ListJobs) => "Inspect job state",
         Some(Action::WriteFile | Action::ApplyPatch | Action::Remember) => "Modify file",
+        Some(Action::ProjectCheckpoint) => "Manage project checkpoint",
         Some(
             Action::ReadFile
+            | Action::ViewImage
             | Action::SearchFiles
             | Action::GitInspect
             | Action::GitStatus

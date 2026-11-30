@@ -34,11 +34,27 @@ pub(super) fn seal(mut record: Value, tip: &Tip) -> io::Result<(Vec<u8>, Tip)> {
     record["version"] = Value::from(1);
     record["sequence"] = Value::from(sequence);
     record["prev_hash"] = Value::from(tip.hash.clone());
-    let hash = digest(&record)?;
+    // The canonical object must not already have a hash field. Compute its
+    // digest and encoded length without materializing a second JSON buffer.
+    if record.get("hash").is_some() {
+        return Err(broken(sequence));
+    }
+    let (hash, length) = digest_with_length(&record)?;
+    const HASH_FIELD_AND_NEWLINE: usize = b",\"hash\":\"\"".len() + 64 + 1;
+    let capacity = length
+        .checked_add(HASH_FIELD_AND_NEWLINE)
+        .filter(|size| *size <= MAX_RECORD)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit record exceeds size limit",
+            )
+        })?;
     record["hash"] = Value::from(hash.clone());
-    let mut bytes = serde_json::to_vec(&record)?;
+    let mut bytes = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut bytes, &record)?;
     bytes.push(b'\n');
-    if bytes.len() > MAX_RECORD {
+    if bytes.len() != capacity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "audit record exceeds size limit",
@@ -48,7 +64,39 @@ pub(super) fn seal(mut record: Value, tip: &Tip) -> io::Result<(Vec<u8>, Tip)> {
 }
 
 fn digest(record: &Value) -> io::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(record)?)))
+    digest_with_length(record).map(|(hash, _)| hash)
+}
+
+fn digest_with_length(record: &Value) -> io::Result<(String, usize)> {
+    struct HashWriter {
+        hash: Sha256,
+        length: usize,
+    }
+    impl io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.length = self
+                .length
+                .checked_add(bytes.len())
+                .filter(|size| *size <= MAX_RECORD)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "audit record exceeds size limit",
+                    )
+                })?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter {
+        hash: Sha256::new(),
+        length: 0,
+    };
+    serde_json::to_writer(&mut writer, record)?;
+    Ok((format!("{:x}", writer.hash.finalize()), writer.length))
 }
 
 pub(super) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
@@ -90,4 +138,36 @@ pub(super) fn broken(sequence: u64) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("Broken audit chain or hash at sequence {sequence}"),
     )
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn seal_matches_previous_canonical_encoding() {
+        let tip = Tip::default();
+        for record in [
+            serde_json::json!({"principal":"fixture","tool":"write_file","phase":"intent","unix_seconds":123}),
+            serde_json::json!({"principal":"fixture","tool":"write_file","phase":"intent","unix_seconds":123,"staging":{"name":".mcp-stage-test","root":"/tmp/λ\\\"\n","file":[123,456],"fs":{"kind":"volatile","device":12,"fs_type":34}}}),
+        ] {
+            let mut expected = record.clone();
+            expected["version"] = Value::from(1);
+            expected["sequence"] = Value::from(1);
+            expected["prev_hash"] = Value::from(tip.hash.clone());
+            let hash = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&expected).unwrap())
+            );
+            expected["hash"] = Value::from(hash.clone());
+            let mut expected_bytes = serde_json::to_vec(&expected).unwrap();
+            expected_bytes.push(b'\n');
+            let (line, next) = seal(record, &tip).unwrap();
+            assert_eq!(line, expected_bytes);
+            assert_eq!(next.hash, hash);
+            assert_eq!(verify_line(&line, &tip).unwrap().0, next);
+        }
+        assert!(seal(serde_json::json!({"hash":"forged"}), &tip).is_err());
+        assert!(seal(serde_json::json!({"oversize":"x".repeat(MAX_RECORD)}), &tip).is_err());
+    }
 }

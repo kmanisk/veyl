@@ -71,6 +71,13 @@ impl Review {
     pub(super) fn accepted(&self) -> bool {
         self.proof.is_some()
     }
+    pub(super) fn release_published_pin(&self,jobs:&Jobs)->std::io::Result<()>{
+        // Legacy accepted reviews had no scoped receipt; retain them as-is.
+        if self.credential_binding.is_some() && let Some(proof)=&self.proof {
+            jobs.release_scoped_pin(&self.reviewer,&proof.job_id,&self.operation(),&proof.receipt_sha256)?;
+        }
+        Ok(())
+    }
 
     pub(super) fn valid(&self, goal: &Goal) -> bool {
         goal.require_review
@@ -151,7 +158,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         .map_err(|_| "Review audit unavailable")?;
     let (job_path, profiles) = settings.jobs.as_ref().ok_or("Review jobs unavailable")?;
     if !scoped_root_safe(&settings) { return Err("Private snapshot overlaps configured Standard roots".into()); }
-    let goal = snapshot(&config, id)?;
+    let mut goal = snapshot(&config, id)?;
     if goal.revision != revision || !goal.require_review || goal.state.terminal()
         || goal.execution.is_active() || !goal.reported_ready()
     { return Err("Review requires the exact current gated goal, completed reported work and no active iteration".into()); }
@@ -166,7 +173,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         let mut plan = Review {
             revision: next_revision, reviewer: reviewer_id.to_owned(), profile,
             commit, tree, expected_stdout_sha256: expected.to_owned(),
-            nonce: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+            nonce: format!("{:032x}",u128::from_be_bytes(nonce)),
             request_id: String::new(), proof: None,credential_binding:None,dispatching:false,
         };
         plan.credential_binding=Some(plan.binding(principal));
@@ -174,8 +181,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         if !plan.operation().eligible(principal){return Err("Review profile exceeds isolated job limits".into());}
         plan
     } else {
-        let mut plan = goal.review.as_ref().map(|plan| decode::<Review>(json!(plan)))
-            .transpose()?.ok_or("No current independent check plan")?;
+        let mut plan = goal.review.take().ok_or("No current independent check plan")?;
         if plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
             || plan.commit != commit || plan.tree != tree
             || profiles.review_profile(&plan.profile.name).as_ref() != Some(&plan.profile)
@@ -211,10 +217,14 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
             "standard", phase, crate::http::unix_seconds()).is_ok()
     })?;
     if let Some(plan)=registry.goals.get(id).and_then(|g|g.review.as_ref())
-        && let Some(proof)=&plan.proof
-        && release_review_pin(job_path,&plan.reviewer,&proof.job_id,&plan.operation()).is_err()
-    {
-        eprintln!("Review receipt pin retained; manual reconciliation required");
+        && let Some(proof)=&plan.proof {
+        #[cfg(feature="test-hooks")]
+        if std::env::var_os("VEYL_TEST_SCOPED_PIN_CRASH").as_deref()==Some(std::ffi::OsStr::new("review")) {
+            let _=rustix::process::kill_process(rustix::process::getpid(),rustix::process::Signal::KILL);
+        }
+        if release_review_pin(job_path,&plan.reviewer,&proof.job_id,&plan.operation(),&proof.receipt_sha256).is_err() {
+            eprintln!("Review receipt pin retained; gateway restart can reconcile published proof");
+        }
     }
     println!("{result}");
     Ok(())

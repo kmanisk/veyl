@@ -66,6 +66,16 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
+    pub(super) fn release_published_pins(&self, mut release: impl FnMut(&str,&str,&ScopedOperation,&str)->std::io::Result<()>) -> std::io::Result<()> {
+        let mut outcome=Ok(());
+        for offer in &self.offers {
+            if let (Some(op),Some(proof))=(&offer.operation,&offer.proof)
+                && let Err(error)=release(&offer.worker,&proof.job_id,op,&proof.receipt_sha256) {
+                outcome=Err(error);
+            }
+        }
+        outcome
+    }
     pub(super) fn is_empty(&self) -> bool { self.sequence == 0 && self.offers.is_empty() }
     pub(super) fn active(&self) -> bool { self.offers.iter().any(Offer::active) }
     pub(super) fn valid(&self, owner: &str, state: State) -> bool {
@@ -166,6 +176,14 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         if !op.eligible(worker){return Err("Worker needs explicit bounded Standard job grant".into());}
         Some(op)
     }else{None};
+    // Never evict a durable acknowledgement while its receipt still needs
+    // reconciliation. No job-store scan is needed for context-only offers.
+    if goal.workers.offers.len()==MAX_RETAINED {
+        goal.workers.release_published_pins(|owner,id,op,digest| {
+            let (path,_)=settings.jobs.as_ref().ok_or_else(||std::io::Error::other("Jobs unavailable"))?;
+            crate::jobs::release_review_pin(path,owner,id,op,digest)
+        }).map_err(|_|"Worker receipt pin reconciliation required before eviction")?;
+    }
     goal.workers.offer(worker_id, key, message.into())?;
     goal.workers.offers.last_mut().ok_or("Offer unavailable")?.operation=operation;
     goal.revision = revision.checked_add(1).ok_or("Goal revision overflow")?;
@@ -214,13 +232,14 @@ pub(crate) fn call(
             let _=record(&format!("{id}/{seq}/denied"),AuditPhase::Failure);
             return Err(DENIED.into());
         }
-        let operation=offer.operation.clone().ok_or("Context-only offer cannot dispatch jobs")?;
+        let operation=offer.operation.as_ref().ok_or("Context-only offer cannot dispatch jobs")?;
         if !operation.eligible(worker) || !scoped_root_safe(settings){return Err(DENIED.into());}
         let jobs=jobs.ok_or("Scoped jobs unavailable")?;
         if offer.phase==Phase::Dispatching {
-            return jobs.scoped_status(&worker.id,&goal.workspace,&operation)?
+            return jobs.scoped_status(&worker.id,&goal.workspace,operation)?
                 .ok_or("Scoped dispatch uncertain; no automatic replay".into());
         }
+        let operation=operation.clone();
         offer.phase=Phase::Dispatching;
         goal.revision=goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
         goal.updated_at=crate::http::unix_seconds().max(goal.updated_at);
@@ -236,7 +255,7 @@ pub(crate) fn call(
             if offer.phase == Phase::Offered {
                 let mut nonce = [0u8; 16];
                 getrandom::fill(&mut nonce).map_err(|_| "Cannot generate worker claim")?;
-                offer.claim = Some(nonce.iter().map(|b| format!("{b:02x}")).collect());
+                offer.claim = Some(format!("{:032x}",u128::from_be_bytes(nonce)));
                 offer.phase = Phase::Claimed;
                 changed = true;
             } else if !matches!(offer.phase,Phase::Claimed|Phase::Dispatching) {
@@ -260,7 +279,7 @@ pub(crate) fn call(
                 let job_id=status["job_id"].as_str().ok_or(DENIED)?.to_owned();
                 let receipt_sha256=status["receipt_sha256"].as_str().ok_or(DENIED)?.to_owned();
                 offer.proof=Some(WorkerProof{job_id:job_id.clone(),receipt_sha256});
-                release=Some((job_id,operation.clone()));
+                release=Some((job_id,operation.clone(),offer.proof.as_ref().ok_or(DENIED)?.receipt_sha256.clone()));
                 offer.phase=Phase::Acknowledged;
                 offer.result=Some(result.clone());
                 changed=true;
@@ -270,6 +289,8 @@ pub(crate) fn call(
                 changed = true;
             } else if offer.phase != Phase::Acknowledged || offer.result.as_ref() != Some(result) {
                 return Err(DENIED.into());
+            } else if let (Some(op),Some(proof))=(&offer.operation,&offer.proof) {
+                release=Some((proof.job_id.clone(),op.clone(),proof.receipt_sha256.clone()));
             }
         }
         Request::Dispatch {..} => unreachable!(),
@@ -287,8 +308,13 @@ pub(crate) fn call(
             return Err("Worker inbox audit unavailable".into());
         }
     }
-    if let Some((job_id,op))=release && let Some(jobs)=jobs {
-        let _=jobs.release_scoped_pin(&worker.id,&job_id,&op);
+    if let Some((job_id,op,digest))=release && let Some(jobs)=jobs {
+        #[cfg(feature="test-hooks")]
+        if std::env::var_os("VEYL_TEST_SCOPED_PIN_CRASH").as_deref()==Some(std::ffi::OsStr::new("worker")) {
+            let _=rustix::process::kill_process(rustix::process::getpid(),rustix::process::Signal::KILL);
+        }
+        // The ACK is already durable. Retry on replay or gateway recovery.
+        let _=jobs.release_scoped_pin(&worker.id,&job_id,&op,&digest);
     }
     Ok(response)
 }

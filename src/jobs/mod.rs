@@ -36,6 +36,7 @@ pub(crate) use resources::verify as verify_scope;
 pub(crate) use runner::run_worker;
 pub(crate) use sandbox::{
     GitToolRequest, git_tool_worker, git_worker,
+    image_decoder_worker,
     probe_worker as probe_sandbox_worker, upstream_worker,
 };
 pub(crate) use session::{
@@ -95,6 +96,7 @@ pub(crate) struct Jobs {
     /// Jobs that existed before this HTTP instance began. Their runner may
     /// remain active, but this instance did not observe their spawn.
     recovered: HashSet<String>,
+    pub(crate) recovered_scoped_pins: bool,
 }
 
 impl Jobs {
@@ -115,7 +117,7 @@ impl Jobs {
             .collect();
         let audit = AuditSink::open_with_limits(audit_path, audit_limits)
             .map_err(|_| "Job grants require a private audit log")?;
-        let jobs = Self {
+        let mut jobs = Self {
             store,
             profiles,
             audit_path: audit_path.to_owned(),
@@ -123,8 +125,9 @@ impl Jobs {
             audit: Mutex::new(audit),
             scopes: Scopes::detect(),
             recovered,
+            recovered_scoped_pins:false,
         };
-        jobs.recover()
+        jobs.recovered_scoped_pins=jobs.recover()
             .map_err(|_| "Job state could not be reconciled")?;
         Ok(jobs)
     }

@@ -76,6 +76,11 @@ fn unified_oauth_tools(settings: &Configuration, scope: Scope, yolo: bool) -> (s
         if scope.edit {
             set.extend([Tool::WriteFile, Tool::ApplyPatch, Tool::EditFile]);
         }
+        // This flag participates in the durable issuer binding. It is
+        // absent by default, never implied by a previous read grant.
+        if settings.oauth.as_ref().is_some_and(|o| o.workspace_images) {
+            set.insert(Tool::ViewImage);
+        }
         if scope.tools {
             set.extend([
                 Tool::CreateDirectory,

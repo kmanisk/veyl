@@ -170,6 +170,15 @@ impl MutationRoot {
 
     pub(crate) fn read(&self, path: &str) -> Result<String, &'static str> {
         const UNAVAILABLE: &str = "File unavailable or outside an approved root";
+        let (file, stat) = self.open_read_regular(path)?;
+        read_text(&file, &stat).map_err(|error| match error {
+            Rejected(message) => message,
+            MutationError::Uncertain => UNAVAILABLE,
+        })
+    }
+
+    pub(super) fn open_read_regular(&self,path:&str)->Result<(File,Stat), &'static str> {
+        const UNAVAILABLE: &str = "File unavailable or outside an approved root";
         let handle = fs::openat2(
             &self.directory,
             path,
@@ -191,10 +200,7 @@ impl MutationRoot {
         let file = File::from(
             reopen_regular(handle, OFlags::RDONLY | OFlags::NONBLOCK).map_err(|_| UNAVAILABLE)?,
         );
-        read_text(&file, &stat).map_err(|error| match error {
-            Rejected(message) => message,
-            MutationError::Uncertain => UNAVAILABLE,
-        })
+        Ok((file,stat))
     }
 
     pub(super) fn recover_stage(
@@ -238,6 +244,16 @@ impl MutationRoot {
     }
 
     pub(super) fn target<'a>(&'a self, path: &'a str) -> Result<Target<'a>, MutationError> {
+        self.target_inner(path, true)
+    }
+
+    /// Read-only snapshot under the existing mutation audit lock. Never use
+    /// this unlocked handle to publish, rename, or remove a file.
+    pub(super) fn snapshot_target<'a>(&'a self, path: &'a str) -> Result<Target<'a>, MutationError> {
+        self.target_inner(path, false)
+    }
+
+    fn target_inner<'a>(&'a self, path: &'a str, lock: bool) -> Result<Target<'a>, MutationError> {
         let raw = path.as_bytes();
         let leaf = raw.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
         let path = Path::new(path);
@@ -258,8 +274,10 @@ impl MutationRoot {
         let relative_parent = path.parent().ok_or(Rejected("Invalid file path"))?;
         let directory = open_beneath_dir(&self.directory, relative_parent)
             .map_err(|_| Rejected("File directory is unavailable or outside the allowed root"))?;
-        fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Rejected("File directory is busy or cannot be locked"))?;
+        if lock {
+            fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)
+                .map_err(|_| Rejected("File directory is busy or cannot be locked"))?;
+        }
         let target = Target {
             root: self,
             relative_parent,
@@ -356,6 +374,14 @@ impl Target<'_> {
     }
 
     pub(super) fn open_existing(&self, expected: &Stat) -> Result<File, MutationError> {
+        self.open_existing_flags(expected, OFlags::empty())
+    }
+
+    pub(super) fn open_existing_noatime(&self, expected: &Stat) -> Result<File, MutationError> {
+        self.open_existing_flags(expected, OFlags::NOATIME)
+    }
+
+    fn open_existing_flags(&self, expected: &Stat, flags: OFlags) -> Result<File, MutationError> {
         let file = fs::openat2(
             &self.directory,
             self.name,
@@ -368,7 +394,7 @@ impl Target<'_> {
         if self.root.is_protected(&actual) || !same_snapshot(expected, &actual) {
             return Err(Rejected("Target changed during the operation"));
         }
-        let file = reopen_regular(&file, OFlags::RDONLY | OFlags::NONBLOCK)
+        let file = reopen_regular(&file, OFlags::RDONLY | OFlags::NONBLOCK | flags)
             .map_err(|_| Rejected("Cannot safely read target file"))?;
         Ok(file.into())
     }
@@ -441,7 +467,7 @@ pub(super) fn same_inode(first: &Stat, second: &Stat) -> bool {
     (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
 }
 
-fn same_snapshot(first: &Stat, second: &Stat) -> bool {
+pub(super) fn same_snapshot(first: &Stat, second: &Stat) -> bool {
     same_inode(first, second)
         && first.st_mode == second.st_mode
         && first.st_uid == second.st_uid

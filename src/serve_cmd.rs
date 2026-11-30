@@ -18,7 +18,7 @@ use crate::http::operator::{PolicyFile, parse_document, verify_approvals};
 use crate::http::{UnifiedRuntimeOptions, UnifiedTunnelLaunch};
 use crate::unified;
 
-const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --managed-tailnet | --cloudflare] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer | --migrate-empty-oauth-issuer] [--open-ui] [--local] [--listen 127.0.0.1:PORT] [--public-port 443|8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
+const UP_HELP: &str = "Usage: veyl up [--root DIR] [--tailscale | --managed-tailnet | --cloudflare] [--workspace-images] [--yolo] [--yes | --confirm-native] [--service] [--adopt-oauth-issuer | --migrate-empty-oauth-issuer] [--open-ui] [--local] [--listen 127.0.0.1:PORT] [--public-port 443|8443|10000] [--funnel-socket PATH] [--cf-hostname HOST --cf-tunnel ID --cf-credentials PATH [--cf-config PATH] [--cf-bin PATH]]\n\
                        Initialize or resume Veyl, selecting an exclusive free public HTTPS port (auto: 443, 8443, 10000). --public-port pins an explicit choice. --funnel-port 443 is a historical shared-route option; use --public-port for independent ingress.";
 const DOWN_HELP: &str = "Usage: veyl down\nGracefully stop the running unified Veyl gateway (foreground serve or veyl.service) and tear down only its owned tunnel.";
 const STATUS_HELP: &str = "Usage: veyl status [--config PATH] [--json]\nDisplay unified registry state, default_mode, active runtime/service, tunnel, static clients, and OAuth registrations.";
@@ -590,6 +590,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     let mut use_managed = false;
     let mut use_cloudflare = false;
     let mut local_only = false;
+    let mut workspace_images = false;
     let mut yolo = false;
     let mut yes = false;
     let mut service = false;
@@ -616,6 +617,7 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
             Some("--managed-tailnet") => use_managed = true,
             Some("--cloudflare") => use_cloudflare = true,
             Some("--local") => local_only = true,
+            Some("--workspace-images") if !workspace_images => workspace_images = true,
             Some("--yolo") => yolo = true,
             Some("--yes" | "--confirm-native") => yes = true,
             Some("--service") => service = true,
@@ -658,6 +660,9 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     if usize::from(use_tailscale) + usize::from(use_managed) + usize::from(use_cloudflare) + usize::from(local_only) > 1 {
         return Err("Choose at most one of --tailscale, --cloudflare, or --local".into());
     }
+    if workspace_images && (local_only || adopt_oauth_issuer || migrate_empty_issuer) {
+        return Err("--workspace-images requires a fresh public OAuth issuer".into());
+    }
 
     if use_managed && (funnel_socket.is_some() || adopt_oauth_issuer || migrate_empty_issuer || funnel_port==Some(443) && !public_port){return Err("Managed node uses dedicated ingress and its private socket; choose --public-port".into());}
     if use_managed {use_tailscale=true;}
@@ -691,6 +696,12 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
     }
 
     let cfg_path = unified::config_path(&home);
+    if workspace_images && cfg_path.exists() {
+        let existing=PolicyFile::preview(&cfg_path)?;
+        if existing.oauth.as_ref().is_some_and(|o| !o.workspace_images) {
+            return Err("Existing OAuth issuer has no image grant; enabling images requires explicit fresh authorization, not a resume flag".into());
+        }
+    }
     if cfg_path.exists() {
         let _runtime = unified::acquire_serve_lock(&home)?;
         crate::mode_cli::recover_global_mode(&cfg_path)?;
@@ -799,6 +810,12 @@ pub(crate) fn up(args: &[OsString]) -> Result<(), String> {
                 "state_dir": oauth_dir,
                 "local_client": "veyl-oauth",
             });
+        }
+        if workspace_images {
+            if prev_settings.oauth.is_some() || doc.get("oauth").is_none() {
+                return Err("--workspace-images requires a new OAuth issuer".into());
+            }
+            doc["oauth"]["workspace_images"] = json!(true);
         }
         let mut encoded = serde_json::to_vec_pretty(&doc).map_err(|_| "Cannot serialize policy")?;
         encoded.push(b'\n');

@@ -604,6 +604,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "job_output_limit_bytes",
         "job_retention_count",
         "timeshift_retention_count",
+        "automatic_project_checkpoints",
     ];
     let allowed = |value: &Value, fields: &[&str]| {
         value
@@ -640,6 +641,9 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
     }
     let entries = document["clients"].as_array().ok_or("Invalid clients")?;
     for entry in entries {
+        if entry.get("automatic_project_checkpoints").is_some_and(|v| version != Some(4) || !v.is_boolean()) {
+            return Err("automatic_project_checkpoints requires policy_version 4 and a boolean".into());
+        }
         for (key, min, max) in [
             ("job_cpu_percent_limit", 10, 1600),
             (

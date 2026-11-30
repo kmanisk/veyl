@@ -109,24 +109,30 @@ impl Jobs {
         };
         read().map_err(|_|"Scoped receipt missing or mismatched".into())
     }
-    pub(crate) fn release_scoped_pin(&self,owner:&str,id:&str,op:&ScopedOperation)->io::Result<()>{
-        release_pin(&self.store,owner,id,op)
+    pub(crate) fn release_scoped_pin(&self,owner:&str,id:&str,op:&ScopedOperation,proof_digest:&str)->io::Result<()>{
+        release_pin(&self.store,owner,id,op,proof_digest)
     }
 }
 
-pub(crate) fn release_review_pin(state:&Path,owner:&str,id:&str,op:&ScopedOperation)->io::Result<()>{
+pub(crate) fn release_review_pin(state:&Path,owner:&str,id:&str,op:&ScopedOperation,proof_digest:&str)->io::Result<()>{
     let store=Store::open(state,false)?;
-    release_pin(&store,owner,id,op)
+    release_pin(&store,owner,id,op,proof_digest)
 }
 
-fn release_pin(store:&Store,owner:&str,id:&str,op:&ScopedOperation)->io::Result<()>{
+fn release_pin(store:&Store,owner:&str,id:&str,op:&ScopedOperation,proof_digest:&str)->io::Result<()>{
         let _transaction=store.lock(false)?;
         let job=match store.job(id){Ok(j)=>j,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e)};
-        let mut r=job.read()?;
+        let (mut r,digest)=job.read_with_digest()?;
         if r.client_id!=owner || r.request_key.as_deref()!=Some(&op.key(owner))
-            || r.scoped_operation.as_ref()!=Some(op) || r.state.active() || r.state==receipt::State::Uncertain {
+            || r.scoped_operation.as_ref()!=Some(op) || r.state!=receipt::State::Exited
+            || r.exit_code!=Some(0) || r.worktree_cleaned!=Some(true)
+            || !r.resource_ceilings_enforced {
             return Err(invalid());
         }
+        // A retained proof describes the original, still-pinned receipt.
+        // Unpin changes the digest; a replay must not rewrite it again.
+        if !r.goal_pending { return Ok(()); }
+        if digest!=proof_digest { return Err(invalid()); }
         let _lease=job.idle_lease()?.ok_or_else(invalid)?;
         r.goal_pending=false;
         job.save(&r)

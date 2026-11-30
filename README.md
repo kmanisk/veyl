@@ -6,6 +6,14 @@ commands, durable jobs, native diagnostics, skills and upstream MCP servers.
 
 **Linux · Native Rust · Local or Tailscale · Web dashboard + terminal monitor**
 
+## 0.9.3 — verified checkpoint and batch-restoration candidate
+
+Bounded signed text and binary project checkpoints support guarded whole-tree
+restoration, per-path receipts, recoverable bottom-up directory pruning, and
+explicit undo. Retained directories are recovered top-down before file undo.
+This is an isolated candidate baseline, not a production deployment or a claim
+of complete CoS provider/runtime parity. See the [verification evidence](docs/development/COS_PROJECT_CHECKPOINTS.md).
+
 ## 0.9.2-beta — independent managed Tailnet candidate
 
 Use a separate userspace Tailscale identity for independent standard HTTPS

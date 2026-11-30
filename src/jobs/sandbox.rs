@@ -234,6 +234,23 @@ fn trusted_owner(metadata: &fs::Metadata) -> io::Result<bool> {
             }))
 }
 
+/// Called only by a single-threaded, self-executable launcher. The decoder
+/// receives stdin/stdout, the exact executable, and read-only system libraries.
+/// No host workspace, credentials, /run, home, or host network is mounted.
+pub(crate) fn image_decoder_worker() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    check_inherited_fds()?;
+    let mut sandbox = Sandbox::new()?;
+    let executable = File::open("/proc/self/exe")?;
+    sandbox.pass("--ro-bind-fd", &executable)?;
+    sandbox.command.args([
+        "/veyl-image-decoder", "--new-session", "--assert-userns-disabled",
+        "--remount-ro", "/", "--chdir", "/", "--",
+        "/veyl-image-decoder", "--image-view-decode",
+    ]);
+    Err(sandbox.command.exec())
+}
+
 /// Recursive bind mounts can expose nested host mounts. Only simple host
 /// workspace trees are supported. Changing host mounts requires separate trust.
 fn no_nested_mount(root: &Path) -> io::Result<()> {

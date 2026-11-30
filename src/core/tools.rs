@@ -7,6 +7,8 @@ use super::capability::Action;
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Tool {
     ReadFile,
+    ViewImage,
+    ProjectCheckpoint,
     BatchRead,
     WorkerInbox,
     ReviewRun,
@@ -93,8 +95,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 84] = [
+    pub const ALL: [Self; 86] = [
         Self::ReadFile,
+        Self::ViewImage,
+        Self::ProjectCheckpoint,
         Self::BatchRead,
         Self::WorkerInbox,
         Self::ReviewRun,
@@ -187,6 +191,8 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Self::ReadFile => "read_file",
+            Self::ViewImage => "view_image",
+            Self::ProjectCheckpoint => "project_checkpoint",
             Self::BatchRead => "batch_read",
             Self::WorkerInbox => "worker_inbox",
             Self::ReviewRun => "review_run",
@@ -276,6 +282,8 @@ impl Tool {
     pub fn action(self) -> Action {
         match self {
             Self::ReadFile => Action::ReadFile,
+            Self::ViewImage => Action::ViewImage,
+            Self::ProjectCheckpoint => Action::ProjectCheckpoint,
             Self::BatchRead => Action::BatchRead,
             Self::WorkerInbox => Action::WorkerInbox,
             Self::ReviewRun => Action::ReviewRun,
@@ -513,6 +521,18 @@ impl Tool {
             | Self::GoalResume
             | Self::GoalComplete
             | Self::GoalCancel => self.goal_schema(),
+            Self::ViewImage => json!({
+                "name":self.name(),
+                "description":"Inspect an explicitly granted workspace image (PNG, JPEG, GIF, WebP). Decodes a bounded first frame and returns a normalized PNG image. No URL access.",
+                "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false}
+            }),
+            Self::ProjectCheckpoint => json!({
+                "name":self.name(),
+                "description":"Capture bounded text paths (capture), raw bytes up to 64 MiB total (capture_binary), Git-tracked and nonignored files (capture_tree), or explicitly absent directory paths (capture_dirs). Preview and restore files or prune verified new empty directories bottom-up (prune_dirs), with a fresh guard and confirmation. recover_delete reverses interrupted file removal. preview_tree returns a batch revision and eligible new directories; restore_tree requires that revision as expect and confirmation, then restores files and quarantines verified empty directories bottom-up. batch_status reads durable per-path receipts. Recover retained directories top-down with recover_batch_delete before previewing file undo; clear explicitly discards empty retained directories. Mutations require rewind_restore and write_file; clear requires rewind_clear. Never recursively delete files or modify Git state.",
+                "inputSchema":{"type":"object","properties":{"action":{"enum":["capture","capture_binary","capture_tree","capture_dirs","list","preview","restore","clear","recover_delete","prune_dirs","preview_tree","restore_tree","batch_status","recover_batch_delete"]},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"request_id":{"type":"string","maxLength":128},"checkpoint":{"type":"string"},"path":{"type":"string"},"expect":{"type":"string"},"confirm":{"type":"boolean","const":true}},"required":["action"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true}
+            }),
             Self::ReadFile => json!({
                 "name": "read_file",
                 "description": "Read a UTF-8 text file relative to the configured allowed root (max 65536 bytes)",

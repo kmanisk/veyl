@@ -84,6 +84,8 @@ pub fn authorize(input: &PolicyInput<'_>) -> Result<(), Denial> {
     match input.action {
         action if action.is_job() && input.mode != ExecutionMode::YoloRequested => Ok(()),
         Action::ReadFile
+        | Action::ViewImage
+        | Action::ProjectCheckpoint
         | Action::SearchFiles
         | Action::GitInspect
         | Action::GitStatus

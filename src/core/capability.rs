@@ -8,6 +8,8 @@ pub enum Action {
     WorkerInbox,
     ReviewRun,
     ReadFile,
+    ViewImage,
+    ProjectCheckpoint,
     SearchFiles,
     GitInspect,
     GitStatus,

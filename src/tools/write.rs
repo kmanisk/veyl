@@ -50,6 +50,23 @@ pub(super) fn publish(
     content: &str,
     record_stage: &mut RecordStage<'_>,
 ) -> Result<(), MutationError> {
+    publish_with_permissions(target, original, content, None, record_stage)
+}
+
+/// Recreate a checkpointed deleted file with the original plain Unix
+/// permissions. The absent-target NOREPLACE publication remains mandatory.
+pub(super) fn publish_with_permissions(
+    target: &Target<'_>,
+    original: Option<(&File, &Stat)>,
+    content: &str,
+    creation_permissions: Option<(u32, u32, u32)>,
+    record_stage: &mut RecordStage<'_>,
+) -> Result<(), MutationError> {
+    if creation_permissions.is_some_and(|(uid, _, mode)| {
+        original.is_some() || uid != rustix::process::geteuid().as_raw() || mode & !0o777 != 0
+    }) {
+        return Err(Rejected("Invalid checkpoint creation permissions"));
+    }
     check_size(content)?;
     if let Some((file, metadata)) = original {
         target.check_write_access(file)?;
@@ -67,9 +84,69 @@ pub(super) fn publish(
     target.check_directory()?;
     target.check_target(expected)?;
     let mut staged = StagedFile::create(&target.directory)?;
-    staged.write(content, expected)?;
+    if creation_permissions.is_some() {
+        staged.write_with_permissions(content, expected, creation_permissions)?;
+    } else {
+        staged.write(content, expected)?;
+    }
     let proof = target.stage_proof(&staged.name, &staged.file)?;
     record_stage(&proof, original, content)?;
+    commit_stage(target, expected, staged, &proof)
+}
+
+/// Project checkpoint restores only. The source is a verified signed range;
+/// callers must have validated the owner, current guard and xattrs. No
+/// whole-file allocation and no text TimeShift callback.
+pub(super) fn publish_streamed(
+    target: &Target<'_>,
+    original: Option<(&File, &Stat)>,
+    permissions: (u32, u32, u32),
+    times: &fs::Timestamps,
+    write_bytes: &mut dyn FnMut(&mut File) -> Result<(), MutationError>,
+    record_stage: &mut RecordStage<'_>,
+) -> Result<(), MutationError> {
+    if permissions.0 != rustix::process::geteuid().as_raw() || permissions.2 & !0o777 != 0 {
+        return Err(Rejected("Invalid checkpoint permissions"));
+    }
+    if let Some((file, stat)) = original {
+        target.check_write_access(file)?;
+        if stat.st_uid != permissions.0
+            || stat.st_gid != permissions.1
+            || stat.st_mode & 0o7000 != 0
+        {
+            return Err(Rejected("Checkpoint ownership changed"));
+        }
+    }
+    let expected = original.map(|(_, stat)| stat);
+    target.check_directory()?;
+    target.check_target(expected)?;
+    let mut staged = StagedFile::create(&target.directory)?;
+    write_bytes(&mut staged.file)?;
+    staged.finish_metadata(Some(permissions), Some(times))?;
+    let metadata =
+        fs::fstat(&staged.file).map_err(|_| Rejected("Cannot verify restored metadata"))?;
+    if (metadata.st_uid, metadata.st_gid, metadata.st_mode & 0o777) != permissions
+        || metadata.st_atime != times.last_access.tv_sec
+        || metadata.st_atime_nsec as i64 != times.last_access.tv_nsec
+        || metadata.st_mtime != times.last_modification.tv_sec
+        || metadata.st_mtime_nsec as i64 != times.last_modification.tv_nsec
+    {
+        return Err(Rejected(
+            "Filesystem cannot preserve exact checkpoint metadata",
+        ));
+    }
+    let proof = target.stage_proof(&staged.name, &staged.file)?;
+    // This callback only journals stage identity in project checkpoint calls.
+    record_stage(&proof, original, "")?;
+    commit_stage(target, expected, staged, &proof)
+}
+
+fn commit_stage(
+    target: &Target<'_>,
+    expected: Option<&Stat>,
+    mut staged: StagedFile<'_>,
+    proof: &StageProof,
+) -> Result<(), MutationError> {
     staged.link()?;
     fs::fsync(&target.directory).map_err(|_| Rejected("Cannot sync staging directory"))?;
 
@@ -78,7 +155,7 @@ pub(super) fn publish(
 
     target.check_directory()?;
     target.check_target(expected)?;
-    if !staged.still_named() || !target.matches_stage(&proof) {
+    if !staged.still_named() || !target.matches_stage(proof) {
         return Err(Rejected("Staged file changed during the operation"));
     }
 
@@ -185,17 +262,37 @@ impl<'a> StagedFile<'a> {
     }
 
     fn write(&mut self, content: &str, original: Option<&Stat>) -> Result<(), MutationError> {
+        self.write_with_permissions(content, original, None)
+    }
+
+    fn write_with_permissions(
+        &mut self,
+        content: &str,
+        original: Option<&Stat>,
+        creation: Option<(u32, u32, u32)>,
+    ) -> Result<(), MutationError> {
         self.file
             .write_all(content.as_bytes())
             .map_err(|_| Rejected("Cannot write staging file"))?;
-        if let Some(original) = original {
+        let permissions = original
+            .map(|st| (st.st_uid, st.st_gid, st.st_mode & 0o777))
+            .or(creation);
+        self.finish_metadata(permissions, None)
+    }
+
+    fn finish_metadata(
+        &self,
+        permissions: Option<(u32, u32, u32)>,
+        times: Option<&fs::Timestamps>,
+    ) -> Result<(), MutationError> {
+        if let Some((uid, gid, _)) = permissions {
             let staged =
                 fs::fstat(&self.file).map_err(|_| Rejected("Cannot inspect staging file"))?;
-            if (staged.st_uid, staged.st_gid) != (original.st_uid, original.st_gid) {
+            if (staged.st_uid, staged.st_gid) != (uid, gid) {
                 fs::fchown(
                     &self.file,
-                    Some(Uid::from_raw(original.st_uid)),
-                    Some(Gid::from_raw(original.st_gid)),
+                    Some(Uid::from_raw(uid)),
+                    Some(Gid::from_raw(gid)),
                 )
                 .map_err(|_| Rejected("Cannot preserve target ownership"))?;
             }
@@ -205,10 +302,14 @@ impl<'a> StagedFile<'a> {
             Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
             Err(_) => return Err(Rejected("Cannot set staging access permissions")),
         }
-        let mode = original.map_or(Mode::RUSR | Mode::WUSR, |stat| {
-            Mode::from_raw_mode(stat.st_mode & 0o777)
+        let mode = permissions.map_or(Mode::RUSR | Mode::WUSR, |(_, _, mode)| {
+            Mode::from_raw_mode(mode)
         });
         fs::fchmod(&self.file, mode).map_err(|_| Rejected("Cannot set staging permissions"))?;
+        if let Some(times) = times {
+            fs::futimens(&self.file, times)
+                .map_err(|_| Rejected("Cannot restore checkpoint timestamps"))?;
+        }
         self.file
             .sync_all()
             .map_err(|_| Rejected("Cannot sync staging file"))
