@@ -17,10 +17,12 @@ PROVIDERS = {
     "rust-anything": ["analyze", "diff", "profile", "report"],
     "node-utils": ["json_summary", "sha256_text"],
 }
+SESSION_OPT_INS = {"update_plan":{"plan":[]},"session_finish":{"summary":"done"},"usage":{},"agents":{"action":"status"}}
+
 # This is the legacy job-enabled grant inventory, not the opt-in CoS surface.
 # CoS read/find visibility and denial are exercised independently by cos_read_find.py.
 NATIVE = set(re.findall(r'Self::[A-Za-z]+\s*=>\s*"([a-z0-9_]+)"',
-                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear", "read", "find", "cos_apply_patch", "cos_exec_command", "cos_write_stdin"}
+                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear", "read", "find", "cos_apply_patch", "cos_exec_command", "cos_write_stdin"} - SESSION_OPT_INS.keys()
 
 
 class WorkspaceJobs(unittest.TestCase):
@@ -45,7 +47,7 @@ class WorkspaceJobs(unittest.TestCase):
                          "extended_runtime": True, "interactive": True, "pty": True,
                          "max_output_bytes": 65536}}, mcp_servers={})
         for client in f.doc["clients"]:
-            client.update(mode="standard", disabled=False, tools=sorted(NATIVE),
+            client.update(mode="standard", disabled=False, tools=sorted(NATIVE | SESSION_OPT_INS.keys()),
                           allowed_servers=list(PROVIDERS), allowed_server_tools=PROVIDERS)
         bundles = state / "upstream-bundles"
         bundles.mkdir(mode=0o700)
@@ -71,6 +73,10 @@ class WorkspaceJobs(unittest.TestCase):
         actual = [t["name"] for t in reply["result"]["tools"]]
         self.assertEqual(len(actual), len(expected), "duplicate tool registrations")
         self.assertEqual(set(actual), expected)
+        # Explicit grant alone cannot admit session controls without the signed provider policy.
+        for name,args in SESSION_OPT_INS.items():
+            self.assertNotIn(name, actual)
+            self.assertTrue(self.f.call(name,args,session)["isError"])
         if yolo:
             for name, args in (("project_checkpoint", {"action": "list"}),
                                ("view_image", {"path": "project/sample.txt"})):
