@@ -22,6 +22,8 @@ mod trace;
 mod upstream_requests;
 #[cfg(target_os = "linux")]
 mod provider_turn;
+#[cfg(target_os = "linux")]
+pub(crate) mod code_mode;
 
 #[cfg(target_os = "linux")]
 pub(crate) use oauth::compute_unified_binding;
@@ -1875,7 +1877,7 @@ async fn serve_admitted(
     #[cfg(target_os = "linux")]
     if matches!(method, Some("tools/list" | "tools/call")) {
         if payload["params"]["name"].as_str().is_some_and(|name|
-            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin")
+            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec")
             || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
             extend.fetch_max(35,std::sync::atomic::Ordering::Relaxed);
         }
@@ -1889,7 +1891,7 @@ async fn serve_admitted(
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Tool workers busy");
         };
         let cos_request = payload["params"]["name"].as_str().is_some_and(|name|
-            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin")
+            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec")
                 || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)
                     && (payload["params"]["arguments"].get("cmd").is_some()
                         || payload["params"]["arguments"].get("cmds").is_some()
@@ -2045,7 +2047,7 @@ fn dispatch_tools(
         // A continuation brief and its signed cursors are not diagnostic data.
         if client.automatic_project_checkpoints && payload["params"]["name"] == "project_checkpoint"
             || payload["params"]["name"].as_str().is_some_and(|n|
-                matches!(n,"cos_exec_command"|"cos_write_stdin"|"write_stdin") || Tool::parse(n).is_some_and(Tool::is_cos_session)
+                matches!(n,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec") || Tool::parse(n).is_some_and(Tool::is_cos_session)
                 || n=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
             return false;
         }
@@ -2256,7 +2258,7 @@ fn dispatch_tools(
             let permits = |tool| permit_tool(tool, client, state, settings, audited, now, is_oauth);
             #[cfg(target_os = "linux")]
             let signed_read = if observe && client.automatic_project_checkpoints
-                && (client.tools.contains(&Tool::CosExecCommand) || client.tools.iter().any(|tool| tool.is_cos_session()))
+                && (client.tools.contains(&Tool::CosExecCommand) || client.tools.contains(&Tool::CosCodeMode) || client.tools.iter().any(|tool| tool.is_cos_session()))
                 && let Some((verified, tool)) = verified_turn.zip(tool)
                 && allowed_without_provider_turn(tool) && permits(tool).is_ok()
             {
@@ -2807,7 +2809,7 @@ fn dispatch_tools(
                   return Some(tool_text(true, "Batch audit unavailable"));
               }
               let signed_read = if client.automatic_project_checkpoints
-                  && (client.tools.contains(&Tool::CosExecCommand) || client.tools.iter().any(|tool| tool.is_cos_session()))
+                  && (client.tools.contains(&Tool::CosExecCommand) || client.tools.contains(&Tool::CosCodeMode) || client.tools.iter().any(|tool| tool.is_cos_session()))
                   && let Some(verified) = verified_turn
               {
                   match provider_turn::observe_signed_read(state,settings,client,verified,transport,args) {
@@ -3231,6 +3233,15 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
 }
 
 fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
+    if tool == Tool::CosCodeMode {
+        #[cfg(target_os="linux")]
+        return settings.managed && !is_oauth && client.automatic_project_checkpoints
+            && provider_turn::supported(tool,client) && !state.mutations.read_only()
+            && client.tools.contains(&Tool::ReadFile) && client.tools.contains(&Tool::ProjectCheckpoint)
+            && tool_available(Tool::ProjectCheckpoint,client,state,settings,is_oauth);
+        #[cfg(not(target_os="linux"))]
+        return false;
+    }
     if tool.is_cos_session() {
         #[cfg(target_os="linux")]
         return settings.managed && !is_oauth && client.automatic_project_checkpoints

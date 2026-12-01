@@ -173,7 +173,7 @@ pub(super) fn supported(tool: Tool, client: &Client) -> bool {
                 | Tool::ProjectCheckpoint
                 | Tool::CosExecCommand
                 | Tool::CosWriteStdin
-                | Tool::CosUpdatePlan | Tool::CosSessionFinish | Tool::CosUsage | Tool::CosAgents
+                | Tool::CosUpdatePlan | Tool::CosSessionFinish | Tool::CosUsage | Tool::CosAgents | Tool::CosCodeMode
         )
 }
 
@@ -314,6 +314,10 @@ pub(super) fn dispatch(
     let owner = format!("provider-turn-v1-{}", hex(&lease.owner()));
     let request = format!("auto:{}", hex(&verified.turn_digest_for(lease.owner())));
     let result = (|| {
+        if tool == Tool::CosCodeMode {
+            return super::code_mode::dispatch(state,settings,client,&root,args,&owner,&request,&allowed,
+                verified.claims().expires_at,verified.claims().request_number,cancellation);
+        }
         if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
             return super::cos_command(state,settings,client,tool,args,command_owner(lease.owner()),
                 command_request,Some((&root,&owner,&request,&allowed,verified.claims().expires_at)),cancellation);

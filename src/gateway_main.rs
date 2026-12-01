@@ -184,6 +184,22 @@ fn text_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
 }
 
 fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    if args == ["--code-mode-worker-hang"] {
+        return jobs::code_mode_worker(true).map_err(|_| "Code Mode sandbox unavailable".to_owned());
+    }
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    if args == ["--code-mode-evaluate-hang"] {
+        return http::code_mode::evaluate(true).map_err(|_| "Code Mode evaluation failed".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--code-mode-worker"] {
+        return jobs::code_mode_worker(false).map_err(|_| "Code Mode sandbox unavailable".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--code-mode-evaluate"] {
+        return http::code_mode::evaluate(false).map_err(|_| "Code Mode evaluation failed".to_owned());
+    }
     #[cfg(target_os = "linux")]
     if args == ["--image-view-worker"] {
         return jobs::image_decoder_worker(false).map_err(|_| "Image sandbox unavailable".to_owned());

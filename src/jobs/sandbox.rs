@@ -260,6 +260,17 @@ fn trusted_owner(metadata: &fs::Metadata) -> io::Result<bool> {
 /// Called only by a single-threaded, self-executable launcher. The decoder
 /// receives stdin/stdout, the exact executable, and read-only system libraries.
 /// No host workspace, credentials, /run, home, or host network is mounted.
+pub(crate) fn code_mode_worker(hang: bool) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    check_inherited_fds()?;
+    let mut sandbox = Sandbox::new()?;
+    let executable = File::open("/proc/self/exe")?;
+    sandbox.pass("--ro-bind-fd", &executable)?;
+    sandbox.command.args(["/veyl-code-evaluator","--assert-userns-disabled","--remount-ro","/",
+        "--chdir","/","--","/veyl-code-evaluator",if hang {"--code-mode-evaluate-hang"} else {"--code-mode-evaluate"}]);
+    Err(sandbox.command.exec())
+}
+
 pub(crate) fn image_decoder_worker(original: bool) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     check_inherited_fds()?;

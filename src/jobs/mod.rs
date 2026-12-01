@@ -40,7 +40,7 @@ pub(crate) use cos_worker::worker as cos_command_worker;
 pub(crate) use cos_worker::{lifetime_path as cos_lifetime_path, restart_barrier as cos_restart_barrier};
 pub(crate) use sandbox::{
     GitToolRequest, git_tool_worker, git_worker,
-    image_decoder_worker,
+    image_decoder_worker, code_mode_worker,
     probe_worker as probe_sandbox_worker, upstream_worker,
 };
 pub(crate) use session::{

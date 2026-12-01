@@ -69,6 +69,7 @@ pub enum Tool {
     CosSessionFinish,
     CosUsage,
     CosAgents,
+    CosCodeMode,
     JobWait,
     TaskRun,
     ProcessStart,
@@ -104,7 +105,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 95] = [
+    pub const ALL: [Self; 96] = [
         Self::ReadFile,
         Self::CosRead,
         Self::CosFind,
@@ -168,6 +169,7 @@ impl Tool {
         Self::CosSessionFinish,
         Self::CosUsage,
         Self::CosAgents,
+        Self::CosCodeMode,
         Self::JobWait,
         Self::TaskRun,
         Self::ProcessStart,
@@ -272,6 +274,7 @@ impl Tool {
             Self::CosSessionFinish => "session_finish",
             Self::CosUsage => "usage",
             Self::CosAgents => "agents",
+            Self::CosCodeMode => "exec",
             Self::JobWait => "job_wait",
             Self::TaskRun => "task_run",
             Self::ProcessStart => "process_start",
@@ -362,7 +365,7 @@ impl Tool {
             Self::CreateDirectory => Action::WriteFile,
             Self::ExecCommand | Self::CosExecCommand => Action::RunShortJob,
             Self::CosWriteStdin => Action::ProcessInput,
-            Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents => Action::ProjectCheckpoint,
+            Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents | Self::CosCodeMode => Action::ProjectCheckpoint,
             Self::JobWait => Action::JobStatus,
             Self::TaskRun => Action::StartJob,
             Self::ProcessStart => Action::ProcessStart,
@@ -481,7 +484,7 @@ impl Tool {
     }
 
     pub fn in_yolo_preset(self, jobs: bool, skills: bool) -> bool {
-        if self.is_rewind() || self.is_cos_session() || matches!(self, Self::CosRead | Self::CosFind | Self::CosApplyPatch | Self::CosExecCommand | Self::CosWriteStdin) {
+        if self.is_rewind() || self.is_cos_session() || self == Self::CosCodeMode || matches!(self, Self::CosRead | Self::CosFind | Self::CosApplyPatch | Self::CosExecCommand | Self::CosWriteStdin) {
             return false;
         }
         match self.action() {
@@ -528,6 +531,18 @@ impl Tool {
 
     pub fn schema(self) -> Value {
         match self {
+            Self::CosCodeMode => json!({
+                "name":"exec","description":"Execute a finite native structured program, not JavaScript. Only independently granted read_file/write_file, literal paths, previous zero-based step text references and optional equality condition. No processes, nesting, terminal tools or network. Signed provider turn required.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{
+                    "timeout_ms":{"type":"integer","minimum":1,"maximum":20000,"default":20000},
+                    "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["tool","arguments"],"properties":{
+                        "tool":{"enum":["read_file","write_file"]},
+                        "arguments":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                            "path":{"type":"string","maxLength":1024},"content":{"oneOf":[{"type":"string"},{"type":"object","required":["step"],"additionalProperties":false,"properties":{"step":{"type":"integer","minimum":0,"maximum":31}}}]},"overwrite":{"type":"boolean"}}},
+                        "when":{"type":"object","additionalProperties":false,"required":["step","equals"],"properties":{"step":{"type":"integer","minimum":0,"maximum":31},"equals":{"type":"string"}}}
+                    }}}}},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}
+            }),
             Self::CosUpdatePlan => json!({
                 "name":self.name(),"description":"Replace the complete plan of the authenticated provider session. At most one step may be in progress.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["plan"],"properties":{

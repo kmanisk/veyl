@@ -17,7 +17,7 @@ PROVIDERS = {
     "rust-anything": ["analyze", "diff", "profile", "report"],
     "node-utils": ["json_summary", "sha256_text"],
 }
-SESSION_OPT_INS = {"update_plan":{"plan":[]},"session_finish":{"summary":"done"},"usage":{},"agents":{"action":"status"}}
+SESSION_OPT_INS = {"exec":{"steps":[{"tool":"read_file","arguments":{"path":"project/sample.txt"}}]},"update_plan":{"plan":[]},"session_finish":{"summary":"done"},"usage":{},"agents":{"action":"status"}}
 
 # This is the legacy job-enabled grant inventory, not the opt-in CoS surface.
 # CoS read/find visibility and denial are exercised independently by cos_read_find.py.
