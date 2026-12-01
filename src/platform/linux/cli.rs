@@ -71,6 +71,10 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     if args.len() == 1 && args[0] == "--job-runner" {
         return jobs::run_worker().map_err(|_| "job runner unavailable".into());
     }
+    if args.len() == 2 && args[0] == "--cos-exec-worker" {
+        return jobs::cos_command_worker(args[1].to_str().ok_or("Invalid worker arguments")?)
+            .map_err(|_| "ephemeral command worker unavailable".into());
+    }
     #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "--job-sandbox-probe" {
         return jobs::probe_sandbox_worker().map_err(|_| "job sandbox unavailable".into());

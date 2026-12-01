@@ -18,14 +18,19 @@ use super::{
 };
 
 #[cfg(target_os = "linux")]
-pub(crate) struct AutoCheckpoint<'a> {
-    pub key: &'a str,
-    pub allowed: &'a dyn Fn(&str) -> bool,
+type CaptureFence<'a> = (&'a str, &'a str, &'a dyn Fn(&str) -> bool);
+#[cfg(target_os = "linux")]
+const PROVIDER_CAPTURE_FAILED: &str = r#"{"code":"PROVIDER_CAPTURE_FAILED","message":"Durable pre-turn capture unavailable; operation denied"}"#;
+
+#[cfg(target_os = "linux")]
+fn mutation_error(error: MutationError) -> Value {
+    match error {
+        MutationError::Rejected(reason) => tool_text(true,reason),
+        MutationError::Uncertain => tool_text(true,"Project checkpoint outcome uncertain; verify before retrying"),
+    }
 }
 
 pub(crate) struct MutationAudit {
-    #[cfg(target_os = "linux")]
-    automatic_fence: Mutex<std::collections::VecDeque<String>>,
     #[cfg(target_os = "linux")]
     sink: Mutex<Option<AuditSink>>,
     #[cfg(target_os = "linux")]
@@ -56,7 +61,6 @@ impl MutationAudit {
             };
             Ok(Self {
                 sink: Mutex::new(sink),
-                automatic_fence: Mutex::new(std::collections::VecDeque::new()),
                 read_only,
                 credentials: config
                     .canonicalize()
@@ -170,6 +174,14 @@ impl MutationAudit {
         at: u64,
         allowed: impl Fn(&str) -> bool,
     ) -> Value {
+        self.project_checkpoint_scoped(args, root, principal, at, allowed, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn project_checkpoint_scoped(
+        &self, args: Option<&Value>, root: &MutationRoot, principal: &str, at: u64,
+        allowed: impl Fn(&str) -> bool, scope: Option<(&str, &str, bool)>,
+    ) -> Value {
         let Some(args) = args.and_then(Value::as_object) else {
             return tool_text(true, "Invalid project checkpoint arguments");
         };
@@ -184,6 +196,22 @@ impl MutationAudit {
             *guard = None;
             return tool_text(true, "Project checkpoint audit unavailable");
         }
+        let owner = scope.map_or(principal, |s| s.0);
+        if let Some((owner, request, mutation)) = scope {
+            if args.get("action").and_then(Value::as_str) == Some("clear") {
+                let result = args.get("checkpoint").and_then(Value::as_str)
+                    .ok_or(MutationError::Rejected("Invalid checkpoint ID"))
+                    .and_then(|id| super::timeshift::project::reject_active_clear(&self.credentials,owner,id,request));
+                if let Err(error) = result {
+                    let _ = record(AuditPhase::Failure);
+                    return mutation_error(error);
+                }
+            }
+            if mutation && !self.capture_fenced(sink,root,principal,at,(owner,request,&allowed),None) {
+                let _ = record(AuditPhase::Failure);
+                return tool_text(true, PROVIDER_CAPTURE_FAILED);
+            }
+        }
         let mut journal = MutationJournal {
             sink, principal, action: AuditAction::WriteFile, unix_seconds: at,
             yolo: false, attempted: false, healthy: true, proof: None,
@@ -192,11 +220,11 @@ impl MutationAudit {
             Some("preview_tree"|"restore_tree"|"batch_status"|"recover_batch_delete"))
         {
             super::timeshift::project::call_batch(
-                &self.credentials, root, principal, at, args, allowed, &mut journal,
+                &self.credentials, root, owner, at, args, allowed, &mut journal,
             )
         } else {
             super::timeshift::project::call(
-                &self.credentials, root, principal, at, args, allowed,
+                &self.credentials, root, owner, at, args, allowed,
                 &mut |proof, _, _| journal.prepare(Some(proof)),
             )
         };
@@ -218,6 +246,45 @@ impl MutationAudit {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cos_patch(&self,args:Option<&Value>,root:&MutationRoot,principal:&str,now:u64,
+        permissions:super::cos_patch::Permissions,allowed:&dyn Fn(&str)->bool,fence:Option<CaptureFence<'_>>)->Value {
+        if self.read_only {return tool_text(true,"Not authorized or capability unavailable");}
+        let Ok(mut guard)=self.sink.lock() else{return tool_text(true,"Audit unavailable");};
+        let Some(sink)=guard.as_ref() else{return tool_text(true,"Audit unavailable");};
+        let record=|phase|sink.record_runtime_mode(principal,"cos_apply_patch","standard",phase,now).is_ok();
+        if !record(AuditPhase::Intent){*guard=None;return tool_text(true,"Audit intent unavailable");}
+        let started=std::time::Instant::now();
+        let mut uncertain=false;
+        let mut journal_healthy=true;
+        let result=(||{
+            let plan=super::cos_patch::Plan::prepare(args,root,permissions,allowed).map_err(|e|tool_text(true,&e.render()))?;
+            if let Some(fence)=fence
+                && (plan.paths().any(|path|super::timeshift::project::validate_patch_path(root,path,fence.2).is_err())
+                    || !self.capture_fenced(sink,root,principal,now,fence,None)) {
+                return Err(tool_text(true,PROVIDER_CAPTURE_FAILED));
+            }
+            let mut journal=MutationJournal{sink,principal,action:AuditAction::ApplyPatch,unix_seconds:now,
+                yolo:false,attempted:false,healthy:true,proof:None};
+            let result=plan.publish(root,&mut journal);
+            journal_healthy=journal.healthy;
+            uncertain=matches!(result,Err(MutationError::Uncertain))||!journal_healthy;
+            if !journal_healthy {return Err(tool_text(true,"Patch audit outcome uncertain; verify before retrying"));}
+            match result {
+                Ok(summary)=>{
+                    let seconds=(started.elapsed().as_secs_f64()*10.0).round()/10.0;
+                    Ok(json!({"content":[{"type":"text","text":format!("Exit code: 0\nWall time: {seconds} seconds\nOutput:\n{summary}")}]}))
+                }
+                Err(e)=>Err(tool_text(true,&super::cos_patch::Error::Mutation(e).render())),
+            }
+        })();
+        if !record(if uncertain{AuditPhase::Uncertain}else if result.is_ok(){AuditPhase::Success}else{AuditPhase::Failure}) || !journal_healthy {
+            *guard=None;return tool_text(true,"Patch audit outcome uncertain; verify before retrying");
+        }
+        result.unwrap_or_else(|e|e)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn call(
         &self,
         tool: Tool,
@@ -227,20 +294,40 @@ impl MutationAudit {
         unix_seconds: u64,
         policy: (mcp_gateway::security::policy::ExecutionMode, Option<usize>),
     ) -> Value {
-        self.call_with_auto(tool, args, root, principal, unix_seconds, (policy.0, policy.1, None))
+        self.call_inner(tool,args,root,principal,unix_seconds,policy,None)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn call_with_auto(
-        &self,
-        tool: Tool,
-        args: Option<&Value>,
-        root: &MutationRoot,
-        principal: &str,
-        unix_seconds: u64,
-        policy: (mcp_gateway::security::policy::ExecutionMode, Option<usize>, Option<AutoCheckpoint<'_>>),
+    pub(crate) fn call_fenced(
+        &self, tool: Tool, args: Option<&Value>, root: &MutationRoot, principal: &str,
+        now: u64, fence: CaptureFence<'_>,
     ) -> Value {
-        let (mode, checkpoint_limit, automatic) = policy;
+        self.call_inner(tool,args,root,principal,now,
+            (mcp_gateway::security::policy::ExecutionMode::Standard,None),Some(fence))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_fenced(&self, sink: &AuditSink, root: &MutationRoot, principal: &str, now: u64,
+        (owner, request, allowed): CaptureFence<'_>, path: Option<(&str,bool)>) -> bool {
+        let record = |phase| sink.record_runtime_mode(principal,"provider_turn_capture","standard",phase,now).is_ok();
+        if !record(AuditPhase::Intent) { return false; }
+        let captured = super::timeshift::project::capture_verified(&self.credentials,root,owner,now,request,path,allowed).is_ok();
+        record(if captured { AuditPhase::Success } else { AuditPhase::Failure }) && captured
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_command_turn(&self, root: &MutationRoot, principal: &str,
+        now: u64, fence: CaptureFence<'_>) -> bool {
+        !self.read_only && self.sink.lock().is_ok_and(|guard| guard.as_ref().is_some_and(|sink|
+            sink.check_binding().is_ok() && self.capture_fenced(sink,root,principal,now,fence,None)))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn call_inner(&self, tool: Tool, args: Option<&Value>, root: &MutationRoot, principal: &str,
+        unix_seconds: u64, policy: (mcp_gateway::security::policy::ExecutionMode,Option<usize>),
+        fence: Option<CaptureFence<'_>>) -> Value {
+        let (mode, checkpoint_limit) = policy;
         let yolo = matches!(
             mode,
             mcp_gateway::security::policy::ExecutionMode::PersistentYolo
@@ -276,6 +363,10 @@ impl MutationAudit {
             return tool_text(true, "Audit intent unavailable; mutation denied");
         }
 
+        if let Some(fence) = fence
+            && !self.capture_fenced(sink,root,principal,unix_seconds,fence,Some((path,tool == Tool::CreateDirectory))) {
+            return tool_text(true, PROVIDER_CAPTURE_FAILED);
+        }
         if tool.is_rewind() && checkpoint_limit.is_none() {
             return tool_text(true, "TimeShift unavailable");
         }
@@ -381,33 +472,6 @@ impl MutationAudit {
                 journal.prepare(Some(proof))?;
                 if let Some(store) = &store {
                     store.capture(root, path, unix_seconds, proof, original, content)?;
-                }
-                if let Some(auto) = &automatic {
-                    let mut fence = self.automatic_fence.lock().map_err(|_| MutationError::Rejected("Checkpoint fence unavailable"))?;
-                    if !fence.iter().any(|key| key == auto.key) {
-                        // Fence failures as well as success, before the attempt.
-                        if fence.len() >= 768 { fence.pop_front(); }
-                        fence.push_back(auto.key.to_owned());
-                        drop(fence);
-                        let audit = |phase| sink.record_runtime_mode(principal, "project_checkpoint_auto", "standard", phase, unix_seconds);
-                        if audit(AuditPhase::Intent).is_err() {
-                            journal.healthy = false;
-                            return Err(MutationError::Rejected("Checkpoint audit unavailable"));
-                        }
-                        let outcome = super::timeshift::project::auto_capture(
-                            &self.credentials, root, principal, unix_seconds, auto.key, path, auto.allowed);
-                        let phase = match outcome {
-                            Ok(()) => AuditPhase::Success,
-                            Err(MutationError::Rejected(_)) => AuditPhase::Failure,
-                            Err(MutationError::Uncertain) => AuditPhase::Uncertain,
-                        };
-                        if audit(phase).is_err() {
-                            journal.healthy = false;
-                            return Err(MutationError::Rejected("Checkpoint audit unavailable"));
-                        }
-                        // Optional snapshots fail open, matching CoS. The
-                        // mutation still requires its original audited guard.
-                    }
                 }
                 Ok(())
             };

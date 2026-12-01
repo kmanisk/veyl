@@ -284,6 +284,7 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), String> {
 
 fn is_mandatory_core(config: &Path, settings: &Configuration, path: &Path) -> bool {
     policy_path(config, path)
+        || crate::jobs::cos_lifetime_path(config).is_some_and(|lock| overlaps(&lock, path))
         || overlaps(config, path)
         || settings
             .audit_log
@@ -343,6 +344,17 @@ pub(crate) fn denies_host_path(path: &Path, config: &Path, settings: &Configurat
         return true;
     }
     false
+}
+
+/// A writable mount cannot contain a descendant that file tools would deny.
+pub(crate) fn cos_workspace_allowed(path: &Path, config: &Path, settings: &Configuration) -> bool {
+    !is_mandatory(config, settings, path)
+        && !settings.skills.as_ref().is_some_and(|s| overlaps(path,s.path()))
+        && !settings.oauth.as_ref().is_some_and(|o| overlaps(path,&o.state_dir))
+        && [Kind::Optional,Kind::ReadOnly].into_iter().all(|kind|
+            settings.protected_paths.selected(kind).iter().all(|r| !overlaps(path,&r.path)))
+        && !std::env::var_os("HOME").map(PathBuf::from).is_some_and(|home|
+            OPTIONAL_DEFAULTS.iter().chain(READONLY_DEFAULTS).any(|p| overlaps(path,&home.join(p))))
 }
 
 pub(crate) fn is_mandatory_for_skills(

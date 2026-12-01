@@ -186,11 +186,19 @@ fn text_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
 fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if args == ["--image-view-worker"] {
-        return jobs::image_decoder_worker().map_err(|_| "Image sandbox unavailable".to_owned());
+        return jobs::image_decoder_worker(false).map_err(|_| "Image sandbox unavailable".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--image-view-original-worker"] {
+        return jobs::image_decoder_worker(true).map_err(|_| "Image sandbox unavailable".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-view-decode"] {
-        return tools::image_view::worker().map_err(str::to_owned);
+        return tools::image_view::worker(false).map_err(str::to_owned);
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--image-view-decode-original"] {
+        return tools::image_view::worker(true).map_err(str::to_owned);
     }
     if args.first().is_some_and(|a| a == "connector") {
         return text_args(args.into_iter().skip(1).collect()).and_then(connector::run);

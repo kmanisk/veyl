@@ -24,6 +24,8 @@ use MutationError::Rejected;
 
 #[path = "project_checkpoint.rs"]
 pub(super) mod project;
+#[path = "provider_sessions.rs"]
+pub(crate) mod provider_sessions;
 
 const MAX_LIMIT: usize = 256;
 const MAX_RECORD: usize = 512 * 1024;

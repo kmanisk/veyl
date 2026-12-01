@@ -17,7 +17,7 @@ use crate::http::operator::{PolicyFile, policy_sha256, verify_approvals};
 
 pub(crate) const OAUTH_SCOPE_REBIND_MARKER: &str = "@oauth-scope-rebind";
 
-const HELP: &str = "usage: veyl mcp-servers list | probe ID | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
+const HELP: &str = "usage: veyl mcp-servers list | probe ID | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     if args == ["--help"] {
@@ -53,7 +53,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
         Some(path) => path,
         None => crate::unified::config_path(&crate::unified::home_dir()?),
     };
-    let result = if params.first().is_some_and(|op| {
+    let result = if matches!(params.first(), Some(&"oauth-signin" | &"oauth-refresh")) {
+        super::oauth::run(&config, &params)?
+    } else if params.first().is_some_and(|op| {
         matches!(
             *op,
             "oauth-workspace-folder" | "oauth-unworkspace" | "oauth-timeshift"

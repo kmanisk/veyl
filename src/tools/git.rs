@@ -303,6 +303,7 @@ fn execute(
             readonly: false,
             network: false,
             native: client.mode == ExecutionMode::Yolo,
+            isolated_index: false,
         };
         let add_bytes =
             serde_json::to_vec(&add_spec).map_err(|_| "Cannot encode git add request")?;
@@ -340,6 +341,7 @@ fn execute(
         readonly,
         network,
         native: client.mode == ExecutionMode::Yolo,
+        isolated_index: false,
     };
     let spec_bytes = serde_json::to_vec(&spec).map_err(|_| "Cannot encode git worker request")?;
     let exe = std::env::current_exe().map_err(|_| "Gateway executable unavailable")?;

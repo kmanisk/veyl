@@ -17,8 +17,10 @@ PROVIDERS = {
     "rust-anything": ["analyze", "diff", "profile", "report"],
     "node-utils": ["json_summary", "sha256_text"],
 }
+# This is the legacy job-enabled grant inventory, not the opt-in CoS surface.
+# CoS read/find visibility and denial are exercised independently by cos_read_find.py.
 NATIVE = set(re.findall(r'Self::[A-Za-z]+\s*=>\s*"([a-z0-9_]+)"',
-                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear"}
+                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear", "read", "find", "cos_apply_patch", "cos_exec_command", "cos_write_stdin"}
 
 
 class WorkspaceJobs(unittest.TestCase):
@@ -63,10 +65,17 @@ class WorkspaceJobs(unittest.TestCase):
         _, reply = self.f.rpc("tools/list", session, pf.TOKEN)
         expected = NATIVE | {f"{provider}__{tool}" for provider, tools in PROVIDERS.items() for tool in tools}
         if yolo:
-            expected -= {"review_run", "worker_inbox"}
+            # Project checkpoints and local image reads require Standard mode.
+            # Keep the full exact inventory check, and separately assert denial.
+            expected -= {"review_run", "worker_inbox", "project_checkpoint", "view_image"}
         actual = [t["name"] for t in reply["result"]["tools"]]
         self.assertEqual(len(actual), len(expected), "duplicate tool registrations")
         self.assertEqual(set(actual), expected)
+        if yolo:
+            for name, args in (("project_checkpoint", {"action": "list"}),
+                               ("view_image", {"path": "project/sample.txt"})):
+                result = self.f.call(name, args, session)
+                self.assertEqual(result, {"content": [{"type": "text", "text": "Not authorized or capability unavailable"}], "isError": True})
 
     def assert_workspace(self, session):
         for name, args in (("rea__inspect_python_pyc", {"path": str(self.scope / "sample.txt")}),

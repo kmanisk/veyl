@@ -3,6 +3,8 @@ pub(crate) mod admin;
 mod cancellation;
 pub(crate) use cancellation::Cancellation;
 mod http;
+mod oauth;
+pub(crate) use oauth::Principal as OAuthPrincipal;
 pub(crate) mod installer;
 mod stdio;
 mod workspace;
@@ -175,6 +177,7 @@ pub(crate) struct Catalog(BTreeMap<String, Server>);
 struct Server {
     transport: Transport,
     disabled: bool,
+    oauth: Option<oauth::Config>,
 }
 
 enum Transport {
@@ -351,6 +354,7 @@ impl Catalog {
             }),
         };
         let mut canonical = canonical;
+        if let Some(auth) = &server.oauth { canonical["oauth"] = auth.metadata(server).map_err(|_|"PROVIDER_INVALID")?; }
         if let Some(grant) = grants.workspaces.get(id) {
             canonical["workspace_root"] = json!(grant.root);
             canonical["workspace_identity"] = json!(grant.identity);
@@ -384,7 +388,7 @@ impl Catalog {
                     )),
                     Transport::Stdio { .. } => None,
                 },
-                "credentials": matches!(server.transport, Transport::Http { use_token: true, .. }),
+                "credentials": server.oauth.is_some() || matches!(server.transport, Transport::Http { use_token: true, .. }),
                 "granted_tools": granted_tools,
                 "workspace_root": canonical.get("workspace_root"),
                 "workspace_provider_only": canonical.get("workspace_provider_only"),
@@ -403,12 +407,12 @@ impl Catalog {
                     Transport::Stdio {..} => "stdio",
                     Transport::Http {uri, ..} => uri.scheme_str().unwrap_or("http"),
                 },
-                "credentials": matches!(server.transport, Transport::Http {use_token: true, ..}),
+                "credentials": server.oauth.is_some() || matches!(server.transport, Transport::Http {use_token: true, ..}),
             }))
         }).collect())
     }
 
-    pub fn discover(&self, config: &Path, grants: &Grants) -> Vec<Value> {
+    pub fn discover(&self, config: &Path, grants: &Grants, principal: Option<OAuthPrincipal<'_>>) -> Vec<Value> {
         let Ok(_slot) = Slot::acquire() else {
             return Vec::new();
         };
@@ -426,9 +430,9 @@ impl Catalog {
             }
             let rea = id == "rea" && self.bundled_rea();
             let discovered = if rea {
-                with_link_budget(config, id, server, overall, Duration::from_secs(REA_COLD_START_SECONDS), LinkInputs::default(), |link| link.discover())
+                with_link_budget(config, id, server, overall, Duration::from_secs(REA_COLD_START_SECONDS), LinkInputs { principal, ..LinkInputs::default() }, |link| link.discover())
             } else {
-                with_link(config, id, server, overall, |link| link.discover())
+                with_link(config, id, server, overall, principal, |link| link.discover())
             };
             if let Ok(tools) = discovered {
                 let resource_open = rea && grants.allows(id, "open_bundle_resources") && tools.contains_key("open_bundle_resources");
@@ -454,10 +458,12 @@ impl Catalog {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &self,
         config: &Path,
         grants: &Grants,
+        principal: Option<OAuthPrincipal<'_>>,
         requested: &str,
         args: Option<&Value>,
         cancellation: Option<&Cancellation>,
@@ -494,9 +500,10 @@ impl Catalog {
                     .iter()
                     .filter(|(id, server)| !server.disabled && grants.allows(id, requested))
                 {
-                    let inputs = LinkInputs { cancellation, ..LinkInputs::default() };
+                    let inputs = LinkInputs { cancellation, principal, ..LinkInputs::default() };
                     let tools = with_link_budget(config, id, server, overall, Duration::from_millis(1700), inputs, |link| link.discover())
                         .map_err(|error| match error.kind() {
+                            _ if oauth::reauth_required(&error) => oauth::REAUTH,
                             io::ErrorKind::Interrupted => "Upstream call cancelled",
                             _ => "Cannot resolve unqualified upstream tool",
                         })?;
@@ -597,6 +604,7 @@ impl Catalog {
                     workspace: workspace.as_ref(),
                     scratch: scratch.as_deref(),
                     cancellation,
+                    principal,
                 },
                 |link| {
                     let discovered = link.discover()?;
@@ -641,6 +649,7 @@ impl Catalog {
             return Err("Upstream outcome could not be audited");
         }
         result.map_err(|error| match error.kind() {
+            _ if oauth::reauth_required(&error) => oauth::REAUTH,
             io::ErrorKind::TimedOut => "Upstream call timed out",
             io::ErrorKind::Interrupted => "Upstream call cancelled",
             io::ErrorKind::PermissionDenied => {
@@ -777,7 +786,7 @@ impl Server {
                 if fields.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca"
+                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca" | "oauth"
                     )
                 }) =>
             {
@@ -812,10 +821,11 @@ impl Server {
             }
             _ => return Err("Invalid or unsupported upstream transport configuration".into()),
         };
-        Ok(Self {
-            transport,
-            disabled,
-        })
+        let oauth = fields.get("oauth").map(oauth::Config::parse).transpose()?;
+        if oauth.is_some() && !matches!(&transport, Transport::Http {uri,use_token:false,..} if uri.scheme_str()==Some("https")) {
+            return Err("Outbound OAuth requires HTTPS without a static bearer".into());
+        }
+        Ok(Self { transport, disabled, oauth })
     }
 }
 
@@ -904,6 +914,7 @@ enum Connection {
 
 #[derive(Default)]
 struct LinkInputs<'a> {
+    principal: Option<OAuthPrincipal<'a>>,
     workspace: Option<&'a workspace::Input>,
     scratch: Option<&'a str>,
     cancellation: Option<&'a Cancellation>,
@@ -914,6 +925,7 @@ fn with_link<T>(
     id: &str,
     server: &Server,
     overall: Instant,
+    principal: Option<OAuthPrincipal<'_>>,
     f: impl FnOnce(&mut Link<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
     with_link_budget(
@@ -922,7 +934,7 @@ fn with_link<T>(
         server,
         overall,
         Duration::from_millis(1700),
-        LinkInputs::default(),
+        LinkInputs { principal, ..LinkInputs::default() },
         f,
     )
 }
@@ -974,7 +986,9 @@ fn with_link_budget<T>(
             use_token,
             private_ca,
         } => {
-            let token = if *use_token {
+            let token = if server.oauth.is_some() {
+                Some(oauth::access(config,id,server,inputs.principal).map_err(io::Error::other)?)
+            } else if *use_token {
                 Some(credential(config, id)?)
             } else {
                 None

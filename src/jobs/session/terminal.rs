@@ -57,17 +57,17 @@ impl Terminal {
         Ok(())
     }
 
-    pub(super) fn idle(&self) -> bool {
+    pub(in crate::jobs) fn idle(&self) -> bool {
         self.pending.is_none()
     }
 
-    pub(super) fn enqueue(&mut self, bytes: &[u8]) {
+    pub(in crate::jobs) fn enqueue(&mut self, bytes: &[u8]) {
         self.pending = Some((bytes.to_vec(), 0));
     }
 
     /// PTY writes can be partial. Retain at most one admitted frame and
     /// advance its cursor once per successful nonblocking write.
-    pub(super) fn flush(&mut self) -> io::Result<()> {
+    pub(in crate::jobs) fn flush(&mut self) -> io::Result<()> {
         if let Some((bytes, used)) = &mut self.pending {
             match self.master.write(&bytes[*used..]) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),

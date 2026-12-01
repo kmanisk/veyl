@@ -152,6 +152,22 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    /// Dedicated ephemeral worker only. Root is pinned by descriptor; cwd
+    /// was resolved beneath it with openat2 before entering the namespace.
+    pub(super) fn for_cos_command(
+        root: &RootIdentity, handle: &OwnedFd, relative_cwd: &Path,
+        executable: &str, args: &[String],
+    ) -> io::Result<Self> {
+        validate_executable(executable)?;
+        let mut sandbox = Self::new()?;
+        sandbox.mount(root, handle, false)?;
+        sandbox.command.args(["--assert-userns-disabled", "--setenv", "HOME", "/tmp",
+            "--setenv", "TERM", "dumb", "--setenv", "PAGER", "cat", "--setenv", "GIT_PAGER", "cat"])
+            .arg("--chdir").arg(root.path().join(relative_cwd))
+            .arg("--").arg(executable).args(args);
+        Ok(sandbox)
+    }
+
     fn mount(&mut self, root: &RootIdentity, handle: &OwnedFd, read_only: bool) -> io::Result<()> {
         let path = root.path();
         let reserved = [
@@ -165,7 +181,14 @@ impl Sandbox {
             return Err(unsupported());
         }
         no_nested_mount(path)?;
-        self.pass(if read_only {"--ro-bind-fd"} else {"--bind-fd"}, handle)?;
+        self.pass(
+            if read_only {
+                "--ro-bind-fd"
+            } else {
+                "--bind-fd"
+            },
+            handle,
+        )?;
         self.command.arg(path);
         Ok(())
     }
@@ -237,16 +260,23 @@ fn trusted_owner(metadata: &fs::Metadata) -> io::Result<bool> {
 /// Called only by a single-threaded, self-executable launcher. The decoder
 /// receives stdin/stdout, the exact executable, and read-only system libraries.
 /// No host workspace, credentials, /run, home, or host network is mounted.
-pub(crate) fn image_decoder_worker() -> io::Result<()> {
+pub(crate) fn image_decoder_worker(original: bool) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     check_inherited_fds()?;
     let mut sandbox = Sandbox::new()?;
     let executable = File::open("/proc/self/exe")?;
     sandbox.pass("--ro-bind-fd", &executable)?;
     sandbox.command.args([
-        "/veyl-image-decoder", "--new-session", "--assert-userns-disabled",
-        "--remount-ro", "/", "--chdir", "/", "--",
-        "/veyl-image-decoder", "--image-view-decode",
+        "/veyl-image-decoder",
+        "--new-session",
+        "--assert-userns-disabled",
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/",
+        "--",
+        "/veyl-image-decoder",
+        if original {"--image-view-decode-original"} else {"--image-view-decode"},
     ]);
     Err(sandbox.command.exec())
 }
@@ -276,36 +306,59 @@ fn no_nested_mount(root: &Path) -> io::Result<()> {
 /// Check the whole workspace with descriptor-relative traversal. Existing
 /// hardlinks and special files can otherwise bypass the mount boundary.
 /// Outside concurrent same-UID mutations remain outside the threat model.
-pub(super) fn verify_oauth_workspace(root:&OwnedFd)->io::Result<()> {
-    use rustix::fs::{self,Dir,Mode,OFlags,ResolveFlags,FileType};
-    use std::time::{Instant,Duration};
-    fn walk(dir:&OwnedFd,depth:usize,remaining:&mut usize,deadline:Instant)->io::Result<()> {
-        if depth>64{return Err(unsupported());}
+pub(super) fn verify_oauth_workspace(root: &OwnedFd) -> io::Result<()> {
+    use rustix::fs::{self, Dir, FileType, Mode, OFlags, ResolveFlags};
+    use std::time::{Duration, Instant};
+    fn walk(
+        dir: &OwnedFd,
+        depth: usize,
+        remaining: &mut usize,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if depth > 64 {
+            return Err(unsupported());
+        }
         for entry in Dir::read_from(dir)? {
-            let entry=entry?;
-            let name=entry.file_name();
-            if matches!(name.to_bytes(),b"."|b".."){continue;}
-            if *remaining==0 || Instant::now()>=deadline{return Err(unsupported());}
-            *remaining-=1;
-            let fd=fs::openat2(dir,name,OFlags::PATH|OFlags::NOFOLLOW|OFlags::CLOEXEC,
-                Mode::empty(),ResolveFlags::BENEATH|ResolveFlags::NO_XDEV|ResolveFlags::NO_MAGICLINKS)?;
-            let stat=fs::fstat(&fd)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if *remaining == 0 || Instant::now() >= deadline {
+                return Err(unsupported());
+            }
+            *remaining -= 1;
+            let fd = fs::openat2(
+                dir,
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+            )?;
+            let stat = fs::fstat(&fd)?;
             match FileType::from_raw_mode(stat.st_mode) {
-                FileType::RegularFile if stat.st_nlink==1=>{},
-                FileType::Symlink=>{},
-                FileType::Directory=>{
-                    let child=fs::openat2(dir,name,OFlags::RDONLY|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC,
-                        Mode::empty(),ResolveFlags::BENEATH|ResolveFlags::NO_XDEV|ResolveFlags::NO_SYMLINKS)?;
-                    let current=fs::fstat(&child)?;
-                    if (stat.st_dev,stat.st_ino)!=(current.st_dev,current.st_ino){return Err(unsupported());}
-                    walk(&child,depth+1,remaining,deadline)?;
+                FileType::RegularFile if stat.st_nlink == 1 => {}
+                FileType::Symlink => {}
+                FileType::Directory => {
+                    let child = fs::openat2(
+                        dir,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+                    )?;
+                    let current = fs::fstat(&child)?;
+                    if (stat.st_dev, stat.st_ino) != (current.st_dev, current.st_ino) {
+                        return Err(unsupported());
+                    }
+                    walk(&child, depth + 1, remaining, deadline)?;
                 }
-                _=>return Err(unsupported())
+                _ => return Err(unsupported()),
             }
         }
         Ok(())
     }
-    walk(root,0,&mut 16384,Instant::now()+Duration::from_secs(2))
+    walk(root, 0, &mut 16384, Instant::now() + Duration::from_secs(2))
 }
 
 /// Filter x86_64 syscall numbers, including the x32 ABI bit. A private network
@@ -461,10 +514,15 @@ pub(crate) fn upstream_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
     };
     let (scratch, args) = if args.first().is_some_and(|v| v == "--crate-scratch") {
         let path = args.get(1).map(Path::new).ok_or_else(unsupported)?;
-        let relative = path.strip_prefix("/upstream/bundle").map_err(|_| unsupported())?;
-        if bundle.is_none() || relative.as_os_str().is_empty()
-            || relative.components().any(|part| !matches!(part, std::path::Component::Normal(name)
-                if !name.to_string_lossy().starts_with('.')))
+        let relative = path
+            .strip_prefix("/upstream/bundle")
+            .map_err(|_| unsupported())?;
+        if bundle.is_none()
+            || relative.as_os_str().is_empty()
+            || relative.components().any(|part| {
+                !matches!(part, std::path::Component::Normal(name)
+                if !name.to_string_lossy().starts_with('.'))
+            })
         {
             return Err(unsupported());
         }
@@ -521,10 +579,28 @@ pub(crate) fn upstream_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
     if let Some(crate_path) = scratch {
         // The upstream may write comparisons beside its crate. Copy it only
         // inside a bounded private mount and keep the real bundle read-only.
-        sandbox.command.args(["--size", "134217728", "--tmpfs", "/tmp",
-            "--setenv", "CARGO_NET_OFFLINE", "true", "--setenv", "CARGO_BUILD_JOBS", "1",
-            "--setenv", "CARGO_INCREMENTAL", "0", "--", "/usr/bin/sh", "-c",
-            r#"set -e; test -d "$1"; /usr/bin/cp -R -- "$1" /tmp/veyl-crate; shift; exec "$@""#, "veyl-crate"])
+        sandbox
+            .command
+            .args([
+                "--size",
+                "134217728",
+                "--tmpfs",
+                "/tmp",
+                "--setenv",
+                "CARGO_NET_OFFLINE",
+                "true",
+                "--setenv",
+                "CARGO_BUILD_JOBS",
+                "1",
+                "--setenv",
+                "CARGO_INCREMENTAL",
+                "0",
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                r#"set -e; test -d "$1"; /usr/bin/cp -R -- "$1" /tmp/veyl-crate; shift; exec "$@""#,
+                "veyl-crate",
+            ])
             .arg(crate_path);
     } else {
         sandbox.command.arg("--");
@@ -591,6 +667,68 @@ pub(crate) struct GitToolRequest {
     pub readonly: bool,
     pub network: bool,
     pub native: bool,
+    #[serde(default)]
+    pub isolated_index: bool,
+}
+
+// Copy only a bounded, singly linked index through a pinned descriptor. The
+// sandbox receives the copy, never a writable reference to the actual index.
+fn checkpoint_index(repo: &OwnedFd) -> io::Result<Option<File>> {
+    use mcp_gateway::security::linux_fs::{open_beneath_dir, reopen_regular};
+    use rustix::fs::{self as at, FileType, Mode, OFlags, ResolveFlags};
+    use std::io::Read;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let git = open_beneath_dir(repo, Path::new(".git"))?;
+    let handle = match at::openat2(
+        &git,
+        "index",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(handle) => handle,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let before = at::fstat(&handle)?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
+        || before.st_nlink != 1
+        || before.st_uid != rustix::process::geteuid().as_raw()
+        || before.st_mode & 0o7022 != 0
+        || before.st_size < 0
+        || before.st_size as u64 > LIMIT
+    {
+        return Err(unsupported());
+    }
+    let source = File::from(reopen_regular(handle, OFlags::RDONLY | OFlags::NONBLOCK)?);
+    let mut copy = File::from(memfd_create("veyl-checkpoint-index", MemfdFlags::CLOEXEC)?);
+    let mut bounded = (&source).take(LIMIT + 1);
+    let copied = io::copy(&mut bounded, &mut copy)?;
+    let after = at::fstat(&source)?;
+    let named = at::statat(&git, "index", at::AtFlags::SYMLINK_NOFOLLOW)?;
+    let stamp = |s: &at::Stat| {
+        (
+            s.st_dev,
+            s.st_ino,
+            s.st_mode,
+            s.st_nlink,
+            s.st_uid,
+            s.st_gid,
+            s.st_size,
+            s.st_mtime,
+            s.st_mtime_nsec,
+            s.st_ctime,
+            s.st_ctime_nsec,
+        )
+    };
+    if copied != before.st_size as u64
+        || stamp(&before) != stamp(&after)
+        || stamp(&after) != stamp(&named)
+    {
+        return Err(unsupported());
+    }
+    copy.rewind()?;
+    Ok(Some(copy))
 }
 
 pub(crate) fn git_tool_worker() -> io::Result<()> {
@@ -608,6 +746,14 @@ pub(crate) fn git_tool_worker() -> io::Result<()> {
         || request.argv.len() > 128
         || request.argv.iter().any(|arg| arg.contains('\0'))
         || !request.repo.is_absolute()
+        || request.isolated_index
+            && (!request.readonly
+                || request.native
+                || request.network
+                || !matches!(
+                    request.argv.first().map(String::as_str),
+                    Some("ls-files" | "check-ignore")
+                ))
     {
         return Err(unsupported());
     }
@@ -665,6 +811,16 @@ pub(crate) fn git_tool_worker() -> io::Result<()> {
             &dir,
         )?;
         sandbox.command.arg("/repo");
+        if request.isolated_index {
+            const INDEX: &str = "/tmp/veyl-checkpoint-index";
+            if let Some(index) = checkpoint_index(&dir)? {
+                sandbox.pass("--ro-bind-data", &index)?;
+                sandbox.command.arg(INDEX);
+            }
+            // A missing real index is represented by a missing private index,
+            // so untracked-only repositories still work without creating one.
+            sandbox.command.args(["--setenv", "GIT_INDEX_FILE", INDEX]);
+        }
         if request.repo.join(".git/hooks").is_dir() {
             sandbox.command.args(["--tmpfs", "/repo/.git/hooks"]);
         }

@@ -79,7 +79,7 @@ impl MutationRoot {
         })
     }
 
-    fn is_protected(&self, metadata: &Stat) -> bool {
+    pub(super) fn is_protected(&self, metadata: &Stat) -> bool {
         self.protected
             .as_ref()
             .is_some_and(|entries| entries.contains(&directory_identity(metadata)))

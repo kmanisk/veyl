@@ -725,6 +725,8 @@ fn decode_component(raw: &str) -> Option<String> {
     let decoded = String::from_utf8(out).ok()?;
     (!decoded.chars().any(char::is_control)).then_some(decoded)
 }
+pub fn parse_oauth_form(raw: &[u8]) -> Option<BTreeMap<String, String>> { form(raw) }
+
 fn form(raw: &[u8]) -> Option<Fields> {
     if raw.len() > BODY_LIMIT {
         return None;
@@ -747,6 +749,8 @@ fn field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
 fn allowed(fields: &Fields, names: &[&str]) -> bool {
     fields.keys().all(|key| names.contains(&key.as_str()))
 }
+pub fn encode_oauth_component(value: &str) -> String { encode(value) }
+
 fn encode(value: &str) -> String {
     use std::fmt::Write;
     let mut result = String::new();

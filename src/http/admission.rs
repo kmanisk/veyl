@@ -68,6 +68,8 @@ pub struct Client {
     #[cfg(target_os = "linux")]
     pub automatic_project_checkpoints: bool,
     #[cfg(target_os = "linux")]
+    pub(super) provider_turn_keys: Vec<mcp_gateway::core::provider_turn::TrustedProvider>,
+    #[cfg(target_os = "linux")]
     pub oauth_timeshift_retention: Option<usize>,
     #[cfg(target_os = "linux")]
     pub job_extra_roots: Vec<JobRoot>,
@@ -152,7 +154,8 @@ impl Client {
             job_output_limit_bytes: self.job_output_limit_bytes,
             job_retention_count: self.job_retention_count,
             timeshift_retention_count: self.timeshift_retention_count,
-            automatic_project_checkpoints: false,
+            automatic_project_checkpoints: self.automatic_project_checkpoints,
+            provider_turn_keys: self.provider_turn_keys.clone(),
             oauth_timeshift_retention: None,
             job_extra_roots: Vec::new(),
             job_root,
@@ -272,6 +275,7 @@ impl Client {
             job_retention_count: Some(32),
             timeshift_retention_count: 64,
             automatic_project_checkpoints: false,
+            provider_turn_keys: Vec::new(),
             oauth_timeshift_retention: yolo.then_some(approved_timeshift).flatten(),
             job_extra_roots: Vec::new(),
             job_root,
@@ -808,6 +812,8 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
                 .unwrap_or(65_536) as usize,
             #[cfg(target_os = "linux")]
             automatic_project_checkpoints: entry["automatic_project_checkpoints"] == true,
+            #[cfg(target_os = "linux")]
+            provider_turn_keys: super::provider_turn::parse_keys(entry.get("provider_turn_keys"))?,
             #[cfg(target_os = "linux")]
             timeshift_retention_count: entry
                 .get("timeshift_retention_count")

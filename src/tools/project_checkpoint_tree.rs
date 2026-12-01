@@ -35,6 +35,7 @@ pub(super) fn git(
         readonly: true,
         network: false,
         native: false,
+        isolated_index: true,
     };
     let input = serde_json::to_vec(&spec).map_err(|_| INVALID)?;
     let exe = std::env::current_exe().map_err(denied)?;
@@ -173,6 +174,8 @@ pub(super) fn capture(
                 &mut offset,
                 scratch,
             )?);
+            #[cfg(feature = "test-hooks")]
+            if request.starts_with("auto:") { super::crash_auto_at("mid_capture"); }
         }
         // Detect changing inventory before revalidating every captured inode.
         if inventory(root, allowed, deadline)? != original {

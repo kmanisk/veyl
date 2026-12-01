@@ -390,6 +390,16 @@ impl PolicyFile {
         self.write_named(self.path.file_name().ok_or_else(invalid)?, bytes)
     }
 
+    /// Outbound OAuth secrets remain separate from policy and its generation.
+    /// Caller holds the exclusive policy lock and has verified the old value.
+    pub(crate) fn replace_upstream_oauth(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        let raw = name.as_encoded_bytes();
+        if !raw.starts_with(b".mcp-upstream-") || raw.contains(&b'/') || raw.len() > 160 || bytes.len() > 65_536 {
+            return Err(invalid());
+        }
+        self.write_named(name, bytes)
+    }
+
     fn write_named(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let temporary = format!(".mcp-policy-{}", revision()?);
         let mut file = File::from(fs::openat(&self.directory, &temporary, CREATE, PRIVATE)?);
@@ -605,6 +615,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "job_retention_count",
         "timeshift_retention_count",
         "automatic_project_checkpoints",
+        "provider_turn_keys",
     ];
     let allowed = |value: &Value, fields: &[&str]| {
         value
@@ -641,6 +652,12 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
     }
     let entries = document["clients"].as_array().ok_or("Invalid clients")?;
     for entry in entries {
+        if entry.get("provider_turn_keys").is_some() {
+            if version != Some(4) || entry["automatic_project_checkpoints"] != true {
+                return Err("provider_turn_keys requires schema 4 automatic project checkpoints".into());
+            }
+            super::provider_turn::parse_keys(entry.get("provider_turn_keys"))?;
+        }
         if entry.get("automatic_project_checkpoints").is_some_and(|v| version != Some(4) || !v.is_boolean()) {
             return Err("automatic_project_checkpoints requires policy_version 4 and a boolean".into());
         }

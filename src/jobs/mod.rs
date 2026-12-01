@@ -3,6 +3,8 @@
 mod api;
 pub(crate) mod broad;
 mod config;
+mod cos_worker;
+pub(crate) mod cos_exec;
 mod launch;
 mod logs;
 mod process;
@@ -34,6 +36,8 @@ pub(crate) use scoped::{ScopedOperation, scoped_root_safe, release_review_pin};
 pub(crate) use api::verify_review_receipt;
 pub(crate) use resources::verify as verify_scope;
 pub(crate) use runner::run_worker;
+pub(crate) use cos_worker::worker as cos_command_worker;
+pub(crate) use cos_worker::{lifetime_path as cos_lifetime_path, restart_barrier as cos_restart_barrier};
 pub(crate) use sandbox::{
     GitToolRequest, git_tool_worker, git_worker,
     image_decoder_worker,
@@ -138,6 +142,9 @@ impl Jobs {
             .is_ok_and(|sink| sink.check_binding().is_ok())
     }
     pub(crate) fn oauth_launch_available(&self)->bool {
+        self.scopes.is_some() && self.available()
+    }
+    pub(crate) fn cos_launch_available(&self) -> bool {
         self.scopes.is_some() && self.available()
     }
 }

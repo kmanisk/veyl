@@ -120,6 +120,40 @@ impl Http {
         })
     }
 
+    /// One bounded TLS OAuth token exchange. No redirects, inherited MCP
+    /// credentials or diagnostic response bodies.
+    pub(super) fn exchange_token(&self, form: String, deadline: Instant) -> io::Result<Value> {
+        let (tls, host) = self.tls.as_ref().ok_or_else(invalid)?;
+        if self.authorization.is_some() || form.len() > 16_384 { return Err(invalid()); }
+        let request = Request::builder()
+            .method(Method::POST).uri(self.uri.path())
+            .header(header::HOST, self.uri.authority().ok_or_else(invalid)?.as_str())
+            .header(header::CONNECTION, "close")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json")
+            .body(Full::new(Bytes::from(form))).map_err(io::Error::other)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
+                let stream = TcpStream::connect(self.route).await?;
+                let (mut sender, connection) = connect(tls.connect(host.clone(), stream).await?).await?;
+                let _connection = AbortOnDrop(connection.abort_handle());
+                let mut response = sender.send_request(request).await.map_err(io::Error::other)?;
+                if response.status() != StatusCode::OK || response.headers().get(header::CONTENT_TYPE)
+                    .and_then(|v|v.to_str().ok()).and_then(|s|s.split(';').next()) != Some("application/json") {
+                    return Err(invalid());
+                }
+                let mut data = Vec::new();
+                while let Some(frame) = response.body_mut().frame().await {
+                    if let Ok(chunk) = frame.map_err(io::Error::other)?.into_data() {
+                        if data.len().saturating_add(chunk.len()) > MAX_FRAME { return Err(invalid()); }
+                        data.extend_from_slice(&chunk);
+                    }
+                }
+                crate::http::operator::parse_unique_json(&data).map_err(|_|invalid())
+            }).await.map_err(|_|io::Error::from(io::ErrorKind::TimedOut))?
+        })
+    }
+
     pub fn negotiate(&mut self, version: &'static str) {
         self.version = Some(version);
     }

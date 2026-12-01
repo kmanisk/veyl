@@ -20,6 +20,8 @@ pub(crate) mod scope;
 mod trace;
 #[cfg(target_os = "linux")]
 mod upstream_requests;
+#[cfg(target_os = "linux")]
+mod provider_turn;
 
 #[cfg(target_os = "linux")]
 pub(crate) use oauth::compute_unified_binding;
@@ -287,7 +289,9 @@ struct State {
     policy: operator::PolicyCache,
     #[cfg(target_os = "linux")]
     oauth: Option<oauth::Native>,
-    mutations: MutationAudit,
+    mutations: Arc<MutationAudit>,
+    #[cfg(target_os = "linux")]
+    cos_commands: crate::jobs::cos_exec::Sessions,
     #[cfg(target_os = "linux")]
     jobs: Option<Jobs>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -782,6 +786,7 @@ fn run_loop(
     #[cfg(target_os = "linux")]
     if !diagnostic_only {
         operator::verify_approvals(&config)?;
+        crate::jobs::cos_restart_barrier(&path).map_err(|_| "Prior ephemeral command teardown not verified")?;
         mutations.recover(&config.clients, config.workspace.as_deref())?;
     }
     #[cfg(target_os = "linux")]
@@ -868,7 +873,9 @@ fn run_loop(
             policy,
             #[cfg(target_os = "linux")]
             oauth,
-            mutations,
+            mutations: Arc::new(mutations),
+            #[cfg(target_os = "linux")]
+            cos_commands: crate::jobs::cos_exec::Sessions::default(),
             #[cfg(target_os = "linux")]
             jobs,
             sessions: Mutex::new(HashMap::new()),
@@ -1312,6 +1319,10 @@ fn run_loop(
         }
         drop(listener);
         let _ = shutdown.send(true);
+        #[cfg(target_os = "linux")]
+        if !state.cos_commands.shutdown() {
+            return Err("Ephemeral command teardown uncertain".into());
+        }
         tokio::time::timeout(Duration::from_secs(7), async {
             while connections.join_next().await.is_some() {}
         })
@@ -1752,6 +1763,8 @@ async fn serve_admitted(
     if request.headers().contains_key("Mcp-Session-Id") && session_header.is_none() {
         return simple(StatusCode::BAD_REQUEST, "Invalid MCP session header");
     }
+    #[cfg(target_os = "linux")]
+    let mut evidence = provider_turn::Evidence::parse(request.headers());
     let body = match tokio::time::timeout(HTTP_TIMEOUT, bounded_body(request.into_body(), MAX_BODY))
         .await
     {
@@ -1761,6 +1774,8 @@ async fn serve_admitted(
         }
         _ => return simple(StatusCode::BAD_REQUEST, "Invalid request body"),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(evidence) = &mut evidence { evidence.bind_body(&body); }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(value @ Value::Object(_)) => value,
         _ => return simple(StatusCode::BAD_REQUEST, "Malformed JSON-RPC request"),
@@ -1800,8 +1815,19 @@ async fn serve_admitted(
         if sessions.contains_key(&id) {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Session unavailable");
         }
+        #[cfg(target_os = "linux")]
+        let binding = if client.automatic_project_checkpoints && !client.provider_turn_keys.is_empty() {
+            provider_turn::binding(client, &settings, &session_scope, &id)
+        } else { None };
         sessions.insert(id.clone(), Session::new(client.id.clone(), session_scope, protocol));
-        return json_response(StatusCode::OK, reply, Some(&id));
+        #[allow(unused_mut)]
+        let mut response = json_response(StatusCode::OK, reply, Some(&id));
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = binding
+            && let Ok(value) = HeaderValue::from_str(&provider_turn::challenge(&binding)) {
+            response.headers_mut().insert(provider_turn::BINDING_HEADER, value);
+        }
+        return response;
     }
 
     let Some(session_id) = session_header else {
@@ -1826,6 +1852,14 @@ async fn serve_admitted(
         && payload["jsonrpc"] == "2.0"
     {
         state.upstream_requests.cancel(&session_id, &payload["params"]["requestId"]);
+        if let Some(request) = upstream_requests::request_key(&payload["params"]["requestId"]) {
+            let state = Arc::clone(&state);
+            let client_id = client.id.clone();
+            let transport = session_id.clone();
+            drop(sessions);
+            let _ = tokio::task::spawn_blocking(move ||
+                state.cos_commands.cancel(&client_id,&transport,Some(&request))).await;
+        }
         return simple(StatusCode::ACCEPTED, "");
     }
 
@@ -1840,6 +1874,11 @@ async fn serve_admitted(
 
     #[cfg(target_os = "linux")]
     if matches!(method, Some("tools/list" | "tools/call")) {
+        if payload["params"]["name"].as_str().is_some_and(|name|
+            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin")
+            || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
+            extend.fetch_max(35,std::sync::atomic::Ordering::Relaxed);
+        }
         // Tool requests leave protocol phase unchanged. Release session state
         // before waiting on storage, a short command, or crash instrumentation.
         let mut protocol = session.protocol.clone();
@@ -1849,12 +1888,18 @@ async fn serve_admitted(
         let Ok(worker) = state.tool_workers.clone().try_acquire_owned() else {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Tool workers busy");
         };
-        let request = if method == Some("tools/call")
-            && client.actions.contains(&Action::CallUpstream)
+        let cos_request = payload["params"]["name"].as_str().is_some_and(|name|
+            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin")
+                || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)
+                    && (payload["params"]["arguments"].get("cmd").is_some()
+                        || payload["params"]["arguments"].get("cmds").is_some()
+                        || !client.tools.contains(&Tool::ExecCommand)));
+        let request = if method == Some("tools/call") && (cos_request
+            || client.actions.contains(&Action::CallUpstream)
             && !client.upstreams.servers.is_empty()
             && payload["params"]["name"].as_str().is_some_and(|name| {
                 matches!(Tool::parse(name), None | Some(Tool::UpstreamsCall))
-            }) {
+            })) {
             match upstream_requests::request_key(&payload["id"])
                 .map(|id| state.upstream_requests.start(&session_id, id))
                 .transpose()
@@ -1932,14 +1977,20 @@ async fn serve_admitted(
             {
                 return simple(StatusCode::SERVICE_UNAVAILABLE, "Audit unavailable");
             }
+            let verified = if worker_client.automatic_project_checkpoints {
+                provider_turn::binding(&worker_client,&current,&session_scope,&session_id)
+                    .and_then(|binding| evidence.as_ref()?.verify(binding,&worker_client,now))
+            } else { None };
             dispatch_tools(
                 &mut protocol,
                 payload,
                 &state,
                 &worker_client,
                 &current,
-                (trace_key, worker_identity.as_ref(), Some(session_id.as_str())),
+                (trace_key, worker_identity.as_ref()),
                 upstream_cancellation.as_deref(),
+                verified.as_ref(),
+                &session_id,
             )
         })
         .await
@@ -1958,31 +2009,46 @@ async fn serve_admitted(
         client,
         &settings,
         #[cfg(target_os = "linux")]
-        (None,None,None),
+        (None,None),
         #[cfg(target_os = "linux")]
         None,
+        #[cfg(target_os = "linux")]
+        None,
+        #[cfg(target_os = "linux")]
+        &session_id,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tools(
     protocol: &mut Protocol,
     payload: Value,
     state: &State,
     client: &Client,
     settings: &Configuration,
-    #[cfg(target_os = "linux")] (trace_key, oauth_identity, checkpoint_session): (
+    #[cfg(target_os = "linux")] (trace_key, oauth_identity): (
         Option<(String, Instant)>,
         Option<&mcp_gateway::http_common::oauth_http::Identity>,
-        Option<&str>,
     ),
     #[cfg(target_os = "linux")] upstream_cancellation: Option<&crate::upstream::Cancellation>,
+    #[cfg(target_os = "linux")] verified_turn: Option<&mcp_gateway::core::provider_turn::VerifiedTurn>,
+    #[cfg(target_os = "linux")] transport: &str,
 ) -> Reply {
+    #[cfg(target_os = "linux")]
+    let command_request = upstream_requests::request_key(&payload["id"]).filter(|id| id.len() <= 256);
     #[cfg(target_os = "linux")]
     let oauth_owner = oauth_identity.map(oauth::job_owner);
     #[cfg(target_os = "linux")]
     let oauth_owner = oauth_owner.as_deref();
     #[cfg(target_os = "linux")]
     let trace = trace_key.filter(|(id, _)| {
+        // A continuation brief and its signed cursors are not diagnostic data.
+        if client.automatic_project_checkpoints && payload["params"]["name"] == "project_checkpoint"
+            || payload["params"]["name"].as_str().is_some_and(|n|
+                matches!(n,"cos_exec_command"|"cos_write_stdin"|"write_stdin") || Tool::parse(n).is_some_and(Tool::is_cos_session)
+                || n=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
+            return false;
+        }
         state.admin.as_ref().is_some_and(|admin| {
             admin
                 .trace
@@ -1992,17 +2058,6 @@ fn dispatch_tools(
     });
     #[cfg(not(target_os = "linux"))]
     let _ = settings;
-    // MCP request IDs are the fallback fence, not authenticated provider turns.
-    #[cfg(target_os = "linux")]
-    let auto_key = if client.automatic_project_checkpoints && oauth_identity.is_none() {
-        checkpoint_session.and_then(|session| {
-            use sha2::{Digest, Sha256};
-            let request = upstream_requests::request_key(&payload["id"])?;
-            if request.len() > 1024 { return None; }
-            let binding = serde_json::to_vec(&(session, &client.id, request)).ok()?;
-            Some(format!("auto:{:x}", Sha256::digest(binding)))
-        })
-    } else { None };
     let response = protocol.dispatch_with_tools(
         payload,
         || {
@@ -2037,6 +2092,10 @@ fn dispatch_tools(
                     .oauth
                     .as_ref()
                     .is_some_and(|o| o.yolo_timeshift_retention_count.is_some());
+            let legacy_patch = permit_tool(Tool::ApplyPatch,client,state,settings,audited,now,oauth_identity.is_some()).is_ok();
+            let cos_patch = permit_tool(Tool::CosApplyPatch,client,state,settings,audited,now,oauth_identity.is_some()).is_ok();
+            let legacy_exec = permit_tool(Tool::ExecCommand,client,state,settings,audited,now,oauth_identity.is_some()).is_ok();
+            let cos_exec = permit_tool(Tool::CosExecCommand,client,state,settings,audited,now,oauth_identity.is_some()).is_ok();
             let mut tools: Vec<_> = Tool::ALL
                 .into_iter()
                 .filter(|tool| if stable {
@@ -2047,8 +2106,26 @@ fn dispatch_tools(
                 } else {
                     permit_tool(*tool, client, state, settings, audited, now, oauth_identity.is_some()).is_ok()
                 })
+                .filter(|tool| *tool!=Tool::CosApplyPatch || !legacy_patch)
+                .filter(|tool| *tool!=Tool::CosExecCommand || !legacy_exec)
                 .map(|tool| {
                     let mut schema = tool.schema();
+                    if tool==Tool::CosApplyPatch {
+                        schema["name"]="apply_patch".into();
+                    }
+                    if tool==Tool::CosExecCommand { schema["name"]="exec_command".into(); }
+                    if tool==Tool::CosWriteStdin { schema["name"]="write_stdin".into(); }
+                    if tool==Tool::ExecCommand && cos_exec {
+                        schema["inputSchema"]=serde_json::json!({"type":"object","oneOf":[schema["inputSchema"].clone(),Tool::CosExecCommand.schema()["inputSchema"].clone()]});
+                    }
+                    if tool==Tool::ApplyPatch && cos_patch {
+                        schema["description"]="Apply an exact digest-guarded replacement or a bounded CoS multi-file patch.".into();
+                        schema["inputSchema"]=serde_json::json!({"type":"object","oneOf":[schema["inputSchema"].clone(),Tool::CosApplyPatch.schema()["inputSchema"].clone()]});
+                    }
+                    #[cfg(target_os = "linux")]
+                    if tool == Tool::ProjectCheckpoint && client.automatic_project_checkpoints && provider_turn::supported(tool, client) {
+                        provider_turn::session_schema(&mut schema);
+                    }
                     #[cfg(target_os = "linux")]
                     if oauth_owner.is_some() && tool==Tool::JobWait {
                         schema["inputSchema"]["properties"]["timeout_seconds"]=serde_json::json!({"type":"integer","minimum":0,"maximum":2});
@@ -2144,7 +2221,7 @@ fn dispatch_tools(
                 if record(AuditPhase::Intent) {
                     let found = settings
                         .upstreams
-                        .discover(state.policy.path(), &client.upstreams);
+                        .discover(state.policy.path(), &client.upstreams, oauth_identity.is_none().then(|| crate::upstream::OAuthPrincipal { id: &client.id, digest: client.credential_digest() }));
                     if record(AuditPhase::Success) {
                         tools.extend(found);
                     }
@@ -2153,12 +2230,44 @@ fn dispatch_tools(
             tools
         },
         |_, name, args| {
-          let call_one = |name: &str, args: Option<&Value>| -> Option<Value> {
-            let tool = Tool::parse(name);
+          let call_one = |name: &str, args: Option<&Value>, observe: bool| -> Option<Value> {
+            let tool = if name=="apply_patch" && client.tools.contains(&Tool::CosApplyPatch)
+                && (args.is_some_and(|a|a.get("patch").is_some()) || !client.tools.contains(&Tool::ApplyPatch)) {
+                Some(Tool::CosApplyPatch)
+            } else if name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)
+                && (args.is_some_and(|a|a.get("cmd").is_some() || a.get("cmds").is_some()) || !client.tools.contains(&Tool::ExecCommand)) {
+                Some(Tool::CosExecCommand)
+            } else {Tool::parse(name)};
+            // Fenced tools take a separate synchronous, workspace-scoped path.
+            // Missing evidence or unsupported mutations never fall through to
+            // native, detached job, extension or upstream dispatch.
+            #[cfg(target_os = "linux")]
+            if client.automatic_project_checkpoints
+                && !tool.is_some_and(allowed_without_provider_turn)
+            {
+                let Some((verified, tool)) = verified_turn.zip(tool) else {
+                    return Some(tool_text(true, PROVIDER_TURN_UNVERIFIED));
+                };
+                return Some(provider_turn::dispatch(state,settings,client,verified,tool,args,unix_seconds(),oauth_identity.is_some(),transport,command_request.as_deref(),upstream_cancellation));
+            }
             let now = unix_seconds();
             let audited = audit("policy.checked");
             let is_oauth = oauth_identity.is_some();
             let permits = |tool| permit_tool(tool, client, state, settings, audited, now, is_oauth);
+            #[cfg(target_os = "linux")]
+            let signed_read = if observe && client.automatic_project_checkpoints
+                && (client.tools.contains(&Tool::CosExecCommand) || client.tools.iter().any(|tool| tool.is_cos_session()))
+                && let Some((verified, tool)) = verified_turn.zip(tool)
+                && allowed_without_provider_turn(tool) && permits(tool).is_ok()
+            {
+                match provider_turn::observe_signed_read(state,settings,client,verified,transport,args) {
+                    Ok(lease) => lease,
+                    Err(denied) => return Some(denied),
+                }
+            } else { None };
+            #[cfg(not(target_os = "linux"))]
+            let _ = observe;
+            let result = (|| {
             let stable = oauth_identity.is_some_and(|id| id.persistent)
                 && state.oauth.as_ref().is_some_and(|o| o.unified);
             if stable && tool == Some(Tool::SystemInfo) {
@@ -2249,6 +2358,7 @@ fn dispatch_tools(
                         .call(
                             state.policy.path(),
                             &client.upstreams,
+                            oauth_identity.is_none().then(|| crate::upstream::OAuthPrincipal { id: &client.id, digest: client.credential_digest() }),
                             name,
                             args,
                             upstream_cancellation,
@@ -2291,6 +2401,45 @@ fn dispatch_tools(
                 return tool.map(|_| tool_text(true, reason));
             }
             let tool = tool?;
+            #[cfg(target_os = "linux")]
+            if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
+                return Some(cos_command(state,settings,client,tool,args,
+                    crate::jobs::cos_exec::Owner{client:client.id.clone(),transport:transport.to_owned(),
+                        turn:None,fence_owner:None,revision:settings.digest},
+                    command_request.as_deref(),None,upstream_cancellation));
+            }
+            #[cfg(target_os = "linux")]
+            if tool==Tool::CosApplyPatch {
+                let Some(root)=client.mutation_root.as_ref().and_then(|r|r.strict_alias_scope().ok()) else {
+                    return Some(tool_text(true,"Patch workspace unavailable"));
+                };
+                let allowed=|relative:&str| {
+                    let path=root.path().join(relative);
+                    !crate::protected_paths::denies_host_path(&path,state.policy.path(),settings,false)
+                        && !settings.oauth.as_ref().is_some_and(|o|path.starts_with(&o.state_dir))
+                };
+                return Some(state.mutations.cos_patch(args,&root,&client.id,now,
+                    crate::tools::cos_patch::Permissions{
+                        read:permits(Tool::ReadFile).is_ok(),edit:permits(Tool::EditFile).is_ok(),write:permits(Tool::WriteFile).is_ok()
+                    },&allowed,None));
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(tool, Tool::CosRead | Tool::CosFind) {
+                let record = |phase| state.mutations.record_runtime_mode(&client.id,name,"standard",phase);
+                if !record(AuditPhase::Intent) {
+                    return Some(tool_text(true,"Audit intent unavailable"));
+                }
+                let result = crate::tools::cos_read::call(tool,args,client.mutation_root.as_ref(),
+                    crate::tools::cos_read::Permissions {
+                        read: permits(Tool::ReadFile).is_ok(),
+                        browse: permits(Tool::ListDirectory).is_ok(),
+                        metadata: permits(Tool::FileInfo).is_ok(),
+                        image: permits(Tool::ViewImage).is_ok(),
+                    }, |path| !crate::protected_paths::denies_host_path(path,state.policy.path(),settings,true)
+                        && !settings.oauth.as_ref().is_some_and(|o| path.starts_with(&o.state_dir)));
+                let phase = if result["isError"] == true { AuditPhase::Failure } else { AuditPhase::Success };
+                return Some(if record(phase) { result } else { tool_text(true,"Audit outcome unavailable") });
+            }
             #[cfg(target_os = "linux")]
             if tool == Tool::ProjectCheckpoint {
                 let action = args.and_then(|a| a.get("action")).and_then(Value::as_str);
@@ -2628,26 +2777,21 @@ fn dispatch_tools(
                     };
                     &strict
                 } else {root};
-                let allowed = |relative: &str| {
-                    let path = root.path().join(relative);
-                    !crate::protected_paths::denies_host_path(&path, state.policy.path(), settings, false)
-                        && !settings.oauth.as_ref().is_some_and(|o| path.starts_with(&o.state_dir))
-                };
-                let automatic = auto_key.as_deref().filter(|_| {
-                    matches!(tool, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile)
-                        && permits(Tool::ProjectCheckpoint).is_ok()
-                        && permits(Tool::ReadFile).is_ok()
-                }).map(|key| crate::tools::mutation::AutoCheckpoint { key, allowed: &allowed });
-                return Some(state.mutations.call_with_auto(
+                return Some(state.mutations.call(
                     tool,
                     args,
                     root,
                     &client.id,
                     now,
-                    (client.mode, timeshift_limit(client, settings), automatic),
+                    (client.mode, timeshift_limit(client, settings)),
                 ));
             }
             Some(tool_text(true, "Mutation unavailable"))
+            })();
+            #[cfg(target_os = "linux")]
+            return provider_turn::finish_read(signed_read,result);
+            #[cfg(not(target_os = "linux"))]
+            result
           };
           #[cfg(target_os = "linux")]
           if name == Tool::BatchRead.name() {
@@ -2662,11 +2806,20 @@ fn dispatch_tools(
               if !record(AuditPhase::Intent) {
                   return Some(tool_text(true, "Batch audit unavailable"));
               }
-              let result = batch::execute(args, |child, child_args| call_one(child, Some(child_args)));
+              let signed_read = if client.automatic_project_checkpoints
+                  && (client.tools.contains(&Tool::CosExecCommand) || client.tools.iter().any(|tool| tool.is_cos_session()))
+                  && let Some(verified) = verified_turn
+              {
+                  match provider_turn::observe_signed_read(state,settings,client,verified,transport,args) {
+                      Ok(lease) => lease,
+                      Err(denied) => { let _=record(AuditPhase::Failure); return Some(denied); }
+                  }
+              } else { None };
+              let result = batch::execute(args, |child, child_args| call_one(child, Some(child_args), false));
               let phase = if result["isError"] == true { AuditPhase::Failure } else { AuditPhase::Success };
-              return Some(if record(phase) { result } else { tool_text(true, "Batch audit outcome unavailable") });
+              return provider_turn::finish_read(signed_read,Some(if record(phase) { result } else { tool_text(true, "Batch audit outcome unavailable") }));
           }
-          call_one(name, args)
+          call_one(name, args, true)
         },
     );
 
@@ -2947,6 +3100,64 @@ fn client_file_tool(
     ))
 }
 
+// Deliberate deny-by-default allowlist. New tools must not become implicit
+// mutation bypasses merely because their Action is classified as read-only.
+#[cfg(target_os = "linux")]
+const PROVIDER_TURN_UNVERIFIED: &str =
+    r#"{"code":"PROVIDER_TURN_UNVERIFIED","message":"Trusted provider-turn evidence unavailable; operation denied"}"#;
+
+#[cfg(target_os = "linux")]
+type CommandFence<'a> = (&'a crate::tools::MutationRoot, &'a str, &'a str, &'a dyn Fn(&str)->bool, u64);
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn cos_command(state:&State,settings:&Configuration,client:&Client,tool:Tool,args:Option<&Value>,
+    owner:crate::jobs::cos_exec::Owner, request:Option<&str>, fence:Option<CommandFence<'_>>,
+    cancellation:Option<&crate::upstream::Cancellation>) -> Value {
+    use crate::jobs::cos_exec::{self,Input,Prepared};
+    let result = (|| {
+        let request = request.ok_or("INVALID_ARGUMENTS")?;
+        // Fenced dispatch already holds the same admission gate through
+        // durable turn publication and capture.
+        let _guard = if fence.is_none() { Some(state.cos_commands.admission()?) } else { None };
+        if tool == Tool::CosWriteStdin {
+            return state.cos_commands.poll(&owner,Input::parse(args)?,request,cancellation);
+        }
+        if cancellation.is_some_and(|c|c.check().is_err()) {return Err("EXEC_CANCELLED");}
+        let jobs=state.jobs.as_ref().ok_or("EXEC_UNAVAILABLE")?;
+        let root=client.job_root.as_ref().ok_or("PATH_DENIED")?;
+        let expires=fence.as_ref().map_or(client.expires_at,|f|f.4.min(client.expires_at));
+        let prepared=Prepared::parse(args,root,client.job_runtime_limit_seconds,
+            client.job_cpu_percent_limit,client.job_memory_bytes_limit,client.job_output_limit_bytes,expires)?;
+        if let Some((mutation_root,checkpoint_owner,checkpoint_request,allowed,_))=fence
+            && !state.mutations.capture_command_turn(mutation_root,&client.id,unix_seconds(),
+                (checkpoint_owner,checkpoint_request,allowed)) {
+            return Err("PROVIDER_CAPTURE_FAILED");
+        }
+        state.cos_commands.start(jobs,prepared,owner,request,state.policy.path(),&state.mutations,cancellation)
+    })();
+    let _ = settings;
+    result.unwrap_or_else(cos_exec::error)
+}
+
+fn allowed_without_provider_turn(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::ReadFile | Tool::ViewImage | Tool::SearchFiles | Tool::CosRead | Tool::CosFind
+            | Tool::GitInspect | Tool::GitStatus | Tool::GitDiff | Tool::GitLog
+            | Tool::SystemInfo | Tool::SystemInspect | Tool::ProjectContext
+            | Tool::SystemContext | Tool::LoadPathRules | Tool::ChezmoiInspect
+            | Tool::ProjectSkillsList | Tool::ProjectSkillLoad | Tool::ServiceStatus
+            | Tool::JobStatus | Tool::JobLogs | Tool::ListJobs | Tool::JobWait
+            | Tool::SkillsList | Tool::SkillsRead | Tool::SkillsValidate
+            | Tool::ExtensionsList | Tool::ExtensionsInfo | Tool::ExtensionsSearch
+            | Tool::McpList | Tool::McpInfo | Tool::McpStatus | Tool::UpstreamsList
+            | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo
+            | Tool::ShellStatus | Tool::GoalGet | Tool::GoalList | Tool::BatchRead
+            | Tool::CancelJob | Tool::JobCancel
+    )
+}
+
 fn permit_tool(
     tool: Tool,
     client: &Client,
@@ -2956,6 +3167,16 @@ fn permit_tool(
     now: u64,
     is_oauth: bool,
 ) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    if client.automatic_project_checkpoints && !allowed_without_provider_turn(tool)
+        && !provider_turn::supported(tool,client) {
+        return Err(PROVIDER_TURN_UNVERIFIED);
+    }
+    permit_tool_grant(tool,client,state,settings,audited,now,is_oauth)
+}
+
+fn permit_tool_grant(tool: Tool, client: &Client, state: &State, settings: &Configuration,
+    audited: bool, now: u64, is_oauth: bool) -> Result<(), &'static str> {
     const DENIED: &str = "Not authorized or capability unavailable";
     if !client.tools.contains(&tool) || !authorized(client, tool.action(), state, audited, now) {
         return Err(DENIED);
@@ -2969,6 +3190,14 @@ fn permit_tool(
         return Err(DENIED);
     }
     if tool == Tool::ShellReset && !authorized(client, Action::CancelJob, state, audited, now) {
+        return Err(DENIED);
+    }
+    if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin)
+        && (!client.tools.contains(&Tool::ReadFile) || !client.tools.contains(&Tool::WriteFile)
+            || !authorized(client,Action::ReadFile,state,audited,now)
+            || !authorized(client,Action::WriteFile,state,audited,now)
+            || tool==Tool::CosWriteStdin && (!client.tools.contains(&Tool::CosExecCommand)
+                || !authorized(client,Action::RunShortJob,state,audited,now))) {
         return Err(DENIED);
     }
     #[cfg(target_os = "linux")]
@@ -3002,6 +3231,49 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
 }
 
 fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
+    if tool.is_cos_session() {
+        #[cfg(target_os="linux")]
+        return settings.managed && !is_oauth && client.automatic_project_checkpoints
+            && provider_turn::supported(tool,client)
+            && client.tools.contains(&Tool::ProjectCheckpoint) && client.tools.contains(&Tool::ReadFile)
+            && tool_available(Tool::ProjectCheckpoint,client,state,settings,is_oauth);
+        #[cfg(not(target_os="linux"))]
+        return false;
+    }
+    if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
+        #[cfg(target_os="linux")]
+        return settings.managed && !is_oauth && client.mode==ExecutionMode::Standard
+            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some() && client.job_root.is_some()
+            && !state.mutations.read_only() && state.mutations.available()
+            && state.jobs.as_ref().is_some_and(Jobs::cos_launch_available)
+            && crate::protected_paths::cos_workspace_allowed(&client.root,state.policy.path(),settings);
+        #[cfg(not(target_os="linux"))]
+        return false;
+    }
+    if tool==Tool::CosApplyPatch {
+        #[cfg(target_os="linux")]
+        return settings.managed && !is_oauth && client.mode==ExecutionMode::Standard
+            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some() && !state.mutations.read_only() && state.mutations.available();
+        #[cfg(not(target_os="linux"))]
+        return false;
+    }
+    if matches!(tool, Tool::CosRead | Tool::CosFind) {
+        #[cfg(target_os = "linux")]
+        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some() && state.mutations.available()
+            && if tool == Tool::CosRead {
+                [Tool::ReadFile, Tool::ListDirectory, Tool::FileInfo].iter().any(|t| client.tools.contains(t))
+            } else {
+                client.tools.contains(&Tool::SearchFiles)
+                    && ![Tool::ExecCommand,Tool::CosExecCommand,Tool::RunCommand,Tool::TaskRun,Tool::StartJob,Tool::JobStart,Tool::ProcessStart]
+                        .iter().any(|t| client.tools.contains(t))
+            };
+        #[cfg(not(target_os = "linux"))]
+        return false;
+    }
     if tool == Tool::ProjectCheckpoint {
         #[cfg(target_os = "linux")]
         return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard

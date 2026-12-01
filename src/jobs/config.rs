@@ -223,6 +223,8 @@ struct JobClient {
     _timeshift_retention_count: Option<usize>,
     #[serde(default, rename = "automatic_project_checkpoints")]
     _automatic_project_checkpoints: bool,
+    #[serde(default, rename = "provider_turn_keys")]
+    _provider_turn_keys: Option<std::collections::BTreeMap<String, String>>,
 }
 
 pub(crate) fn parse_settings(bytes: &[u8]) -> Result<(PathBuf, Profiles), String> {

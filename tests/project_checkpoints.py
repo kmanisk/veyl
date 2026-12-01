@@ -499,36 +499,92 @@ class ProjectCheckpoints(unittest.TestCase):
         self.assertEqual((self.f.workspace/".git/HEAD").read_bytes(),original_head)
         self.denied("preview",other=True,checkpoint=checkpoint)
 
-    def test_automatic_tree_request_fence(self):
-        self.git("init","-q")
-        self.git("add","a.txt","b.txt")
-        def write(path, content, request_id, session=None):
-            request = {"jsonrpc":"2.0","method":"tools/call","id":request_id,
-                "params":{"name":"write_file","arguments":{"path":path,"content":content,"overwrite":True}}}
-            status, _, body = self.f.request(self.f.mcp,"POST","/mcp",request,
-                Authorization="Bearer "+pf.TOKEN, **{"Mcp-Session-Id":session or self.session})
-            self.assertEqual(status,200,body)
-            return json.loads(body)["result"]
-        self.assertFalse(write("a.txt","disabled",100)["isError"])
-        self.assertEqual(self.ok("list")["checkpoints"],[])
+    def test_checkpoint_private_index_rejects_aliases_and_preserves_index(self):
+        self.git("init", "-q")
+        index = self.f.workspace/".git/index"
+        head = self.f.workspace/".git/HEAD"
+        original_head = head.read_bytes()
+        self.assertFalse(index.exists())
+        self.assertTrue(self.ok("capture_tree", request_id="empty-index")["whole_project"])
+        self.assertFalse(index.exists())
+        self.git("add", "a.txt", "b.txt")
+        before = index.read_bytes()
+        alias = index.with_name("index-alias")
+        os.link(index, alias)
+        self.denied("capture_tree", request_id="hardlink-index")
+        self.assertEqual(index.read_bytes(), before)
+        alias.unlink()
+        index.rename(alias)
+        index.symlink_to("index-alias")
+        self.denied("capture_tree", request_id="symlink-index")
+        self.assertEqual(alias.read_bytes(), before)
+        index.unlink()
+        alias.rename(index)
+        self.assertTrue(self.ok("capture_tree", request_id="private-index")["whole_project"])
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(head.read_bytes(), original_head)
+
+    def test_unverified_provider_turn_is_rejected(self):
+        self.git("init", "-q")
+        self.git("add", "a.txt", "b.txt")
         self.f.doc["clients"][0]["automatic_project_checkpoints"] = True
         self.f.write_config()
-        self.assertTrue(write("../escape","invalid",101)["isError"])
-        self.assertEqual(self.ok("list")["checkpoints"],[])
-        self.assertFalse(write("new.txt","first",102)["isError"])
-        records = self.ok("list")["checkpoints"]
-        self.assertEqual(len(records),1,records)
-        first = records[0]
-        self.assertTrue(first["whole_project"])
-        self.assertTrue(first["request_id"].startswith("auto:"))
-        self.assertEqual(self.preview(first["checkpoint"])["new.txt"]["state"],"created")
-        self.assertFalse(write("a.txt","same request",102)["isError"])
-        self.assertEqual(len(self.ok("list")["checkpoints"]),1)
-        self.assertFalse(write("b.txt","different session",102,self.f.connect())["isError"])
-        self.assertEqual(len(self.ok("list")["checkpoints"]),2)
-        self.denied("capture_tree", request_id=first["request_id"])
-        self.assertFalse(write("new.txt","new request",103)["isError"])
-        self.assertEqual(len(self.ok("list")["checkpoints"]),3)
+        for rid, session in [(100, self.session), (100, self.session),
+                             (101, self.f.connect())]:
+            request = {"jsonrpc": "2.0", "method": "tools/call", "id": rid,
+                       "params": {"name": "write_file", "arguments": {
+                           "path": "a.txt", "content": "must not publish", "overwrite": True}}}
+            status, _, body = self.f.request(
+                self.f.mcp, "POST", "/mcp", request, Authorization="Bearer " + pf.TOKEN,
+                **{"Mcp-Session-Id": session, "X-Request-Id": "forged-turn",
+                   "X-Provider-Id": "forged-provider"})
+            self.assertEqual(status, 200, body)
+            result = json.loads(body)["result"]
+            self.assertTrue(result["isError"], body)
+            self.assertEqual(json.loads(result["content"][0]["text"])["code"],
+                             "PROVIDER_TURN_UNVERIFIED")
+            self.assertEqual(self.read_noatime(self.a), b"original a\n")
+        self.assertEqual(list(self.f.workspace.glob(".mcp-stage-*")), [])
+
+    def test_provider_fence_opt_in_blocks_mutations_and_checkpoint_access(self):
+        self.git("init", "-q")
+        self.git("add", "a.txt", "b.txt")
+        checkpoint = self.ok("capture_tree", request_id="manual-before-opt-in")["checkpoint"]
+        index = self.f.workspace/".git/index"
+        head = self.f.workspace/".git/HEAD"
+        before = (index.read_bytes(), head.read_bytes())
+        self.f.doc["clients"][0]["tools"] += ["create_directory", "edit_file", "apply_patch"]
+        self.f.doc["clients"][0]["automatic_project_checkpoints"] = True
+        self.f.write_config()
+        self.assertFalse(self.f.call("read_file", {"path": "a.txt"}, self.session)["isError"])
+        for name, args in [
+            ("write_file", {"path":"new.txt","content":"new"}),
+            ("create_directory", {"path":"new-dir"}),
+            ("edit_file", {"path":"a.txt","old_text":"original","new_text":"edited"}),
+            ("apply_patch", {"path":"a.txt","patch":"invalid"}),
+            (TOOL, {"action":"list"}),
+            (TOOL, {"action":"preview","checkpoint":checkpoint}),
+            (TOOL, {"action":"restore_tree","checkpoint":checkpoint,"expect":"x","confirm":True}),
+            (TOOL, {"action":"capture_tree","request_id":"auto:forged"}),
+            ("rewind", {"path":"a.txt"}),
+            ("rewind_clear", {"path":"a.txt","checkpoint":checkpoint,"confirm":True}),
+        ]:
+            with self.subTest(name=name, args=args):
+                result = self.f.call(name, args, self.session)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["code"],
+                                 "PROVIDER_TURN_UNVERIFIED")
+        self.denied("preview", other=True, checkpoint=checkpoint)
+        self.assertFalse(self.new.exists())
+        self.assertFalse((self.f.workspace/"new-dir").exists())
+        self.assertEqual(self.read_noatime(self.a), b"original a\n")
+        self.assertEqual((index.read_bytes(), head.read_bytes()), before)
+        # An explicit operator opt-out preserves the legacy manual facility.
+        self.f.doc["clients"][0]["automatic_project_checkpoints"] = False
+        self.f.write_config()
+        self.assertEqual(len(self.ok("list")["checkpoints"]), 1)
+        self.assertFalse(self.f.call("write_file", {"path":"a.txt","content":"manual",
+                                                  "overwrite":True}, self.session)["isError"])
 
     def test_tree_rejects_unsafe_entries_and_over_limit(self):
         self.git("init","-q")
@@ -548,37 +604,25 @@ class ProjectCheckpoints(unittest.TestCase):
         self.denied("capture_tree",request_id="over-count")
         self.assertEqual(self.ok("list")["checkpoints"],[])
 
-    def test_auto_capture_failure_is_fenced_and_fail_open(self):
+    def test_missing_provider_evidence_blocks_non_git_and_restart(self):
         self.f.doc["clients"][0]["automatic_project_checkpoints"] = True
         self.f.write_config()
-        def write(path, content, rid):
-            request = {"jsonrpc":"2.0","method":"tools/call","id":rid,
-                "params":{"name":"write_file","arguments":{"path":path,"content":content,"overwrite":True}}}
-            status, _, body = self.f.request(self.f.mcp,"POST","/mcp",request,
-                Authorization="Bearer "+pf.TOKEN, **{"Mcp-Session-Id":self.session})
-            self.assertEqual(status,200,body)
-            self.assertFalse(json.loads(body)["result"]["isError"],body)
-        # Non-Git tree: optional capture fails, but normal audited write succeeds.
-        write("a.txt","first",301)
-        self.assertEqual(self.a.read_text(),"first")
-        self.assertEqual(self.ok("list")["checkpoints"],[])
-        self.git("init","-q")
-        self.git("add","a.txt","b.txt")
-        write("a.txt","same request",301)
-        self.assertEqual(self.ok("list")["checkpoints"],[])
-        write("a.txt","new request",302)
-        records=self.ok("list")["checkpoints"]
-        self.assertEqual(len(records),1)
-        self.restore(records[0]["checkpoint"],"a.txt",self.preview(records[0]["checkpoint"])["a.txt"]["expect"])
-        self.assertEqual(self.a.read_text(),"same request")
+        args = {"path":"a.txt","content":"must not publish","overwrite":True}
+        for _ in range(2):
+            result = self.f.call("write_file", args, self.session)
+            self.assertTrue(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["code"],
+                             "PROVIDER_TURN_UNVERIFIED")
+            self.assertEqual(self.read_noatime(self.a), b"original a\n")
+            self.restart()
+        self.assertEqual(list(self.f.workspace.glob(".mcp-stage-*")), [])
 
-    def test_auto_capture_survives_pre_rename_crash(self):
+    def test_manual_tree_capture_survives_pre_rename_crash(self):
         import http.client
         from unittest.mock import patch
         self.git("init","-q")
         self.git("add","a.txt","b.txt")
-        self.f.doc["clients"][0]["automatic_project_checkpoints"]=True
-        self.f.write_config()
+        checkpoint=self.ok("capture_tree",request_id="manual-crash")["checkpoint"]
         self.f.stop(self.proc)
         marker=self.f.base/"pre-rename"
         with patch.dict(os.environ,{"MCP_TEST_AUDIT_PRE_RENAME_HOOK":str(marker)}):
@@ -612,6 +656,7 @@ class ProjectCheckpoints(unittest.TestCase):
         records=self.ok("list")["checkpoints"]
         self.assertEqual(len(records),1,records)
         self.assertTrue(records[0]["whole_project"])
+        self.assertEqual(records[0]["checkpoint"],checkpoint)
         self.assertEqual(self.preview(records[0]["checkpoint"])["a.txt"]["state"],"unchanged")
         self.assertEqual(list(self.f.workspace.glob(".mcp-stage-*")),[])
 
@@ -1355,9 +1400,11 @@ if __name__ == "__main__":
                  "test_unrecognized_old_quarantine_is_never_automatically_purged",
                  "test_streamed_utf8_and_combined_limit",
                  "test_git_tree_capture_and_ignore",
-                 "test_automatic_tree_request_fence",
+                 "test_checkpoint_private_index_rejects_aliases_and_preserves_index",
+                 "test_unverified_provider_turn_is_rejected",
+                 "test_provider_fence_opt_in_blocks_mutations_and_checkpoint_access",
                  "test_tree_rejects_unsafe_entries_and_over_limit",
-                 "test_auto_capture_failure_is_fenced_and_fail_open",
+                 "test_missing_provider_evidence_blocks_non_git_and_restart",
                  "test_binary_restore_exact_bytes_mode_and_times",
                  "test_binary_64_mib_limit_and_streamed_restore",
                  "test_binary_scope_xattrs_and_stale_guard",

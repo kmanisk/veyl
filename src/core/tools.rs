@@ -7,6 +7,8 @@ use super::capability::Action;
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Tool {
     ReadFile,
+    CosRead,
+    CosFind,
     ViewImage,
     ProjectCheckpoint,
     BatchRead,
@@ -26,6 +28,7 @@ pub enum Tool {
     ServiceStatus,
     WriteFile,
     ApplyPatch,
+    CosApplyPatch,
     RunCommand,
     StartJob,
     JobStart,
@@ -60,6 +63,12 @@ pub enum Tool {
     EditFile,
     CreateDirectory,
     ExecCommand,
+    CosExecCommand,
+    CosWriteStdin,
+    CosUpdatePlan,
+    CosSessionFinish,
+    CosUsage,
+    CosAgents,
     JobWait,
     TaskRun,
     ProcessStart,
@@ -95,8 +104,10 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 86] = [
+    pub const ALL: [Self; 95] = [
         Self::ReadFile,
+        Self::CosRead,
+        Self::CosFind,
         Self::ViewImage,
         Self::ProjectCheckpoint,
         Self::BatchRead,
@@ -116,6 +127,7 @@ impl Tool {
         Self::ServiceStatus,
         Self::WriteFile,
         Self::ApplyPatch,
+        Self::CosApplyPatch,
         Self::RunCommand,
         Self::StartJob,
         Self::JobStart,
@@ -150,6 +162,12 @@ impl Tool {
         Self::EditFile,
         Self::CreateDirectory,
         Self::ExecCommand,
+        Self::CosExecCommand,
+        Self::CosWriteStdin,
+        Self::CosUpdatePlan,
+        Self::CosSessionFinish,
+        Self::CosUsage,
+        Self::CosAgents,
         Self::JobWait,
         Self::TaskRun,
         Self::ProcessStart,
@@ -185,12 +203,15 @@ impl Tool {
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
+        if name == "write_stdin" { return Some(Self::CosWriteStdin); }
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::ReadFile => "read_file",
+            Self::CosRead => "read",
+            Self::CosFind => "find",
             Self::ViewImage => "view_image",
             Self::ProjectCheckpoint => "project_checkpoint",
             Self::BatchRead => "batch_read",
@@ -210,6 +231,7 @@ impl Tool {
             Self::ServiceStatus => "service_status",
             Self::WriteFile => "write_file",
             Self::ApplyPatch => "apply_patch",
+            Self::CosApplyPatch => "cos_apply_patch",
             Self::RunCommand => "run_command",
             Self::StartJob => "start_job",
             Self::JobStart => "job_start",
@@ -244,6 +266,12 @@ impl Tool {
             Self::EditFile => "edit_file",
             Self::CreateDirectory => "create_directory",
             Self::ExecCommand => "exec_command",
+            Self::CosExecCommand => "cos_exec_command",
+            Self::CosWriteStdin => "cos_write_stdin",
+            Self::CosUpdatePlan => "update_plan",
+            Self::CosSessionFinish => "session_finish",
+            Self::CosUsage => "usage",
+            Self::CosAgents => "agents",
             Self::JobWait => "job_wait",
             Self::TaskRun => "task_run",
             Self::ProcessStart => "process_start",
@@ -282,6 +310,8 @@ impl Tool {
     pub fn action(self) -> Action {
         match self {
             Self::ReadFile => Action::ReadFile,
+            Self::CosRead => Action::ReadFile,
+            Self::CosFind => Action::SearchFiles,
             Self::ViewImage => Action::ViewImage,
             Self::ProjectCheckpoint => Action::ProjectCheckpoint,
             Self::BatchRead => Action::BatchRead,
@@ -301,6 +331,7 @@ impl Tool {
             Self::ServiceStatus => Action::ServiceStatus,
             Self::WriteFile => Action::WriteFile,
             Self::ApplyPatch => Action::ApplyPatch,
+            Self::CosApplyPatch => Action::ApplyPatch,
             Self::RunCommand => Action::RunShortJob,
             Self::StartJob | Self::JobStart => Action::StartJob,
             Self::JobStatus => Action::JobStatus,
@@ -329,7 +360,9 @@ impl Tool {
             Self::FileInfo => Action::ReadFile,
             Self::EditFile => Action::ApplyPatch,
             Self::CreateDirectory => Action::WriteFile,
-            Self::ExecCommand => Action::RunShortJob,
+            Self::ExecCommand | Self::CosExecCommand => Action::RunShortJob,
+            Self::CosWriteStdin => Action::ProcessInput,
+            Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents => Action::ProjectCheckpoint,
             Self::JobWait => Action::JobStatus,
             Self::TaskRun => Action::StartJob,
             Self::ProcessStart => Action::ProcessStart,
@@ -442,8 +475,13 @@ impl Tool {
         matches!(self.action(), Action::GoalRead | Action::GoalWrite)
     }
 
+    /// These tools require an explicitly granted, signed provider session.
+    pub fn is_cos_session(self) -> bool {
+        matches!(self, Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents)
+    }
+
     pub fn in_yolo_preset(self, jobs: bool, skills: bool) -> bool {
-        if self.is_rewind() {
+        if self.is_rewind() || self.is_cos_session() || matches!(self, Self::CosRead | Self::CosFind | Self::CosApplyPatch | Self::CosExecCommand | Self::CosWriteStdin) {
             return false;
         }
         match self.action() {
@@ -490,6 +528,84 @@ impl Tool {
 
     pub fn schema(self) -> Value {
         match self {
+            Self::CosUpdatePlan => json!({
+                "name":self.name(),"description":"Replace the complete plan of the authenticated provider session. At most one step may be in progress.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["plan"],"properties":{
+                    "explanation":{"type":"string","maxLength":1000},
+                    "plan":{"type":"array","maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["step","status"],"properties":{
+                        "step":{"type":"string","minLength":1,"maxLength":160},
+                        "status":{"enum":["pending","in_progress","completed"]},
+                        "details":{"type":"string","maxLength":2000}}}}}},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+            }),
+            Self::CosSessionFinish => json!({
+                "name":self.name(),"description":"Finish the authenticated provider session and stop its ephemeral commands. Further mutations are denied.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["summary"],"properties":{"summary":{"type":"string","minLength":1,"maxLength":1000}}},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}
+            }),
+            Self::CosUsage => json!({
+                "name":self.name(),"description":"Report locally observed signed tool-call counts and JSON bytes, not provider tokens or quota.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{}},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+            }),
+            Self::CosAgents => json!({
+                "name":self.name(),"description":"Read status of provider sessions within the current authenticated client authorization. No spawn, delegation or messaging.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"const":"status"}}},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+            }),
+            Self::CosExecCommand | Self::CosWriteStdin => {
+                let input = if self == Self::CosExecCommand {
+                    json!({"type":"object","properties":{
+                        "cmd":{"type":"string"},"cmds":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string"}},
+                        "workdir":{"type":"string"},"tty":{"type":"boolean"},"yield_time_ms":{"type":"integer","minimum":0,"maximum":4294967295_u64},
+                        "max_output_tokens":{"type":"integer","minimum":0,"maximum":4294967295_u64},
+                        "shell":{"type":"string"},"login":{"type":"boolean"}},
+                        "oneOf":[{"required":["cmd"]},{"required":["cmds"]}],"additionalProperties":false})
+                } else {
+                    json!({"type":"object","properties":{"session_id":{"type":"integer","minimum":-2147483648_i64,"maximum":2147483647},
+                        "chars":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0,"maximum":4294967295_u64},
+                        "max_output_tokens":{"type":"integer","minimum":0,"maximum":4294967295_u64}},
+                        "required":["session_id"],"additionalProperties":false})
+                };
+                json!({"name":self.name(),"description":if self == Self::CosExecCommand {
+                    "Run a separately granted, ephemeral command in a confined Linux workspace. Running output yields an owner-bound session ID; use write_stdin to poll or send PTY input."
+                } else {"Poll an owned ephemeral command session, send PTY input, or cancel it with Ctrl-C."},
+                    "inputSchema":input,"outputSchema":{"type":"object","properties":{
+                        "chunk_id":{"type":"string"},"wall_time_seconds":{"type":"number"},
+                        "exit_code":{"type":"integer"},"session_id":{"type":"integer"},"output":{"type":"string"},
+                        "stdout":{"type":"string"},"stderr":{"type":"string"},
+                        "stdout_truncated":{"type":"boolean"},"stderr_truncated":{"type":"boolean"},
+                        "output_truncated":{"type":"boolean"},"output_omitted_bytes":{"type":"integer"},
+                        "signal":{"type":["integer","null"]},"termination_reason":{"type":"string"},
+                        "git_integrity":{"type":"string"},"supplemental_context":{"type":"string"}},
+                        "required":["wall_time_seconds","output"],"additionalProperties":false},
+                    "annotations":{"readOnlyHint":false,"destructiveHint":true}})
+            }
+            Self::CosRead => json!({
+                "name":self.name(),"title":"Read files and folders",
+                "description":"Read numbered text ranges, directory entries, metadata or validated images from explicitly granted workspace paths. Supports bounded * ? ** globs.",
+                "inputSchema":{"type":"object","properties":{
+                    "paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":4096}},
+                    "start_line":{"type":"integer","minimum":1,"maximum":100000000},
+                    "end_line":{"type":"integer","minimum":1,"maximum":100000000},
+                    "max_bytes":{"type":"integer","minimum":1,"maximum":524288}},
+                    "required":["paths"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+            }),
+            Self::CosFind => json!({
+                "name":self.name(),"title":"Find files or text",
+                "description":"Find names or matching text in an approved workspace without running caller commands. Bounded search with include/exclude filters.",
+                "inputSchema":{"type":"object","properties":{
+                    "query":{"type":"string","maxLength":1000},
+                    "path":{"type":"string","minLength":1,"maxLength":4096},
+                    "mode":{"type":"string","enum":["name","content"]},
+                    "include":{"type":"string","maxLength":200},
+                    "exclude":{"type":"array","maxItems":50,"items":{"type":"string","minLength":1,"maxLength":100}},
+                    "case_sensitive":{"type":"boolean"},"regex":{"type":"boolean"},
+                    "max_results":{"type":"integer","minimum":1,"maximum":500}},
+                    "required":["query"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+            }),
             Self::ReviewRun => json!({
                 "name":self.name(),"description":"Run or reconcile an exact prepared independent review against a read-only pinned Git snapshot. No caller-supplied command.",
                 "inputSchema":{"type":"object","properties":{"goal_id":{"type":"string"},"request_id":{"type":"string","minLength":64,"maxLength":64}},"required":["goal_id","request_id"],"additionalProperties":false},
@@ -591,6 +707,12 @@ impl Tool {
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            Self::CosApplyPatch => json!({
+                "name": "cos_apply_patch",
+                "description": "Apply a bounded multi-file patch. All hunks are verified before atomic per-file publication. Requires explicit cos_apply_patch and per-operation grants.",
+                "inputSchema":{"type":"object","properties":{"patch":{"type":"string"}},"required":["patch"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}
             }),
             Self::SkillsList => json!({
                 "name": "skills_list",

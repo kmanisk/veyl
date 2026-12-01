@@ -28,7 +28,7 @@ impl Cancellation {
         }
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             Err(io::ErrorKind::Interrupted.into())
         } else {

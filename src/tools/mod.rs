@@ -5,6 +5,10 @@ pub(crate) mod extensions;
 #[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
+pub(crate) mod cos_read;
+#[cfg(target_os = "linux")]
+pub(crate) mod cos_patch;
+#[cfg(target_os = "linux")]
 pub(crate) mod image_view;
 #[cfg(target_os = "linux")]
 pub(crate) mod git;
@@ -16,6 +20,8 @@ pub(crate) mod registry;
 mod write;
 #[cfg(target_os = "linux")]
 mod timeshift;
+#[cfg(target_os = "linux")]
+pub(crate) use timeshift::provider_sessions;
 
 #[cfg(target_os = "linux")]
 pub(crate) use filesystem::MutationRoot;
