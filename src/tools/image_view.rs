@@ -130,7 +130,7 @@ fn run_decoder(input: File,original:bool) -> io::Result<Vec<u8>> {
     })
 }
 
-fn limit(resource: Resource, ceiling: u64) -> Result<(), &'static str> {
+pub(super) fn limit(resource: Resource, ceiling: u64) -> Result<(), &'static str> {
     // Respect stricter inherited service limits; never attempt to raise them.
     let prior = rustix::process::getrlimit(resource);
     let hard = prior.maximum.map_or(ceiling, |value| value.min(ceiling));
@@ -240,7 +240,7 @@ fn validate_original(data:&[u8])->Result<(),&'static str>{
     }
 }
 
-fn validate_png_structure(data:&[u8])->Result<(),&'static str>{
+pub(super) fn validate_png_structure(data:&[u8])->Result<(),&'static str>{
     let mut table=[0u32;256];
     for (i,cell) in table.iter_mut().enumerate() {
         let mut c=i as u32;

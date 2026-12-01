@@ -91,7 +91,7 @@ pub(super) fn publish_with_permissions(
     }
     let proof = target.stage_proof(&staged.name, &staged.file)?;
     record_stage(&proof, original, content)?;
-    commit_stage(target, expected, staged, &proof)
+    commit_stage(target, expected, staged, &proof, false)
 }
 
 /// Project checkpoint restores only. The source is a verified signed range;
@@ -138,7 +138,42 @@ pub(super) fn publish_streamed(
     let proof = target.stage_proof(&staged.name, &staged.file)?;
     // This callback only journals stage identity in project checkpoint calls.
     record_stage(&proof, original, "")?;
-    commit_stage(target, expected, staged, &proof)
+    commit_stage(target, expected, staged, &proof, false)
+}
+
+/// Publish validated binary export bytes with the same audited stage identity
+/// and no-replace/overwrite snapshot checks as ordinary writes.
+pub(super) fn publish_image(
+    root: &MutationRoot,path:&str,bytes:&[u8],overwrite:bool,record_stage:&mut RecordStage<'_>
+)->Result<(),MutationError>{
+    let target=root.target(path)?;
+    let original=target.metadata()?;
+    if original.is_some()&&!overwrite{return Err(Rejected("File already exists; overwrite was not requested"));}
+    let file=original.as_ref().map(|s|target.open_existing(s)).transpose()?;
+    if let Some((file,stat))=file.as_ref().zip(original.as_ref()){
+        target.check_write_access(file)?;
+        if stat.st_nlink!=1||stat.st_mode&0o7000!=0{return Err(Rejected("Export target permissions or link count denied"));}
+        match fs::fgetxattr_query(file,"system.posix_acl_access"){
+            Err(Errno::NODATA|Errno::NOTSUP)=>{},
+            _=>return Err(Rejected("Export target access ACL denied")),
+        }
+    }
+    target.check_directory()?;
+    target.check_target(original.as_ref())?;
+    let mut staged=StagedFile::create(&target.directory)?;
+    staged.file.write_all(bytes).map_err(|_|Rejected("Cannot write image stage"))?;
+    staged.finish_metadata(original.as_ref().map(|s|(s.st_uid,s.st_gid,s.st_mode&0o777)),None)?;
+    #[cfg(feature="test-hooks")]
+    crash_image_at("after_stage");
+    let proof=target.stage_proof(&staged.name,&staged.file)?;
+    record_stage(&proof,file.as_ref().zip(original.as_ref()),"")?;
+    commit_stage(&target,original.as_ref(),staged,&proof,true)
+}
+#[cfg(feature="test-hooks")]
+fn crash_image_at(point:&str){
+    if std::env::var("VEYL_TEST_IMAGE_EXPORT_CRASH").as_deref()==Ok(point){
+        let _=rustix::process::kill_process(rustix::process::getpid(),rustix::process::Signal::KILL);
+    }
 }
 
 fn commit_stage(
@@ -146,10 +181,13 @@ fn commit_stage(
     expected: Option<&Stat>,
     mut staged: StagedFile<'_>,
     proof: &StageProof,
+    _image: bool,
 ) -> Result<(), MutationError> {
     staged.link()?;
     fs::fsync(&target.directory).map_err(|_| Rejected("Cannot sync staging directory"))?;
 
+    #[cfg(feature = "test-hooks")]
+    if _image { crash_image_at("after_link"); }
     #[cfg(feature = "test-hooks")]
     pause_before_rename();
 
@@ -173,8 +211,12 @@ fn commit_stage(
     )
     .map_err(|_| Rejected("Cannot atomically publish file"))?;
     staged.published = true;
+    #[cfg(feature = "test-hooks")]
+    if _image { crash_image_at("after_rename"); }
 
     fs::fsync(&target.directory).map_err(|_| Uncertain)?;
+    #[cfg(feature = "test-hooks")]
+    if _image { crash_image_at("after_publish"); }
     target.check_directory().map_err(|_| Uncertain)?;
     let actual = target.metadata().map_err(|_| Uncertain)?.ok_or(Uncertain)?;
     let written = fs::fstat(&staged.file).map_err(|_| Uncertain)?;

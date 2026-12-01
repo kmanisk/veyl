@@ -297,6 +297,31 @@ impl MutationAudit {
         self.call_inner(tool,args,root,principal,unix_seconds,policy,None)
     }
 
+    #[cfg(target_os="linux")]
+    pub(crate) fn save_image(&self,args:Option<&Value>,root:&MutationRoot,principal:&str,now:u64,
+        fence:CaptureFence<'_>,expires:u64)->Value {
+        if self.read_only{return tool_text(true,"Export denied");}
+        let Ok(mut guard)=self.sink.lock() else{return tool_text(true,"Audit unavailable");};
+        let Some(sink)=guard.as_ref() else{return tool_text(true,"Audit unavailable");};
+        let record=|phase|sink.record_runtime_mode(principal,"save_image","standard",phase,now).is_ok();
+        if !record(AuditPhase::Intent){*guard=None;return tool_text(true,"Audit intent unavailable");}
+        let mut journal=MutationJournal{sink,principal,action:AuditAction::WriteFile,unix_seconds:now,
+            yolo:false,attempted:false,healthy:true,proof:None};
+        let result=(||{
+            let export=super::image_export::Export::prepare(args,root,fence.2)?;
+            if unix_seconds()>=expires || !self.capture_fenced(sink,root,principal,now,fence,Some((export.path,false))){
+                return Err(MutationError::Rejected("Durable pre-turn capture unavailable; export denied"));
+            }
+            if unix_seconds()>=expires{return Err(MutationError::Rejected("Provider evidence expired"));}
+            export.publish(root,&mut |proof,_,_|journal.prepare(Some(proof)))
+        })();
+        let result=journal.finish(result);
+        let phase=match &result{Ok(_)=>AuditPhase::Success,Err(MutationError::Uncertain)=>AuditPhase::Uncertain,
+            Err(_)=>AuditPhase::Failure};
+        if !journal.healthy||!record(phase){*guard=None;return tool_text(true,"Export outcome uncertain; inspect before retrying");}
+        match result{Ok(v)=>tool_text(false,&v.to_string()),Err(e)=>mutation_error(e)}
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn call_fenced(
         &self, tool: Tool, args: Option<&Value>, root: &MutationRoot, principal: &str,

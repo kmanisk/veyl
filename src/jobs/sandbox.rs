@@ -271,6 +271,17 @@ pub(crate) fn code_mode_worker(hang: bool) -> io::Result<()> {
     Err(sandbox.command.exec())
 }
 
+pub(crate) fn image_export_worker() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    check_inherited_fds()?;
+    let mut sandbox = Sandbox::new()?;
+    let executable = File::open("/proc/self/exe")?;
+    sandbox.pass("--ro-bind-fd", &executable)?;
+    sandbox.command.args(["/veyl-image-export","--assert-userns-disabled","--remount-ro","/",
+        "--chdir","/","--","/veyl-image-export","--image-export-decode"]);
+    Err(sandbox.command.exec())
+}
+
 pub(crate) fn image_decoder_worker(original: bool) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     check_inherited_fds()?;

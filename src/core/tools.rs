@@ -72,6 +72,7 @@ pub enum Tool {
     CosCodeMode,
     CosAskUser,
     CosUserRequestStatus,
+    CosSaveImage,
     JobWait,
     TaskRun,
     ProcessStart,
@@ -107,7 +108,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 98] = [
+    pub const ALL: [Self; 99] = [
         Self::ReadFile,
         Self::CosRead,
         Self::CosFind,
@@ -174,6 +175,7 @@ impl Tool {
         Self::CosCodeMode,
         Self::CosAskUser,
         Self::CosUserRequestStatus,
+        Self::CosSaveImage,
         Self::JobWait,
         Self::TaskRun,
         Self::ProcessStart,
@@ -281,6 +283,7 @@ impl Tool {
             Self::CosCodeMode => "exec",
             Self::CosAskUser => "ask_user_to_run",
             Self::CosUserRequestStatus => "user_request_status",
+            Self::CosSaveImage => "save_image",
             Self::JobWait => "job_wait",
             Self::TaskRun => "task_run",
             Self::ProcessStart => "process_start",
@@ -338,7 +341,7 @@ impl Tool {
             Self::ProjectSkillsList => Action::ListProjectSkills,
             Self::ProjectSkillLoad => Action::LoadProjectSkill,
             Self::ServiceStatus => Action::ServiceStatus,
-            Self::WriteFile => Action::WriteFile,
+            Self::WriteFile | Self::CosSaveImage => Action::WriteFile,
             Self::ApplyPatch => Action::ApplyPatch,
             Self::CosApplyPatch => Action::ApplyPatch,
             Self::RunCommand => Action::RunShortJob,
@@ -490,7 +493,7 @@ impl Tool {
     }
 
     pub fn in_yolo_preset(self, jobs: bool, skills: bool) -> bool {
-        if self.is_rewind() || self.is_cos_session() || self == Self::CosCodeMode || matches!(self, Self::CosRead | Self::CosFind | Self::CosApplyPatch | Self::CosExecCommand | Self::CosWriteStdin) {
+        if self.is_rewind() || self.is_cos_session() || matches!(self, Self::CosCodeMode | Self::CosSaveImage) || matches!(self, Self::CosRead | Self::CosFind | Self::CosApplyPatch | Self::CosExecCommand | Self::CosWriteStdin) {
             return false;
         }
         match self.action() {
@@ -550,6 +553,14 @@ impl Tool {
                 "name":self.name(),"description":"Inspect an owned request and expected-file existence, size and mtime only; never reads contents.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","pattern":"^ur_[0-9a-f]{12}$"}}},
                 "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+            }),
+            Self::CosSaveImage => json!({
+                "name":"save_image","description":"Export validated static 8-bit RGB/RGBA PNG bytes. JPEG/WebP/animation unsupported. Exactly one of base64 data or source_path, 512 KiB maximum. Existing parent and explicit matching extension; overwrite defaults false. Signed provider session, no retrieval or network.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                    "path":{"type":"string","maxLength":1024},"data":{"type":"string","maxLength":699052},
+                    "source_path":{"type":"string","maxLength":1024},"overwrite":{"type":"boolean","default":false}},
+                    "oneOf":[{"required":["data"]},{"required":["source_path"]}]},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}
             }),
             Self::CosCodeMode => json!({
                 "name":"exec","description":"Execute a finite native structured program, not JavaScript. Only independently granted read_file/write_file, literal paths, previous zero-based step text references and optional equality condition. No processes, nesting, terminal tools or network. Signed provider turn required.",

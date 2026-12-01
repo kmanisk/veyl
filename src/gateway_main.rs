@@ -206,6 +206,14 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         return http::code_mode::evaluate(false).map_err(|_| "Code Mode evaluation failed".to_owned());
     }
     #[cfg(target_os = "linux")]
+    if args == ["--image-export-worker"] {
+        return jobs::image_export_worker().map_err(|_| "Image export sandbox unavailable".to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--image-export-decode"] {
+        return tools::image_export::worker().map_err(str::to_owned);
+    }
+    #[cfg(target_os = "linux")]
     if args == ["--image-view-worker"] {
         return jobs::image_decoder_worker(false).map_err(|_| "Image sandbox unavailable".to_owned());
     }

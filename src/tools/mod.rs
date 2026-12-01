@@ -11,6 +11,8 @@ pub(crate) mod cos_patch;
 #[cfg(target_os = "linux")]
 pub(crate) mod image_view;
 #[cfg(target_os = "linux")]
+pub(crate) mod image_export;
+#[cfg(target_os = "linux")]
 pub(crate) mod git;
 pub(crate) mod mutation;
 #[cfg(target_os = "linux")]
