@@ -790,6 +790,9 @@ fn run_loop(
         operator::verify_approvals(&config)?;
         crate::jobs::cos_restart_barrier(&path).map_err(|_| "Prior ephemeral command teardown not verified")?;
         mutations.recover(&config.clients, config.workspace.as_deref())?;
+        if config.clients.iter().any(|c| c.tools.contains(&Tool::CosAskUser) || c.tools.contains(&Tool::CosUserRequestStatus)) {
+            crate::tools::provider_sessions::recover_human_requests(&path,unix_seconds()).map_err(|e|e.code().to_owned())?;
+        }
     }
     #[cfg(target_os = "linux")]
     let jobs = config

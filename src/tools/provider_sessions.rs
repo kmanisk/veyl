@@ -22,6 +22,10 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+#[path = "provider_requests.rs"]
+mod human;
+use crate::tools::MutationRoot;
+
 const MAX_SESSIONS: usize = 128;
 const MAX_HISTORY: usize = 64;
 const MAX_RETIRED: usize = 32;
@@ -98,6 +102,8 @@ struct Record {
     completion: Option<Completion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    human_requests: Vec<human::Request>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,6 +270,7 @@ impl Record {
             plan: None,
             completion: None,
             usage: None,
+            human_requests: Vec::new(),
         }
     }
     fn identity(&self, proof: &VerifiedTurn) -> Result<(), Error> {
@@ -339,9 +346,11 @@ pub(crate) enum Control<'a> {
     Finish(&'a str),
     Usage,
     Agents,
+    HumanCreate(&'a Value, &'a MutationRoot, &'a dyn Fn(&str)->bool),
+    HumanStatus(&'a str, &'a MutationRoot, &'a dyn Fn(&str)->bool),
 }
 impl<'a> Control<'a> {
-    pub(crate) fn session_tool(tool: crate::tools::registry::Tool, args: Option<&'a Value>) -> Result<Self, Error> {
+    pub(crate) fn session_tool(tool: crate::tools::registry::Tool, args: Option<&'a Value>, root: &'a MutationRoot, allowed: &'a dyn Fn(&str)->bool) -> Result<Self, Error> {
         use crate::tools::registry::Tool;
         let args = args.ok_or(Error::InvalidArguments)?;
         let map = args.as_object().ok_or(Error::InvalidArguments)?;
@@ -353,13 +362,18 @@ impl<'a> Control<'a> {
                 Ok(Self::Finish(summary))
             }
             Tool::CosUsage if map.is_empty() => Ok(Self::Usage),
+            Tool::CosAskUser => Ok(Self::HumanCreate(args,root,allowed)),
+            Tool::CosUserRequestStatus if map.len() == 1 => {
+                let id=map.get("id").and_then(Value::as_str).filter(|s|human::valid_id(s)).ok_or(Error::InvalidArguments)?;
+                Ok(Self::HumanStatus(id,root,allowed))
+            }
             Tool::CosAgents if map.len() == 1 && map.get("action").and_then(Value::as_str) == Some("status") => Ok(Self::Agents),
             _ => Err(Error::InvalidArguments),
         }
     }
 
     fn after_finish(self) -> bool {
-        matches!(self, Self::Usage | Self::Agents | Self::Status | Self::Recover(_))
+        matches!(self, Self::Usage | Self::Agents | Self::Status | Self::Recover(_) | Self::HumanStatus(..))
     }
 
     pub(crate) fn parse(args: &'a Value) -> Result<Option<Self>, Error> {
@@ -460,6 +474,7 @@ impl Storage {
                 },
                 true,
                 false,
+                false,
             )?;
         }
         Ok(store)
@@ -487,6 +502,7 @@ impl Storage {
                     || r.request_number == 0
                     || r.history.len() > MAX_HISTORY
                     || r.retired.len() > MAX_RETIRED
+                    || !human::valid_records(&r.human_requests)
                     || r.plan.as_ref().is_some_and(|p| !p.valid())
                     || r.completion.as_ref().is_some_and(|c| c.summary.is_empty() || c.summary.len() > 1000 || c.finished_at == 0 || r.pending.is_some())
                     || r.usage.as_ref().is_some_and(|u| u.tool_calls > r.request_number || u.recorded_results > u.tool_calls)
@@ -506,7 +522,7 @@ impl Storage {
         }
         Ok(registry)
     }
-    fn save(&self, registry: &Registry, initial: bool, _session_control: bool) -> Result<(), Error> {
+    fn save(&self, registry: &Registry, initial: bool, _session_control: bool, _human_control: bool) -> Result<(), Error> {
         let payload = serde_json::to_string(registry).map_err(|_| Error::Storage)?;
         let mac = self.mac(b"VEYL-PROVIDER-REGISTRY-V1\0", payload.as_bytes());
         let bytes = serde_json::to_vec(&Envelope { payload, mac }).map_err(|_| Error::Storage)?;
@@ -535,6 +551,8 @@ impl Storage {
             file.sync_all()?;
             #[cfg(feature = "test-hooks")]
             if _session_control { crash_session_at("after_stage"); }
+            #[cfg(feature = "test-hooks")]
+            if _human_control { crash_human_at("after_stage"); }
             fs::renameat(
                 &self.directory,
                 stage.as_str(),
@@ -544,6 +562,8 @@ impl Storage {
             fs::fsync(&self.directory)?;
             #[cfg(feature = "test-hooks")]
             if _session_control { crash_session_at("after_publish"); }
+            #[cfg(feature = "test-hooks")]
+            if _human_control { crash_human_at("after_publish"); }
             Ok(())
         })();
         if result.is_err() {
@@ -600,6 +620,12 @@ fn crash_session_at(point: &str) {
         let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     }
 }
+#[cfg(feature = "test-hooks")]
+fn crash_human_at(point: &str) {
+    if std::env::var("VEYL_TEST_HUMAN_REQUEST_CRASH").as_deref() == Ok(point) {
+        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    }
+}
 struct Cursor {
     owner: Id,
     generation: u64,
@@ -626,7 +652,7 @@ impl Lease {
         if let (Some(usage), Some(result)) = (&mut r.usage, result) {
             usage.result(json_bytes(result)?)?;
         }
-        self.storage.save(&self.registry, false, false)
+        self.storage.save(&self.registry, false, false, false)
     }
 }
 
@@ -705,6 +731,7 @@ pub(crate) fn begin(
 ) -> Result<Lease, Error> {
     let storage = Storage::open(config)?;
     let mut registry = storage.load()?;
+    expire_humans(&mut registry, now);
     let c = proof.claims();
     let index = match control {
         Some(Control::Resume(raw) | Control::Recover(raw)) => {
@@ -784,7 +811,7 @@ pub(crate) fn begin(
             if r.completion.is_some() && !control.is_some_and(Control::after_finish) {
                 return Err(Error::Finished);
             }
-            if r.pending.is_some() && !matches!(control, Some(Control::Status | Control::Abort | Control::Usage | Control::Agents)) {
+            if r.pending.is_some() && !matches!(control, Some(Control::Status | Control::Abort | Control::Usage | Control::Agents | Control::HumanStatus(..))) {
                 return Err(Error::PendingHandoff);
             }
             r.advance(c, false)?;
@@ -796,6 +823,7 @@ pub(crate) fn begin(
         r.usage.get_or_insert_with(Usage::default).admission(bytes)?;
     }
     let control_reply = if let Some(control) = control {
+        let mut human_reply = None;
         match control {
             Control::Compact(brief) => {
                 let mut nonce = [0u8; 16];
@@ -819,14 +847,22 @@ pub(crate) fn begin(
             Control::Finish(summary) => {
                 r.completion = Some(Completion { summary: summary.to_owned(), finished_at: now });
             }
+            Control::HumanCreate(args,root,allowed) => {
+                let request=human::create(&mut r.human_requests,args,root,allowed,now)?;
+                human_reply=Some(request.view(root,allowed));
+            }
+            Control::HumanStatus(id,root,allowed) => {
+                let request=r.human_requests.iter().find(|row|row.id==id).ok_or(Error::AccessDenied)?;
+                human_reply=Some(request.view(root,allowed));
+            }
             Control::Status | Control::Resume(_) | Control::Recover(_) | Control::Usage | Control::Agents => {}
         }
         r.outcome(true);
-        let reply = match control {
+        let reply = if let Some(reply)=human_reply { reply } else { match control {
             Control::Usage => usage_report(&registry, index)?,
             Control::Agents => agents_report(&registry, index),
             _ => status(&storage, &registry.sessions[index], now),
-        };
+        }};
         if let Some(usage) = &mut registry.sessions[index].usage {
             let output = crate::tools::registry::tool_text(false, &reply.to_string());
             usage.result(json_bytes(&output)?)?;
@@ -838,13 +874,78 @@ pub(crate) fn begin(
     // The callback executes under the durable registry lock, only after
     // exact proof/sequence/control validation and before publishing the turn.
     before_publish(registry.sessions[index].owner)?;
-    storage.save(&registry, false, matches!(control, Some(Control::Plan(_) | Control::Finish(_))))?;
+    storage.save(&registry, false, matches!(control, Some(Control::Plan(_) | Control::Finish(_))), matches!(control, Some(Control::HumanCreate(..)|Control::HumanStatus(..))))?;
     Ok(Lease {
         storage,
         registry,
         index,
         control_reply,
     })
+}
+
+
+fn expire_humans(registry: &mut Registry, now: u64) -> bool {
+    let mut changed=false;
+    for record in &mut registry.sessions {
+        for request in &mut record.human_requests {
+            changed |= request.expire(now);
+        }
+    }
+    changed
+}
+
+pub(crate) fn recover_human_requests(config:&Path,now:u64)->Result<(),Error>{
+    let storage=Storage::open(config)?;
+    let mut registry=storage.load()?;
+    if expire_humans(&mut registry,now) { storage.save(&registry,false,false,true)?; }
+    Ok(())
+}
+
+/// Local operator channel: no MCP route, no bearer authorization, no execution.
+pub(crate) fn operator_cli(args:&[String])->Result<(),String>{
+    const USAGE:&str="usage: veyl human-requests list --config ABSOLUTE_PATH | resolve --client CLIENT_SHA256 --session SESSION_ID --id REQUEST_ID --decision approved|denied|cancelled --confirm --config ABSOLUTE_PATH";
+    let (action, rest)=args.split_first().ok_or(USAGE)?;
+    if action=="help" || action=="--help" { println!("{USAGE}"); return Ok(()); }
+    let mut values=std::collections::BTreeMap::new();
+    let mut confirm=false;
+    let mut i=0;
+    while i<rest.len() {
+        let key=rest[i].as_str();
+        if key=="--confirm" {
+            if confirm {return Err(USAGE.into());}
+            confirm=true;i+=1;continue;
+        }
+        if !matches!(key,"--config"|"--client"|"--session"|"--id"|"--decision") {return Err(USAGE.into());}
+        let value=rest.get(i+1).ok_or(USAGE)?.as_str();
+        if values.insert(key,value).is_some() {return Err(USAGE.into());}
+        i+=2;
+    }
+    let config=Path::new(values.get("--config").ok_or(USAGE)?);
+    let uid=rustix::process::geteuid().as_raw();
+    if uid==0 || rustix::process::getuid().as_raw()!=uid {return Err("Local unprivileged operator required".into());}
+    let guard=crate::http::operator::PolicyFile::try_admit(config).map_err(|_|"Private authorization storage unavailable")?;
+    let _settings=guard.snapshot()?;
+    let storage=Storage::open(config).map_err(|e|e.code())?;
+    let mut registry=storage.load().map_err(|e|e.code())?;
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"Clock unavailable")?.as_secs();
+    if expire_humans(&mut registry,now) {storage.save(&registry,false,false,true).map_err(|e|e.code())?;}
+    if action=="list" && values.len()==1 && !confirm {
+        let rows:Vec<_>=registry.sessions.iter().flat_map(|r|r.human_requests.iter().map(move |request|
+            json!({"client":hex(&r.client),"session_id":hex(&r.owner),"request":request}))).collect();
+        println!("{}",json!({"requests":rows,"executes":false}));
+        return Ok(());
+    }
+    if action!="resolve" || values.len()!=5 || !confirm {return Err(USAGE.into());}
+    let client=values.get("--client").ok_or(USAGE)?;
+    let session=values.get("--session").ok_or(USAGE)?;
+    let id=values.get("--id").ok_or(USAGE)?;
+    let decision=human::RequestState::operator(values.get("--decision").ok_or(USAGE)?).map_err(|e|e.code())?;
+    let record=registry.sessions.iter_mut().find(|r|hex(&r.client)==*client && hex(&r.owner)==*session).ok_or("SESSION_ACCESS_DENIED")?;
+    let request=record.human_requests.iter_mut().find(|r|r.id==*id).ok_or("SESSION_ACCESS_DENIED")?;
+    request.resolve(decision,now,uid).map_err(|e|e.code())?;
+    storage.save(&registry,false,false,true).map_err(|e|e.code())?;
+    println!("{}",json!({"id":id,"state":decision,"executes":false}));
+    Ok(())
 }
 
 #[cfg(test)]

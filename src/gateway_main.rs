@@ -73,6 +73,7 @@ const HELP: &str = "Veyl — local-first MCP gateway
   veyl ui        Open dashboard
   veyl clients   List clients
   veyl goal      Manage goals
+  veyl human-requests  Inspect or decide inert human requests
   veyl update    Update Veyl
 
 Use veyl help <command> for options, or veyl help advanced.";
@@ -184,6 +185,10 @@ fn text_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
 }
 
 fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "human-requests") {
+        return tools::provider_sessions::operator_cli(&text_args(args)?[1..]);
+    }
     #[cfg(all(target_os = "linux", feature = "test-hooks"))]
     if args == ["--code-mode-worker-hang"] {
         return jobs::code_mode_worker(true).map_err(|_| "Code Mode sandbox unavailable".to_owned());

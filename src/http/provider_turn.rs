@@ -173,7 +173,7 @@ pub(super) fn supported(tool: Tool, client: &Client) -> bool {
                 | Tool::ProjectCheckpoint
                 | Tool::CosExecCommand
                 | Tool::CosWriteStdin
-                | Tool::CosUpdatePlan | Tool::CosSessionFinish | Tool::CosUsage | Tool::CosAgents | Tool::CosCodeMode
+                | Tool::CosUpdatePlan | Tool::CosSessionFinish | Tool::CosUsage | Tool::CosAgents | Tool::CosCodeMode | Tool::CosAskUser | Tool::CosUserRequestStatus
         )
 }
 
@@ -259,7 +259,7 @@ pub(super) fn dispatch(
                 .is_some_and(|o| path.starts_with(&o.state_dir))
     };
     let control = if tool.is_cos_session() {
-        match Control::session_tool(tool, args) {
+        match Control::session_tool(tool, args, &root, &allowed) {
             Ok(control) => Some(control),
             Err(error) => return session_error(error),
         }
@@ -284,7 +284,7 @@ pub(super) fn dispatch(
     // The durable registry lock spans admission, checkpoint capture, mutation,
     // and outcome publication. It also serializes continuation rebinds against
     // any old frontend request, including a disconnected HTTP caller.
-    let keep_turn = matches!(tool, Tool::CosWriteStdin | Tool::CosUpdatePlan | Tool::CosUsage | Tool::CosAgents) ||
+    let keep_turn = matches!(tool, Tool::CosWriteStdin | Tool::CosUpdatePlan | Tool::CosUsage | Tool::CosAgents | Tool::CosAskUser | Tool::CosUserRequestStatus) ||
         tool==Tool::ProjectCheckpoint && args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("list");
     let bytes = match account(client,args) {
         Ok(bytes) => bytes,

@@ -70,6 +70,8 @@ pub enum Tool {
     CosUsage,
     CosAgents,
     CosCodeMode,
+    CosAskUser,
+    CosUserRequestStatus,
     JobWait,
     TaskRun,
     ProcessStart,
@@ -105,7 +107,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 96] = [
+    pub const ALL: [Self; 98] = [
         Self::ReadFile,
         Self::CosRead,
         Self::CosFind,
@@ -170,6 +172,8 @@ impl Tool {
         Self::CosUsage,
         Self::CosAgents,
         Self::CosCodeMode,
+        Self::CosAskUser,
+        Self::CosUserRequestStatus,
         Self::JobWait,
         Self::TaskRun,
         Self::ProcessStart,
@@ -275,6 +279,8 @@ impl Tool {
             Self::CosUsage => "usage",
             Self::CosAgents => "agents",
             Self::CosCodeMode => "exec",
+            Self::CosAskUser => "ask_user_to_run",
+            Self::CosUserRequestStatus => "user_request_status",
             Self::JobWait => "job_wait",
             Self::TaskRun => "task_run",
             Self::ProcessStart => "process_start",
@@ -365,7 +371,7 @@ impl Tool {
             Self::CreateDirectory => Action::WriteFile,
             Self::ExecCommand | Self::CosExecCommand => Action::RunShortJob,
             Self::CosWriteStdin => Action::ProcessInput,
-            Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents | Self::CosCodeMode => Action::ProjectCheckpoint,
+            Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents | Self::CosCodeMode | Self::CosAskUser | Self::CosUserRequestStatus => Action::ProjectCheckpoint,
             Self::JobWait => Action::JobStatus,
             Self::TaskRun => Action::StartJob,
             Self::ProcessStart => Action::ProcessStart,
@@ -480,7 +486,7 @@ impl Tool {
 
     /// These tools require an explicitly granted, signed provider session.
     pub fn is_cos_session(self) -> bool {
-        matches!(self, Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents)
+        matches!(self, Self::CosUpdatePlan | Self::CosSessionFinish | Self::CosUsage | Self::CosAgents | Self::CosAskUser | Self::CosUserRequestStatus)
     }
 
     pub fn in_yolo_preset(self, jobs: bool, skills: bool) -> bool {
@@ -531,6 +537,20 @@ impl Tool {
 
     pub fn schema(self) -> Value {
         match self {
+            Self::CosAskUser => json!({
+                "name":self.name(),"description":"Record an inert human request. Only the local operator may decide it; never executes a command.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["command","purpose"],"properties":{
+                    "command":{"type":"string","minLength":1,"maxLength":8192},"purpose":{"type":"string","minLength":1,"maxLength":300},
+                    "workdir":{"type":"string","maxLength":500},"constraints":{"type":"string","maxLength":300},
+                    "expected":{"type":"array","maxItems":10,"items":{"type":"string","maxLength":500}},
+                    "timeout_seconds":{"type":"integer","minimum":1,"maximum":86400,"default":3600}}},
+                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
+            }),
+            Self::CosUserRequestStatus => json!({
+                "name":self.name(),"description":"Inspect an owned request and expected-file existence, size and mtime only; never reads contents.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","pattern":"^ur_[0-9a-f]{12}$"}}},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}
+            }),
             Self::CosCodeMode => json!({
                 "name":"exec","description":"Execute a finite native structured program, not JavaScript. Only independently granted read_file/write_file, literal paths, previous zero-based step text references and optional equality condition. No processes, nesting, terminal tools or network. Signed provider turn required.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{
