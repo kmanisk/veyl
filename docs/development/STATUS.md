@@ -1,5 +1,11 @@
 # Gate 3d status
 
+## Phase 2A — negative-control cleanup (2026-12-01)
+
+Implemented, targeted tests pass (test-only cleanup). Reviewed e565f74..2b119300: exactly four documentation files (+13 each) and tests/upstream_workspace_jobs.py (+8/-2); no Rust, Cargo, locked-test or hash file changes. Removed lines were the regex-derived NATIVE inventory expression and tools=sorted(NATIVE), not assertions. The replacement still explicitly grants session controls in the legacy fixture but checks exact inventory plus each denied call. OAuth harness correction was invocation only. No locked external tests or pins changed by this work; their independent reproduction remains outstanding.
+
+Strengthened tests/cos_sessions.py within the existing seven cases: correctly signed foreign-client recovery with the actual primary cursor is denied; foreign plan stays separate; session_finish checks all observed newly created descendant PID/start-time identities including zombies and two tagged children, not just argv; agents rejects spawn, message, finish and delegate. Existing invalid statuses, duplicate in_progress, terminal mutation denial and usage isolation assertions retained. Prior UID-1000 targeted job mx4lkyda-sf9n0g exited 0: 5/5 release and 7/7 hook (both SIGKILL publication boundaries). mx4ll7md-oswdy4 exited 0: 2/2 Rust and normal Clippy. Fresh normal and release warning-denied Clippy mx4ls7xh-7ds9oa exited 0. Preflight mx4lrwe6-8kd0sq exited 0 under UID 1000, exact 2A binary unchanged, Cargo manifests identical to v0.9.3. No production changes or independent certification.
+
 ## Phase 2A — final completed-scope verification (2026-12-01)
 
 Implementation commit e565f74ffc66f3701bb6aa210e15e3e2ccc73615. Full Phase 2 remains PARTIAL: 2B Code Mode, 2C human request/status, and 2D generated-image export not implemented under the stop rule. Independent BridgeDev reproduction by the operator remains pending; no overall certification or production readiness claim.

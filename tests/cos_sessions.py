@@ -4,6 +4,8 @@ import http.client
 import json
 import os
 import signal
+import time
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -62,6 +64,17 @@ class Sessions(cc.Assertions, unittest.TestCase):
             {"plan":[],"session_id":plan["session_id"]},
         ]:
             self.reject("update_plan",invalid,"CONTINUATION_INVALID_ARGUMENTS")
+        # A correctly signed foreign client must not recover or replace the
+        # primary client's actual durable plan, even with its recovery cursor.
+        other,binding=p.connect(pf.OTHER_TOKEN)
+        recover=p.message(pt.TOOL,{"action":"recover_session","cursor":plan["recovery_cursor"],"confirm":True})
+        p.denied(p.send(recover,p.proof(recover,p.number+1,2,binding=binding),other,pf.OTHER_TOKEN),"SESSION_ACCESS_DENIED")
+        foreign=p.message("update_plan",{"plan":[{"step":"foreign","status":"completed"}]})
+        result=p.send(foreign,p.proof(foreign,1,binding=binding),other,pf.OTHER_TOKEN)
+        self.assertFalse(result["isError"],result)
+        foreign_plan=json.loads(result["content"][0]["text"])
+        self.assertNotEqual(foreign_plan["session_id"],plan["session_id"])
+        self.assertEqual(foreign_plan["plan"]["plan"],[{"step":"foreign","status":"completed"}])
         after = self.ok(pt.TOOL,{"action":"session_status"})
         self.assertEqual(after["plan"],plan["plan"])
         recovered = self.restart(after["recovery_cursor"])
@@ -71,13 +84,57 @@ class Sessions(cc.Assertions, unittest.TestCase):
 
     def test_finish_stops_child_and_is_terminal(self):
         p = self.p
+        def process_identities():
+            result={}
+            for proc in Path("/proc").iterdir():
+                if not proc.name.isdecimal():
+                    continue
+                try:
+                    fields=(proc/"stat").read_text().rsplit(")",1)[1].split()
+                    result[int(proc.name)]=(int(fields[1]),int(fields[19]))
+                except (FileNotFoundError,ProcessLookupError,PermissionError):
+                    continue
+            return result
+
+        def descendants():
+            identities=process_identities()
+            parents={p.proc.pid}
+            owned={}
+            while True:
+                added={pid:stamp for pid,(parent,stamp) in identities.items()
+                       if parent in parents and pid not in parents}
+                if not added:
+                    return owned
+                owned.update(added)
+                parents.update(added)
+
+        baseline=descendants()
         tag = "veyl-cos-finish-" + self.f.base.name
+        child_tag=tag+"-child"
         p.number += 1
-        msg = p.message("exec_command",{"cmd":"(sleep 4; printf late > a.txt) & exec -a "+tag+" /usr/bin/sleep 60","yield_time_ms":500})
+        msg = p.message("exec_command",{"cmd":"(sleep 4; printf late > a.txt) & bash -c 'exec -a "+child_tag+" /usr/bin/sleep 60' & exec -a "+tag+" /usr/bin/sleep 60","yield_time_ms":500})
         cmd = self.structured(p.send(msg,p.proof(msg,p.number)))
         self.live(tag)
+        self.live(child_tag)
+        owned={pid:stamp for pid,stamp in descendants().items() if baseline.get(pid)!=stamp}
+        tagged={int(proc.name) for marker in (tag,child_tag) for proc in cc.processes(marker)}
+        self.assertTrue(tagged.issubset(owned),(tagged,owned))
+        self.assertGreaterEqual(len(owned),2,owned)
         completion = self.ok("session_finish",{"summary":"done"})
         self.gone(tag)
+        self.gone(child_tag)
+        # Check exact process identities (including zombies), not only argv
+        # markers, so a renamed child or orphan cannot satisfy the assertion.
+        def survivors():
+            current=process_identities()
+            return {pid:stamp for pid,stamp in owned.items()
+                    if pid in current and current[pid][1]==stamp}
+        deadline=time.monotonic()+5
+        while survivors() and time.monotonic()<deadline:
+            time.sleep(.05)
+        self.assertEqual(survivors(),{})
+        self.assertEqual({pid:stamp for pid,stamp in descendants().items()
+                          if baseline.get(pid)!=stamp},{})
         self.assertEqual(completion["completion"]["summary"],"done")
         self.reject("write_file",{"path":"a.txt","content":"denied","overwrite":True},"SESSION_FINISHED")
         self.reject("update_plan",{"plan":[]},"SESSION_FINISHED")
@@ -108,7 +165,8 @@ class Sessions(cc.Assertions, unittest.TestCase):
         own = self.ok("agents",{"action":"status"})
         self.assertFalse(own["delegation_enabled"])
         self.assertEqual([s["session_id"] for s in own["sessions"]],[report["session_id"]])
-        self.reject("agents",{"action":"spawn"},"CONTINUATION_INVALID_ARGUMENTS")
+        for action in ("spawn","message","finish","delegate"):
+            self.reject("agents",{"action":action},"CONTINUATION_INVALID_ARGUMENTS")
         self.reject("agents",{"action":"status","session_id":report["session_id"]},"CONTINUATION_INVALID_ARGUMENTS")
         other,binding=p.connect(pf.OTHER_TOKEN)
         msg=p.message("usage",{})
