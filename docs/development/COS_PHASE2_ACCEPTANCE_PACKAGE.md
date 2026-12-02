@@ -1,5 +1,9 @@
 # Phase 2 independent acceptance package
 
+## Final narrow Phase 2 scope checkpoint — 2026-12-02
+
+See [COS_PHASE2_FINAL_DISPOSITION.md](COS_PHASE2_FINAL_DISPOSITION.md): all 66 historical raw failures individually matched to prior dispositions/current coverage, all 15 M8 registry roles, seven explicit proposed Phase 4 deployment deferrals. Previous predefined 120-pair loaded benchmark frozen PASS (p50 upper 1.04787285, p95 upper 1.06785038); original inconclusive retained, no further replay. Fresh read-only browser package mount corrected missing executable but candidate and baseline remain red at DIFFERENT readiness stages (dashboard visibility/page discovery). Private daemon preflight confirms UID65534 root mapping and no real manager/cgroup. Real deployment tests deferred, not passed. Current unified_yolo 8/8; supplemental strict native audit all-record tagging assertion fails identically on both exact releases (staging metadata lacks mode). Separate runtime mode tags, chain verify and audit-unavailable mutation denial controls succeeded on both. Initial missing-overwrite probe failure retained. No production source/test/pin change. Independent certification PARTIAL pending reviewer acceptance of historical/surviving-invariant dispositions, fixed 120-pair confirmation and deployment scope. No Phase3A implementation or promotion.
+
 Prepared 2026-12-02. **UNVERIFIED BY AN INDEPENDENT PARTY.** This is a reproducible handoff, not an independent acceptance result. No Phase 3 implementation before a separate ChatGPT reviewer records an explicit Phase 2 PASS in HANDOFF.md. Prior local same-agent evidence is useful but cannot self-certify. Owner's RSS decision is [COS_RSS_BUDGET.md](COS_RSS_BUDGET.md); the measured regression remains in the record.
 
 ## Immutable subject and local evidence
