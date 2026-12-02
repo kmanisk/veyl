@@ -1,5 +1,6 @@
 //! Operator-configured MCP upstreams. Upstreams never inherit client credentials.
 pub(crate) mod admin;
+mod backoff;
 mod cancellation;
 pub(crate) use cancellation::Cancellation;
 mod http;
@@ -447,7 +448,11 @@ impl Catalog {
                                 "description":"Optional explicit resource-only app bundle under /upstream/bundle. Opens it and inspects the relative archive path in one isolated connection."
                             }));
                         }
-                        value["name"] = json!(qualified(id, &name));
+                        let public = qualified(id, &name);
+                        if Tool::parse(&public).is_some() {
+                            continue;
+                        }
+                        value["name"] = json!(public);
                         result.push(value);
                     }
                     if result.len() >= MAX_TOOLS {
@@ -652,6 +657,7 @@ impl Catalog {
         result.map_err(|error| match error.kind() {
             _ if oauth::reauth_required(&error) => oauth::REAUTH,
             io::ErrorKind::TimedOut => "Upstream call timed out",
+            _ if backoff::is_cooldown(&error) => "Upstream cooldown active; retry within 30 seconds",
             io::ErrorKind::Interrupted => "Upstream call cancelled",
             io::ErrorKind::PermissionDenied => {
                 "Upstream input outside granted workspace or invalid"
@@ -684,6 +690,7 @@ impl Catalog {
                     // The operator probe reports a bounded reason; never echo provider frames.
                     let reason = match error.to_string().as_str() {
                         "MCP response too large" => "response exceeded frame budget",
+                        "Upstream cooldown active" => "provider cooldown active",
                         "Invalid upstream tool name" => "invalid tool name",
                         "Duplicate upstream tool name" => "duplicate tool name",
                         "Invalid upstream tools list" => "invalid tool inventory",
@@ -879,6 +886,7 @@ pub(crate) fn server_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 24
         && !name.contains("__")
+        && !name.ends_with('_')
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
@@ -965,6 +973,35 @@ fn with_link_budget<T>(
     if let Some(token) = inputs.cancellation {
         token.check()?;
     }
+    // Existing HTTP credential admission remains separate. Descriptor-scoped
+    // workers may exit on a stale/denied input: never turn that client-specific
+    // refusal into a shared provider health failure. No automatic replay.
+    let generation = if matches!(server.transport, Transport::Stdio { .. })
+        && inputs.workspace.is_none()
+        && inputs.scratch.is_none()
+    {
+        let generation = backoff::Generation::read(config)?;
+        backoff::check(generation, id)?;
+        Some(generation)
+    } else {
+        None
+    };
+    let result = open_link(config, id, server, overall, budget, inputs, f);
+    if let Some(generation) = generation {
+        backoff::observe(generation, id, &result)?;
+    }
+    result
+}
+
+fn open_link<T>(
+    config: &Path,
+    id: &str,
+    server: &Server,
+    overall: Instant,
+    budget: Duration,
+    inputs: LinkInputs<'_>,
+    f: impl FnOnce(&mut Link<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     let deadline = overall.min(Instant::now() + budget);
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
@@ -1029,13 +1066,13 @@ fn with_link_budget<T>(
             "initialize",
             json!({"protocolVersion":VERSION,"capabilities":{},
             "clientInfo":{"name":"Veyl","version":env!("CARGO_PKG_VERSION")}}),
-        )?;
+        ).map_err(backoff::startup)?;
         let version = http::version(&result["protocolVersion"])
             .ok_or_else(|| io::Error::other("Unsupported upstream protocol"))?;
         if let Connection::Http(http) = &mut link.connection {
             http.negotiate(version);
         }
-        link.notify()?;
+        link.notify().map_err(backoff::startup)?;
         f(&mut link)
     })();
     if let Connection::Http(http) = &mut link.connection {
@@ -1120,6 +1157,8 @@ impl Link<'_> {
 
     fn discover(&mut self) -> io::Result<BTreeMap<String, Value>> {
         let mut tools = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut catalog_bytes = 0_usize;
         let mut params = json!({});
         for _ in 0..4 {
             let result = self.request("tools/list", params)?;
@@ -1132,13 +1171,19 @@ impl Link<'_> {
                     .as_str()
                     .filter(|name| tool_name(name))
                     .ok_or_else(|| io::Error::other("Invalid upstream tool name"))?;
+                if !seen.insert(name.to_owned()) {
+                    return Err(io::Error::other("Duplicate upstream tool name"));
+                }
                 if Tool::parse(name).is_some()
-                    || tools.len() >= MAX_TOOLS
                     || !tool["inputSchema"].is_object()
                     || tool["inputSchema"]["type"] != "object"
                     || tool["inputSchema"].to_string().len() > 4096
+                    || !bounded_schema(&tool["inputSchema"], 32)
                 {
                     continue;
+                }
+                if tools.len() >= MAX_TOOLS {
+                    return Err(io::Error::other("Upstream tool limit exceeded"));
                 }
                 let description = tool["description"]
                     .as_str()
@@ -1146,9 +1191,15 @@ impl Link<'_> {
                     .chars()
                     .take(512)
                     .collect::<String>();
-                if tools.insert(name.to_owned(), json!({"name":name,"description":description,"inputSchema":tool["inputSchema"]})).is_some() {
-                    return Err(io::Error::other("Duplicate upstream tool name"));
+                let entry = json!({"name":name,"description":description,"inputSchema":tool["inputSchema"]});
+                // Preserve REA's reviewed discovery allowance, never its
+                // result-frame limit. Include separators in the projection.
+                catalog_bytes = catalog_bytes.saturating_add(entry.to_string().len()).saturating_add(1);
+                let limit = if self.rea_bundle { REA_DISCOVERY_FRAME } else { MAX_FRAME };
+                if catalog_bytes > limit {
+                    return Err(io::Error::other("Upstream catalog size exceeded"));
                 }
+                tools.insert(name.to_owned(), entry);
             }
             let Some(cursor) = next_cursor else {
                 return Ok(tools);
@@ -1160,6 +1211,22 @@ impl Link<'_> {
             params = json!({"cursor":cursor});
         }
         Err(io::Error::other("Upstream discovery exceeded page limit"))
+    }
+}
+
+// Depth is bounded before recursively traversing a provider-supplied schema.
+fn bounded_schema(value: &Value, remaining: u8) -> bool {
+    match value {
+        Value::Object(map) if remaining > 0 => map.iter().all(|(key, value)| {
+            if key == "$ref" || key == "$dynamicRef" {
+                value.as_str().is_some_and(|reference| reference.starts_with('#'))
+            } else {
+                bounded_schema(value, remaining - 1)
+            }
+        }),
+        Value::Array(list) if remaining > 0 => list.iter().all(|value| bounded_schema(value, remaining - 1)),
+        Value::Object(_) | Value::Array(_) => false,
+        _ => true,
     }
 }
 
