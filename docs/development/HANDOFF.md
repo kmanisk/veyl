@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Owner closure of Phase 2 — 2026-12-02
+
+**Phase 2 COMPLETE (owner accepted). Phase 3 candidate development authorized.** The owner explicitly closes Phase 2 and directs continuation without another review or benchmark. Independent functional/security verification at 0d2b62f8df4efb476267605333c5f4dc998f609a is accepted; the sole outstanding strict paired allocation comparison is superseded by the owner-approved bounded allocation criterion in COS_PHASE3_DESIGN.md. All candidate samples satisfy unchanged ceilings 2112/5675/10815/3308 B and medians <= same-trial reference maxima. Recomputed independent 42/18/18 raw trials without rerunning; restore positive pairs +9 and +384 B and both binaries' variability remain recorded; cause not established. The original paired failure remains historical evidence, not rewritten as a pass. This is owner closure based on independent evidence, not a newly issued independent reviewer certificate. No remaining Phase 2 development blocker. All seven accepted Phase 4 deployment deferrals remain mandatory before promotion. Phase 3A-1 checkpoint e96820b verified locally (5 lifecycle and 16 existing regressions, Clippy and footprint); actual policy crash hooks and in-flight revoke/re-add coverage remain open within Phase 3, not Phase 2. No production change. Earlier pending-gate statements below are historical and superseded by this decision.
+
 ## Phase 3A-1 registration and lazy stdio checkpoint — 2026-12-02
 
 Candidate-only continuation authorized by owner; independent Phase 2 acceptance still PARTIAL (paired allocation disposition pending despite amended arithmetic). Preserve prior independent review below verbatim. No independent Phase 3 acceptance or production promotion.
