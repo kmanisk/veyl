@@ -401,15 +401,16 @@ impl Catalog {
             if grants.is_some_and(|grants| !grants.servers.contains(id) || server.disabled) {
                 return None;
             }
-            Some(json!({
-                "id": id, "enabled": !server.disabled,
-                "transport": match &server.transport {
-                    Transport::Stdio {..} => "stdio",
-                    Transport::Http {uri, ..} => uri.scheme_str().unwrap_or("http"),
-                },
-                "credentials": server.oauth.is_some() || matches!(server.transport, Transport::Http {use_token: true, ..}),
-            }))
+            Some(server.status(id))
         }).collect())
+    }
+
+    /// Metadata only: does not connect to or launch the registered server.
+    pub(crate) fn status(&self, id: &str) -> Result<Value, String> {
+        self.0
+            .get(id)
+            .map(|server| server.status(id))
+            .ok_or_else(|| "Unknown upstream server".into())
     }
 
     pub fn discover(&self, config: &Path, grants: &Grants, principal: Option<OAuthPrincipal<'_>>) -> Vec<Value> {
@@ -729,6 +730,19 @@ pub(crate) fn oauth_manifest(bytes:&[u8])->Result<Value,String>{
 }
 
 impl Server {
+    fn status(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "enabled": !self.disabled,
+            "transport": match &self.transport {
+                Transport::Stdio { .. } => "stdio",
+                Transport::Http { uri, .. } => uri.scheme_str().unwrap_or("http"),
+            },
+            "credentials": self.oauth.is_some()
+                || matches!(self.transport, Transport::Http { use_token: true, .. }),
+        })
+    }
+
     fn parse(raw: &Value) -> Result<Self, String> {
         let fields = raw
             .as_object()

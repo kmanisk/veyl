@@ -17,7 +17,7 @@ use crate::http::operator::{PolicyFile, policy_sha256, verify_approvals};
 
 pub(crate) const OAUTH_SCOPE_REBIND_MARKER: &str = "@oauth-scope-rebind";
 
-const HELP: &str = "usage: veyl mcp-servers list | probe ID | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
+const HELP: &str = "usage: veyl mcp-servers list | status ID | probe ID | register-stdio ID /absolute/COMMAND [ARGS...] | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     if args == ["--help"] {
@@ -491,7 +491,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
     if rustix::process::geteuid().is_root() {
         return Err("Use the local unprivileged operator identity".into());
     }
-    let exclusive = !matches!(params, ["list"] | ["probe", _]);
+    let exclusive = !matches!(params, ["list"] | ["status", _] | ["probe", _]);
     let policy = PolicyFile::lock(path, exclusive)?;
     let bytes = policy.bytes()?;
     let settings = parse_clients(path, &bytes)?;
@@ -503,6 +503,12 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
     }
     if params == ["list"] {
         return Ok(json!({"servers":settings.upstreams.listing(None)}));
+    }
+    if let ["status", id] = params {
+        if !server_name(id) {
+            return Err("Invalid upstream server identifier".into());
+        }
+        return settings.upstreams.status(id);
     }
     let ledger = settings
         .audit_log
@@ -552,7 +558,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             ("restrict", "", Some(*principal), None)
         }
         [
-            op @ ("add-stdio" | "add-bundle" | "add-http"),
+            op @ ("register-stdio" | "add-stdio" | "add-bundle" | "add-http"),
             id,
             command,
             args @ ..,
@@ -562,6 +568,12 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
                 ("add-http", [address]) => {
                     json!({"transport":"http","url":command,"connect_ip":address})
                 }
+                ("register-stdio", _) => json!({
+                    "transport": "stdio",
+                    "command": command,
+                    "args": args,
+                    "enabled": false,
+                }),
                 ("add-stdio", _) => json!({"transport":"stdio","command":command,"args":args}),
                 ("add-bundle", _) => {
                     json!({"transport":"stdio","command":command,"args":args,"runtime_bundle":true})

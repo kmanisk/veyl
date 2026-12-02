@@ -135,3 +135,7 @@ The installed report implementation can rebuild the prepared addon. Cargo
 in its scratch sandbox runs offline with one build job. Use an already
 self-contained crate or supply local vendored dependencies as part of the
 prepared crate.
+
+## Disabled-by-default local registration (Phase 3 candidate)
+
+veyl mcp-servers register-stdio ID /absolute/COMMAND [ARGS...] --config PATH registers a disabled server without granting client access or launching it. veyl mcp-servers status ID --config PATH reads catalog metadata (not a health probe). Enable and grant explicit tool access via existing local commands. Existing add-stdio defaults remain unchanged for compatibility. An admitted discovery/call starts a one-shot isolated provider; it does not create a resident service. See development/COS_PHASE3_DESIGN.md for acceptance scope.
