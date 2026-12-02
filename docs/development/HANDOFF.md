@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Phase 3 design-only checkpoint — 2026-12-02
+
+[COS_PHASE3_DESIGN.md](COS_PHASE3_DESIGN.md) records the owner-prioritized 3A upstream/plugin lifecycle and contracts, 3B Linux native boundary (Windows/Termux deferred), 3C optional provider adapter with Rust fake only (real browser deferred; no approval automation), 3D Sway-first minimal required local operator workflow (desktop control deferred), and Goals/Jobs scheduling mapping without a daemon. Includes goals/non-goals, security/footprint, tests, exit criteria, cut lines and final matrix. New feature implementation is NOT started. The only remaining Phase 2 implementation blocker is independent locked acceptance, not the owner-waived RSS optimization target. No independent PASS has been recorded in HANDOFF.md. Stop at the implementation gate; first future action is separate Phase 2 acceptance for f368889 and exact ELF. First 3A checkpoint must report matched RSS/PSS/Private_Clean and review tripwire before proceeding.
+
 ## Phase 2 independent acceptance handoff — 2026-12-02
 
 [Acceptance package](COS_PHASE2_ACCEPTANCE_PACKAGE.md) identifies the unchanged f368889 implementation and exact release/hook ELFs, manifests, 39 legacy/Step 1/three-mode and 15 separate pending M8 pin hashes, replay inputs/commands, strict gate results and remaining reviewer work. Pin integrity checked only; independent execution not performed. All independent items unverified. The RSS waiver applies to feature work only; strict file-read equivalence, allocator/security/test gates remain. Do not begin Phase 3 implementation until a separate ChatGPT reviewer records Phase 2 PASS in HANDOFF.md for this subject.
