@@ -26,6 +26,32 @@ const CREATE: OFlags = OFlags::WRONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+// Test-only interruption points. Never compiled into shipped release builds.
+#[cfg(feature = "test-hooks")]
+fn pause_upstream_policy_edit(marker: &str, phase: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !marker.starts_with("upstream:")
+        || std::env::var("VEYL_TEST_UPSTREAM_POLICY_PHASE")
+            .ok()
+            .as_deref()
+            != Some(phase)
+    {
+        return Ok(());
+    }
+    let path = std::env::var_os("VEYL_TEST_UPSTREAM_POLICY_MARKER")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing crash marker"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(phase.as_bytes())?;
+    file.sync_all()?;
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    Ok(())
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Mode {
     Standard,
@@ -438,11 +464,20 @@ impl PolicyFile {
             self.begin(marker)
                 .map_err(|_| "Cannot persist policy transaction marker")?;
         }
+        #[cfg(feature = "test-hooks")]
+        pause_upstream_policy_edit(marker, "before_publish")
+            .map_err(|_| "Cannot publish policy crash-test marker")?;
         if self.replace(&candidate).is_err() {
             let _ = record(AuditPhase::Uncertain);
             return Err("Policy update requires local command recovery".into());
         }
+        #[cfg(feature = "test-hooks")]
+        pause_upstream_policy_edit(marker, "after_publish")
+            .map_err(|_| "Cannot publish policy crash-test marker")?;
         record(AuditPhase::Success).map_err(|_| "Policy update requires local command recovery")?;
+        #[cfg(feature = "test-hooks")]
+        pause_upstream_policy_edit(marker, "after_audit")
+            .map_err(|_| "Cannot publish policy crash-test marker")?;
         self.finish()
             .map_err(|_| "Policy update requires local command recovery")?;
         Ok(())
