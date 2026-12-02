@@ -7,6 +7,8 @@ use std::{path::PathBuf, sync::Mutex};
 #[cfg(target_os = "linux")]
 use mcp_gateway::security::audit::{AuditAction, AuditLimits, AuditPhase, AuditSink, StageProof};
 #[cfg(target_os = "linux")]
+use mcp_gateway::security::policy::ExecutionMode;
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
@@ -214,7 +216,7 @@ impl MutationAudit {
         }
         let mut journal = MutationJournal {
             sink, principal, action: AuditAction::WriteFile, unix_seconds: at,
-            yolo: false, attempted: false, healthy: true, proof: None,
+            mode: ExecutionMode::Standard, attempted: false, healthy: true, proof: None,
         };
         let result = if matches!(args.get("action").and_then(Value::as_str),
             Some("preview_tree"|"restore_tree"|"batch_status"|"recover_batch_delete"))
@@ -265,7 +267,7 @@ impl MutationAudit {
                 return Err(tool_text(true,PROVIDER_CAPTURE_FAILED));
             }
             let mut journal=MutationJournal{sink,principal,action:AuditAction::ApplyPatch,unix_seconds:now,
-                yolo:false,attempted:false,healthy:true,proof:None};
+                mode:ExecutionMode::Standard,attempted:false,healthy:true,proof:None};
             let result=plan.publish(root,&mut journal);
             journal_healthy=journal.healthy;
             uncertain=matches!(result,Err(MutationError::Uncertain))||!journal_healthy;
@@ -306,7 +308,7 @@ impl MutationAudit {
         let record=|phase|sink.record_runtime_mode(principal,"save_image","standard",phase,now).is_ok();
         if !record(AuditPhase::Intent){*guard=None;return tool_text(true,"Audit intent unavailable");}
         let mut journal=MutationJournal{sink,principal,action:AuditAction::WriteFile,unix_seconds:now,
-            yolo:false,attempted:false,healthy:true,proof:None};
+            mode:ExecutionMode::Standard,attempted:false,healthy:true,proof:None};
         let result=(||{
             let export=super::image_export::Export::prepare(args,root,fence.2)?;
             if unix_seconds()>=expires || !self.capture_fenced(sink,root,principal,now,fence,Some((export.path,false))){
@@ -353,11 +355,6 @@ impl MutationAudit {
         unix_seconds: u64, policy: (mcp_gateway::security::policy::ExecutionMode,Option<usize>),
         fence: Option<CaptureFence<'_>>) -> Value {
         let (mode, checkpoint_limit) = policy;
-        let yolo = matches!(
-            mode,
-            mcp_gateway::security::policy::ExecutionMode::PersistentYolo
-                | mcp_gateway::security::policy::ExecutionMode::BroadYolo
-        );
         let Some(args) = args.and_then(Value::as_object) else {
             return tool_text(true, "Expected mutation arguments");
         };
@@ -475,7 +472,7 @@ impl MutationAudit {
             principal,
             action,
             unix_seconds,
-            yolo,
+            mode,
             attempted: false,
             healthy: true,
             proof: None,
@@ -616,7 +613,7 @@ struct MutationJournal<'a> {
     principal: &'a str,
     action: AuditAction,
     unix_seconds: u64,
-    yolo: bool,
+    mode: ExecutionMode,
     attempted: bool,
     healthy: bool,
     proof: Option<StageProof>,
@@ -637,22 +634,16 @@ impl MutationJournal<'_> {
     }
 
     fn record(&self, phase: AuditPhase, proof: Option<&StageProof>) -> bool {
-        if self.yolo {
-            return self
-                .sink
-                .record_yolo_mutation(self.principal, self.action, phase, self.unix_seconds, proof)
-                .is_ok();
-        }
-        match proof {
-            Some(proof) => {
-                self.sink
-                    .record_stage(self.principal, self.action, phase, self.unix_seconds, proof)
-            }
-            None => self
-                .sink
-                .record(self.principal, self.action, phase, self.unix_seconds),
-        }
-        .is_ok()
+        self.sink
+            .record_mutation_mode(
+                self.principal,
+                self.action,
+                phase,
+                self.unix_seconds,
+                proof,
+                self.mode,
+            )
+            .is_ok()
     }
 
     fn finish<T>(&mut self, result: Result<T, MutationError>) -> Result<T, MutationError> {
@@ -720,7 +711,7 @@ mod tests {
                 principal: "client",
                 action: AuditAction::WriteFile,
                 unix_seconds: 1,
-                yolo: false,
+                mode: ExecutionMode::Standard,
                 attempted: false,
                 healthy: true,
                 proof: None,
@@ -732,6 +723,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn mutation_mode_tags_preserve_legacy_ledger_and_reject_unadmitted_modes() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("audit.jsonl");
+        let sink = AuditSink::open(&path).unwrap();
+        sink.record("client", AuditAction::WriteFile, AuditPhase::Intent, 1)
+            .unwrap();
+        let legacy = fs::read(&path).unwrap();
+        for (mode, label, yolo) in [
+            (ExecutionMode::Standard, "standard", false),
+            (ExecutionMode::PersistentYolo, "legacy_scoped_yolo", true),
+            (ExecutionMode::BroadYolo, "broad_yolo", true),
+            (ExecutionMode::Yolo, "native_yolo", true),
+        ] {
+            let mut journal = Fixture::journal(&sink);
+            journal.mode = mode;
+            journal.prepare(None).unwrap();
+            journal.finish(Ok(())).unwrap();
+            let inspected = AuditSink::inspect(&path, true).unwrap();
+            let records = inspected["records"].as_array().unwrap();
+            for (record, phase) in records[records.len()-2..].iter().zip(["intent", "success"]) {
+                assert_eq!(record["effective_mode"], label);
+                assert_eq!(record["yolo"], yolo);
+                assert_eq!(record["phase"], phase);
+            }
+        }
+        let before = fs::read(&path).unwrap();
+        assert!(before.starts_with(&legacy));
+        for mode in [ExecutionMode::Disabled, ExecutionMode::YoloRequested] {
+            let mut journal = Fixture::journal(&sink);
+            journal.mode = mode;
+            assert!(journal.prepare(None).is_err());
+            assert!(!journal.healthy);
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(AuditSink::inspect(&path, true).unwrap()["sequence"], 9);
     }
 
     #[test]

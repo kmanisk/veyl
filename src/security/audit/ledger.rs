@@ -615,10 +615,24 @@ impl Ledger {
     }
 
     pub(super) fn append(&self, record: Value) -> io::Result<()> {
+        self.append_attributed(record, None)
+    }
+
+    pub(super) fn append_attributed(
+        &self,
+        mut record: Value,
+        mode: Option<(&str, bool)>,
+    ) -> io::Result<()> {
         self.transaction(|ledger| {
             let head = ledger.read_head()?.ok_or_else(invalid_audit)?;
             let segments = ledger.segments()?;
             let verified = ledger.current_snapshot(segments, head)?;
+            // Keep the small borrowed attribution out of the allocation-heavy
+            // snapshot check. Materialize both fields before hashing/appending.
+            if let Some((label, yolo)) = mode {
+                record["effective_mode"] = label.into();
+                record["yolo"] = yolo.into();
+            }
             ledger.append_locked(verified, record)
         })
     }

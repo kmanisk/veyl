@@ -14,6 +14,7 @@ use rustix::fs::{FileType, Stat, fstat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::policy::ExecutionMode;
 use ledger::Ledger;
 
 pub use crate::core::lifecycle::{AuditAction, AuditPhase};
@@ -104,6 +105,7 @@ enum EventDetails<'a> {
     File {
         proof: Option<&'a StageProof>,
         yolo: bool,
+        effective_mode: Option<&'static str>,
     },
     Job(JobAuditInfo<'a>),
 }
@@ -151,6 +153,7 @@ impl AuditSink {
             EventDetails::File {
                 proof: None,
                 yolo: false,
+                effective_mode: None,
             },
         )
     }
@@ -171,6 +174,7 @@ impl AuditSink {
             EventDetails::File {
                 proof: Some(proof),
                 yolo: false,
+                effective_mode: None,
             },
         )
     }
@@ -188,7 +192,46 @@ impl AuditSink {
             action,
             phase,
             unix_seconds,
-            EventDetails::File { proof, yolo: true },
+            EventDetails::File {
+                proof,
+                yolo: true,
+                effective_mode: None,
+            },
+        )
+    }
+
+    /// Journal an admitted mutation, including its durable staging proof.
+    /// Mode is supplied by trusted admission, never by request arguments.
+    pub fn record_mutation_mode(
+        &self,
+        principal: &str,
+        action: AuditAction,
+        phase: AuditPhase,
+        unix_seconds: u64,
+        proof: Option<&StageProof>,
+        mode: ExecutionMode,
+    ) -> io::Result<()> {
+        let effective_mode = match mode.audit_mode() {
+            Some("yolo") => "legacy_scoped_yolo",
+            Some(mode) => mode,
+            None if mode == ExecutionMode::Standard => "standard",
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "mutation mode is not admitted",
+                ));
+            }
+        };
+        self.record_event(
+            principal,
+            action,
+            phase,
+            unix_seconds,
+            EventDetails::File {
+                proof,
+                yolo: mode != ExecutionMode::Standard,
+                effective_mode: Some(effective_mode),
+            },
         )
     }
 
@@ -527,12 +570,19 @@ impl AuditSink {
             "unix_seconds": unix_seconds,
         });
         match details {
-            EventDetails::File { proof, yolo } => {
-                if yolo {
-                    event["yolo"] = true.into();
-                }
+            EventDetails::File {
+                proof,
+                yolo,
+                effective_mode,
+            } => {
                 if let Some(proof) = proof {
                     event["staging"] = serde_json::to_value(proof)?;
+                }
+                if let Some(mode) = effective_mode {
+                    return self.0.append_attributed(event, Some((mode, yolo)));
+                }
+                if yolo {
+                    event["yolo"] = true.into();
                 }
             }
             EventDetails::Job(details) => {
