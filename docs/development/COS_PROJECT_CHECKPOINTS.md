@@ -1,5 +1,9 @@
 # CoS project checkpoint hardening — 2026-11-30
 
+## Owner decision — 2026-12-02
+
+[RSS budget](COS_RSS_BUDGET.md): disabled-feature idle-RSS nonincrease gate **waived by owner for feature work**, not erased or reported as a success. 12,170 KiB vs 11,150 KiB (+9.15% difference of medians), below 25 MiB but above +3% optimization target. Review hold if disabled-feature median exceeds 25 MiB or one matched milestone adds >1.5 MiB; all milestones report RSS/PSS/Private_Clean, startup and read latency. Security, allocator ceilings, read equivalence, crash recovery, tests, Clippy and hardening remain strict. Phase 2 functional candidate is unchanged. Sole remaining Phase 2 implementation gate: independent locked acceptance by ChatGPT; prior same-agent reproduction is not that acceptance. Phase 3 design may proceed, implementation remains forbidden until independent acceptance explicitly recorded in HANDOFF.md. Order 3A upstream/plugins, 3B Linux platform, 3C optional browser contract, 3D required Wayland. Phase 4 consolidated independent audit/promotion checklist; Phase 5 optimization only on owner request. No production promotion. Prior 2026-12-01 report retained as historical evidence.
+
 ## Phase 2 clean-HEAD reproduction and footprint gate — BLOCKED (2026-12-01)
 
 Verified implementation HEAD f368889d4e0a27cbd77b2ad7f404c610ea42d38c (tree d8a30ddaf316696a1c3507925b697dfd8a057aab), base v0.9.3 9c1c030b03c917e8d2bdf0373dfbf479ef793cc7. UID 1000 exclusively via BridgeDev. Clean preflight mx4s0er1-6lxqqi exit 0. Recovered guarded Rust/Clippy job mx4r80sa-am2w4v exit 0: release 192/192 (53 library, 117 gateway, 3 parity/NightShift, 9 operator, 6 onboarding, 4 mutation; 0 ignored), normal and release --all-targets -- -D warnings both exit 0. Full clean-build reproduction mx4s2cmo-qxe8vb exit 0. The benchmark process exit is NOT the performance acceptance result.
