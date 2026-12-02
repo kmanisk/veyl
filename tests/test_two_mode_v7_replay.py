@@ -36,6 +36,12 @@ class Registry(unittest.TestCase):
             v7.verify_registry(self.registry, self.fixture)
 
     def test_duplicate_registry_entry_fails(self):
+        line = self.registry.read_text().splitlines()[0]
+        self.registry.write_text(line + "\n" + line + "\n")
+        with self.assertRaisesRegex(ValueError, "registry does not match"):
+            v7.verify_registry(self.registry, self.fixture)
+
+    def test_malformed_registry_entry_fails(self):
         self.registry.write_text(self.registry.read_text().splitlines()[0] + "\n" * 2)
         with self.assertRaises(ValueError):
             v7.verify_registry(self.registry, self.fixture)
