@@ -336,3 +336,25 @@ dedea9eac6d8610a18500211a303e318ade9ed0a4a3607ee90b97b18edde66f7  tests/guarded_
 ## Active replay correction (2026-12-02)
 
 The frozen adapter identity in the preceding historical package is retained as evidence of the original implementation, not permission to execute a known-wrong runner. See the new acceptance adapter correction in HANDOFF.md. Use the corrected candidate checkout for tests/prepare_locked_artifacts.py and tests/run_locked_acceptance.py together: their source identity must match the fresh prepared receipt. Verify the adapter SHA-256 b3886787cc81f368be67d0946018e9e66dc41b20a05eaf1e067f888e1f100ca6 and tests/test_locked_acceptance_binding.py SHA-256 363cf7a26fe90b49ea98daf06359923d88912428d4f14c399d0d07ff87e12301; run its 6 controls first. The implementation f368889 manifest still describes the exact original Rust subject; do not replace it with the corrected checkout's manifest. Review the test/docs-only diff, retain a separate corrected checkout manifest and rebuild with the guarded wrapper (test files are included in its fingerprint); compare uninstrumented ELF identity and record any mismatch. Do not overwrite or mutate the active independent review worktree. The corrected runner explicitly binds VEYL_BIN for the three-mode suite and verifies its selected executable before and after. Actual comparison produced six identical failed assertions on both v0.9.3 and Phase 2, so independent locked acceptance is not established. Preserve both failures; the frozen contract requires reviewer/owner disposition before Phase 3 implementation. Do not change the independent pin or silently omit it.
+
+## Recovered independently authored current-policy successor (2026-12-02)
+
+Do not create a new replacement for the old three-mode assertions. V7 and its fixture are already independently authored and registered. Preserve both the historical failures and successor results. New candidate-side replay adapter is not a locked test and cannot self-certify. From corrected candidate source, in the ordinary UID-1000 BridgeDev process path, run:
+
+~~~sh
+test "$(id -u)" = 1000 || exit 77
+set -euo pipefail
+CANDIDATES="$HOME/.local/share/veyl-development/candidates"
+V7="$CANDIDATES/unified-yolo.oBzNBOeR"
+python3 -B tests/test_two_mode_v7_replay.py
+python3 -B tests/test_locked_acceptance_binding.py
+python3 -B tests/replay_two_mode_v7.py \
+  --fixture "$V7/agy-two-mode.BkjEbfWl" \
+  --registry "$V7/agy-audit-logs/AGY_TWO_MODE_SHA256SUMS" \
+  --migration-baseline "$CANDIDATES/single-binary.WbADoDZC/release-0.6.1-beta/veyl" \
+  --release "$CANDIDATES/cos-project-checkpoints/phase2d-clean/veyl" \
+  --release-sha256 10c3c3f5e92433405cbdd5bd6d04436535adfbff815329c7e3c1da3a829f5b91 \
+  "$RUN/current-mode-v7"
+~~~
+
+RUN is the separately allocated review root from the previous steps. Actual candidate-side results 8/8 V7 twice, 5/5 permission-mode integration, 11/11 adapter controls; source hashes and original registry intact. See HANDOFF.md for evidence. The earlier three-mode test stays immutable and its six failures remain visible. Independent reviewer/owner disposition of applicable historical and pending M8 contracts remains necessary. The exact prior independent worktree f368889 passed Rust and both Clippy profiles; do not mistake that for independent locked acceptance. New candidate-side adapters change the guarded fingerprint; fresh build/receipt on the corrected source is required.
