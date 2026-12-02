@@ -29,3 +29,7 @@ Apply this change to the historical standalone reporting adapter that finishes w
 ```
 
 The candidate runner can be used in place of that adapter when the owner wants structured per-suite receipts and supplemental pin verification.
+
+## Explicit three-mode executable binding
+
+The corrected candidate-side runner passes VEYL_BIN explicitly to the staged selected release or receipt-bound debug binary and records verified SHA-256 before/after. Historical fallback paths are never acceptable. Run tests/test_locked_acceptance_binding.py before preparation. The frozen suite currently fails identically on matched v0.9.3 and Phase 2; see HANDOFF.md and the acceptance package. A separate reviewer/owner must resolve the historical contract; no locked pin changed.

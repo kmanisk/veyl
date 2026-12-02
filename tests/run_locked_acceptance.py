@@ -48,13 +48,24 @@ def verify_artifacts(root, receipt):
         raise ValueError("Prepared receipt does not cover all required artifacts")
 
 
-def run_suite(name, cmd, cwd, out, extra=None):
+def run_suite(name, cmd, cwd, out, extra=None, binary_binding=None):
+    # Frozen three-mode suite has a historical installed-binary fallback.
+    # Bind it explicitly to the selected staged executable, never that fallback.
+    if binary_binding is not None:
+        binary, expected_sha = binary_binding
+        if (not binary.is_absolute() or binary.is_symlink()
+                or not binary.is_file() or digest(binary) != expected_sha):
+            raise ValueError("Bound suite executable digest mismatch")
+        if extra and "VEYL_BIN" in extra:
+            raise ValueError("Cannot override bound suite executable")
     with tempfile.TemporaryDirectory(prefix="veyl-locked-home-") as root:
         env = dict(HOME=root, XDG_CONFIG_HOME=root + "/config", XDG_STATE_HOME=root + "/state",
                    XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}", PATH="/usr/bin:/bin",
                    LC_ALL="C.UTF-8", DBUS_SESSION_BUS_ADDRESS="unix:path=" + root + "/no-bus")
         if extra:
             env.update(extra)
+        if binary_binding is not None:
+            env["VEYL_BIN"] = str(binary)
         log = out / f"{name}.log"
         with log.open("xb") as stream:
             proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=stream,
@@ -71,6 +82,14 @@ def run_suite(name, cmd, cwd, out, extra=None):
     ignored = sum(int(s) for s in re.findall(r"; (\d+) ignored;", output))
     status = {"suite": name, "exit": code, "cases": cases, "skipped": skipped + ignored,
               "log": log.name, "pass": code == 0 and cases > 0 and not skipped and not ignored}
+    if binary_binding is not None:
+        try:
+            after = digest(binary) if binary.is_file() and not binary.is_symlink() else None
+        except OSError:
+            after = None
+        status.update(binary=str(binary), binary_sha256=expected_sha,
+                      binary_sha256_after=after)
+        status["pass"] = status["pass"] and after == expected_sha
     with (out / "suites.jsonl").open("a") as f:
         f.write(json.dumps(status) + "\n")
     print(json.dumps(status), flush=True)
@@ -124,7 +143,12 @@ def main():
             cmd = [sys.executable, "-I", "-B", "-c", code]
         else:
             cmd = [sys.executable, "-I", "-B", str(path)]
-        results.append(run_suite(path.stem, cmd, stage, out))
+        binding = None
+        if name == THREE[0]:
+            selected_sha = (args.release_sha256 if args.release
+                            else receipt["artifact_sha256"]["target/debug/veyl"])
+            binding = (bin_dir / "veyl", selected_sha)
+        results.append(run_suite(path.stem, cmd, stage, out, binary_binding=binding))
 
     for path, binary, flags in (
         (STEP1 / "evidence/receipt_binding_probe.py", hooks, ["ReceiptBinding"]),
