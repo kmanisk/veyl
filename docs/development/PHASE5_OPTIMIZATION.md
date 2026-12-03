@@ -1,6 +1,15 @@
 # Phase 5 — measured optimization
 
-**Phase 5 connector follow-up — PARTIAL (2026-12-03).** The exact
+**Phase 5 PARTIAL — OPEN (2026-12-03).**
+The exact 0.9.6 release is published, independently replayed and deployed.
+The original OAuth connection, plain read and both edit forms work. Phase
+5 is open pending live JSON delivery and revised schema discovery through
+the refreshed ChatGPT catalog.
+See [0.9.6 qualification](RELEASE_0.9.6_QUALIFICATION.md) for the
+release hashes, production recovery location, acceptance receipts and
+remaining limitations.
+
+**Historical Phase 5 connector follow-up (2026-12-03).** The exact
 staged 0.9.5 follow-up passed guarded build, runtime and rollback
 qualification. Physical reboot, automatic production startup and
 persistent OAuth continuity are verified on the published 0.9.5.
