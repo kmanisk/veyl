@@ -1,6 +1,6 @@
 [package]
 name = "veyl"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 default-run = "veyl"
 description = "A lightweight Linux MCP gateway with durable jobs, skills, and native monitoring"
@@ -9,7 +9,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["mcp", "linux", "gateway", "agents"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "assets/veyl.svg", "LICENSE*", "docs/*.md", "docs/development/TWO_MODE_ACCEPTANCE.md", "tests/**", "examples/nightshift_demo/**"]
+include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "assets/veyl.svg", "LICENSE*", "docs/*.md", "docs/development/TWO_MODE_ACCEPTANCE.md", "tests/**", "examples/**"]
 autobins = false
 
 [lib]

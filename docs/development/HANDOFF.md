@@ -1,5 +1,13 @@
 # Gateway Milestone 1 — Working Handoff
 
+**0.9.5 authenticated host upgrade PASS — 2026-12-03.** Exact staged
+ELF installed transactionally; managed Tailscale and existing authenticated
+MCP connection working. Policy unchanged, audit verified, zero unexpected
+restarts. Previous intermittent 0.9.4 timeout not reproduced; root cause
+unconfirmed. No readiness or security guard changes. See
+[release checkpoint](RELEASE_0.9.5_STAGING.md) for evidence and remaining
+package/publication/reconciliation gates.
+
 **Phase 5D operational requalification PASS — 2026-12-03.** The private
 Linux x86-64 bundle is ready for owner testing and approval. All seven
 deployment gates passed under the accepted current browser contract.
