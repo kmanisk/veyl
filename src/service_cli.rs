@@ -1209,25 +1209,72 @@ pub(crate) fn update_start(home: &Path, config: Option<&Path>, executable: &Path
     };
     manager(&["start", name])?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut last_failure = "no readiness probe completed";
     while std::time::Instant::now() < deadline {
         let state = query_unit_named(name)?;
-        let ready = (name != UNIT_VEYL || owns_listener(&state, listener))
+        let listener_owned = name != UNIT_VEYL || owns_listener(&state, listener);
+        let reachable = listener_owned
             && std::net::TcpStream::connect_timeout(&listener.into(), Duration::from_millis(200)).is_ok();
-        if state["ActiveState"] == "active"
-            && unit_matches(&state, &home.join(".config/systemd/user").join(name))
-            && running_binary(&state, executable)
-            && ready
-        {
-            return Ok(());
+        let active = state["ActiveState"] == "active";
+        let unit_verified = active
+            && unit_matches(&state, &home.join(".config/systemd/user").join(name));
+        let binary_verified = unit_verified && running_binary(&state, executable);
+        match readiness_failure(active, unit_verified, binary_verified, listener_owned, reachable) {
+            None => return Ok(()),
+            Some(reason) => last_failure = reason,
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err("Updated Veyl service did not become ready".into())
+    Err(format!("Updated Veyl service did not become ready (last probe: {last_failure})"))
+}
+
+// These are fixed diagnostic labels, not service output or configuration data.
+// The readiness predicate and short-circuiting checks are unchanged.
+fn readiness_failure(
+    active: bool,
+    unit_verified: bool,
+    binary_verified: bool,
+    listener_owned: bool,
+    reachable: bool,
+) -> Option<&'static str> {
+    if !active {
+        Some("service not active")
+    } else if !unit_verified {
+        Some("unit identity not verified")
+    } else if !binary_verified {
+        Some("running executable not verified")
+    } else if !listener_owned {
+        Some("expected listener ownership not verified")
+    } else if !reachable {
+        Some("listener TCP connection failed")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_diagnostics_preserve_all_admission_conditions() {
+        for bits in 0..32 {
+            let checks = [1, 2, 4, 8, 16].map(|mask| bits & mask != 0);
+            let [active, unit, binary, owned, reachable] = checks;
+            assert_eq!(
+                readiness_failure(active, unit, binary, owned, reachable).is_none(),
+                checks.into_iter().all(|check| check)
+            );
+        }
+        assert_eq!(
+            readiness_failure(true, true, true, false, false),
+            Some("expected listener ownership not verified")
+        );
+        assert_eq!(
+            readiness_failure(true, true, true, true, false),
+            Some("listener TCP connection failed")
+        );
+    }
 
     #[test]
     fn installed_service_state_requires_definite_inactivity() {

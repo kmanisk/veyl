@@ -2117,6 +2117,14 @@ fn dispatch_tools(
                 .filter(|tool| *tool!=Tool::CosExecCommand || !legacy_exec)
                 .map(|tool| {
                     let mut schema = tool.schema();
+                    #[cfg(target_os = "linux")]
+                    if tool == Tool::ReadFile {
+                        schema["description"] = "Read a UTF-8 file (maximum 65536 bytes). Default format is text; use format=json for an exact JSON-escaped text and byte-count result when the client trims whitespace.".into();
+                        schema["inputSchema"]["properties"]["format"] = serde_json::json!({
+                            "type": "string", "enum": ["text", "json"], "default": "text",
+                            "description": "Return plain text or a JSON object containing text and size_bytes; JSON preserves trailing whitespace through text-only connectors."
+                        });
+                    }
                     if tool==Tool::CosApplyPatch {
                         schema["name"]="apply_patch".into();
                     }
@@ -3099,10 +3107,22 @@ fn client_file_tool(
             .unwrap_or_else(|message|tool_text(true,message)));
     }
     if tool == Tool::ReadFile {
-        if args.len() != 1 {
-            return None;
+        if args.keys().any(|key| key != "path" && key != "format") {
+            return Some(tool_text(true, "Unexpected read_file argument"));
         }
+        let json_format = match args.get("format") {
+            None => false,
+            Some(Value::String(format)) if format == "text" => false,
+            Some(Value::String(format)) if format == "json" => true,
+            _ => return Some(tool_text(true, "read_file format must be text or json")),
+        };
         return Some(match root.read(relative) {
+            Ok(content) if json_format => {
+                let size_bytes = content.len();
+                tool_text(false, &serde_json::json!({
+                    "text": content, "size_bytes": size_bytes
+                }).to_string())
+            }
             Ok(content) => tool_text(false, &content),
             Err(message) => tool_text(true, message),
         });

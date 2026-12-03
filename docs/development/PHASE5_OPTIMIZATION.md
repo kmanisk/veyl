@@ -1,5 +1,13 @@
 # Phase 5 — measured optimization
 
+**Phase 5 connector follow-up — PARTIAL (2026-12-03).** The exact
+staged 0.9.5 follow-up passed guarded build, runtime and rollback
+qualification. Physical reboot, automatic production startup and
+persistent OAuth continuity are verified on the published 0.9.5.
+The owner selected the original production connector for
+post-upgrade JSON read acceptance. Release 0.9.6 qualification and
+Phase 5 lock remain open. See [connector follow-up](CONNECTOR_FOLLOWUP.md).
+
 ## Phase 5D final operational requalification — 2026-12-03
 
 **PASS for the tested Linux x86-64 deployment profile.** The exact 5C

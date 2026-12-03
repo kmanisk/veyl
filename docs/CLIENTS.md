@@ -33,6 +33,23 @@ The local dashboard can still inspect and approve grants. Existing low-level
 `veyl login`, `veyl oauth setup/run` and explicit `veyl connect --config PATH`
 remain available for established workflows.
 
+## Exact text reads on Linux HTTP
+
+The default `read_file` response is plain UTF-8 text. Some client
+adapters trim surrounding whitespace after receiving the MCP response.
+For whitespace-sensitive edits, opt in to the JSON representation:
+
+```json
+{"path":"relative/file.txt","format":"json"}
+```
+
+Decode the returned JSON object's `text` field and check `size_bytes`
+against its UTF-8 byte length. This preserves tabs, CRLF, trailing spaces
+and final newlines without requiring command execution. The default text
+format, read limits, scope and grants are unchanged. The optional format
+is advertised by the Linux HTTP gateway; it is not part of the legacy
+stdio contract.
+
 ## Existing bearer-authenticated connections
 
 Give each client an independent bearer and explicit tool grants. Connect

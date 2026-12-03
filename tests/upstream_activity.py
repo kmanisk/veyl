@@ -118,6 +118,10 @@ class UpstreamActivity(unittest.TestCase):
         # Mode approval does not by itself widen explicitly configured static upstream grants.
         self.denied("node-utils__ungranted_check")
         self.assertFalse(self.call("node-utils__permitted")["isError"])
+        self.f.cli("mcp-servers", "revoke", "primary", "node-utils", "permitted")
+        self.denied("node-utils__permitted")
+        self.denied("mcp_servers_call", {"name": "node-utils__permitted", "arguments": {}})
+        self.assertNotIn("node-utils__permitted", self.names())
 
     def test_explicit_server_wide_legacy_policy(self):
         self.f.doc["clients"][0].pop("allowed_server_tools")
