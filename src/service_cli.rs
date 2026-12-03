@@ -1148,24 +1148,41 @@ fn owns_listener(state: &Value, address: SocketAddrV4) -> bool {
         return false;
     };
     let expected = format!("{:08X}:{:04X}", u32::from_ne_bytes(address.ip().octets()), address.port());
-    let mut table = String::new();
-    if File::open(format!("/proc/{pid}/net/tcp"))
-        .and_then(|f| f.take(1_048_577).read_to_string(&mut table)).is_err()
-        || table.len() > 1_048_576
-    {
+    let Ok(table) = File::open(format!("/proc/{pid}/net/tcp")) else {
         return false;
-    }
-    let sockets: std::collections::HashSet<_> = table.lines().skip(1)
-        .filter_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            (fields.len() > 9 && fields[1] == expected && fields[3] == "0A")
-                .then(|| format!("socket:[{}]", fields[9]))
-        }).collect();
+    };
+    let Ok(sockets) = listener_sockets(table, &expected) else {
+        return false;
+    };
     if sockets.is_empty() { return false; }
     let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return false; };
     fds.take(1024).filter_map(Result::ok).any(|entry| {
         std::fs::read_link(entry.path()).ok().and_then(|path| path.to_str().map(|s| sockets.contains(s))) == Some(true)
     })
+}
+
+// A complete matching row is sufficient. Unrelated rows beyond the scan
+// budget cannot invalidate ownership of an already identified listener.
+fn listener_sockets(
+    source: impl Read,
+    expected: &str,
+) -> io::Result<std::collections::HashSet<String>> {
+    const SCAN_LIMIT: u64 = 1_048_576;
+    let mut table = String::new();
+    source.take(SCAN_LIMIT).read_to_string(&mut table)?;
+    Ok(table.split_inclusive('\n').skip(1).filter_map(|line| {
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let mut fields = line.split_whitespace();
+        let local_address = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        if local_address != expected || state != "0A" {
+            return None;
+        }
+        let inode = fields.nth(5)?;
+        Some(format!("socket:[{inode}]"))
+    }).collect())
 }
 
 pub(crate) fn update_stop(home: &Path, config: Option<&Path>, executable: &Path) -> Result<(), String> {
@@ -1255,6 +1272,23 @@ fn readiness_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_scan_accepts_complete_proof_in_large_tcp_table() {
+        const ADDRESS: &str = "0100007F:1CA3";
+        const LISTENER: &str = "0: 0100007F:1CA3 00000000:0000 0A 0:0 00:0 0 1000 0 31705";
+        const CONNECTED: &str = "1: 0100007F:1CA3 0100007F:BEEF 01 0:0 00:0 0 1000 0 31706\n";
+        let table = format!("header\n{LISTENER}\n{}", CONNECTED.repeat(20000));
+        assert!(table.len() > 1_048_576);
+        assert_eq!(
+            listener_sockets(table.as_bytes(), ADDRESS).unwrap(),
+            std::collections::HashSet::from(["socket:[31705]".to_owned()])
+        );
+        let truncated = format!("header\n{CONNECTED}{LISTENER}");
+        assert!(listener_sockets(truncated.as_bytes(), ADDRESS).unwrap().is_empty());
+        let out_of_budget = format!("header\n{}{LISTENER}\n", CONNECTED.repeat(20000));
+        assert!(listener_sockets(out_of_budget.as_bytes(), ADDRESS).unwrap().is_empty());
+    }
 
     #[test]
     fn readiness_diagnostics_preserve_all_admission_conditions() {
