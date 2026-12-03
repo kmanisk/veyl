@@ -71,19 +71,30 @@ to literal IPv4 loopback endpoints and carries no bearer credential. HTTPS
 requires a numeric connection IP if the URL uses a DNS name. For example,
 `mcp-servers add-http example https://mcp.example.org/mcp 192.0.2.10`. Veyl
 verifies the URL's certificate identity, uses the system CA bundle by
-default and does not follow redirects, proxies or DNS changes.
+default and does not follow redirects, proxies or DNS changes. URI fragments,
+link-local routes, unspecified/multicast/broadcast routes and the explicitly
+blocked metadata address are rejected before connection.
 
 For a credentialed HTTPS server, set `"use_token": true` in its entry using
-the local operator's private policy file. Provision the bearer in
-`.mcp-upstream-<id>.token` alongside the configuration using a secure local
-editor or secret manager. Use an operator-owned, mode 0600 regular file
-with one link. An optional `"private_ca": true` loads the PEM trust roots
-from `.mcp-upstream-<id>.ca.pem` under the same rules. Keep those files in
-the private state layout. Tokens are excluded from configuration JSON,
-browser responses, child environments, command-line arguments and audit
-records. Veyl rejects responses that directly reflect the configured
-credential. Prefer a distinct credential for each registered upstream and
-delete its sidecars separately when retiring that registration.
+the local operator's private policy file. For registrations carrying a
+registration identity, run `veyl mcp-servers credential-paths ID --config PATH`
+locally after configuring the endpoint and credential flags. The command
+returns the required sidecar paths, not their contents. Provision the bearer
+using a secure local editor or secret manager. Use an operator-owned, mode
+0600 regular file with one link. An optional `"private_ca": true` loads PEM
+trust roots from the corresponding CA sidecar under the same rules. These
+paths bind the registration and endpoint, so a changed endpoint or a new
+registration requires deliberate reprovisioning; there is no legacy-path
+fallback. Existing operator-written definitions without a registration ID
+retain `.mcp-upstream-<id>.token` and `.mcp-upstream-<id>.ca.pem` for compatibility.
+To migrate, explicitly remove and re-register, provision credentials, and
+enable/regrant reviewed tools. Old sidecars are not silently deleted or moved.
+Static bearer access is provider-wide for explicitly granted clients; outbound
+OAuth is separately principal-bound. Tokens are excluded from configuration
+JSON, child environments, command-line arguments and audit records. Veyl
+rejects direct reflection and tested Base64/hex/percent encodings of the bearer
+in structured responses; this is not a general exfiltration-prevention system
+for an adversarial provider.
 
 HTTP connections run through the gateway's network authority only after
 explicit registration and grants. They do not give Standard jobs network
@@ -138,4 +149,28 @@ prepared crate.
 
 ## Disabled-by-default local registration (Phase 3 candidate)
 
-veyl mcp-servers register-stdio ID /absolute/COMMAND [ARGS...] --config PATH registers a disabled server without granting client access or launching it. veyl mcp-servers status ID --config PATH reads catalog metadata (not a health probe). Enable and grant explicit tool access via existing local commands. Existing add-stdio defaults remain unchanged for compatibility. An admitted discovery/call starts a one-shot isolated provider; it does not create a resident service. See development/COS_PHASE3_DESIGN.md for acceptance scope.
+`veyl mcp-servers register-stdio ID /absolute/COMMAND [ARGS...] --config PATH`
+and `veyl mcp-servers register-http ID URL [CONNECT_IP] --config PATH` register
+disabled servers without granting client access or launching a connection.
+`veyl mcp-servers status ID --config PATH` reads catalog metadata (not a health
+probe). Enable and grant explicit tool access via existing local commands.
+Existing add-stdio/add-http defaults remain unchanged for compatibility.
+An admitted discovery/call starts a one-shot isolated provider or bounded
+HTTP operation; it does not create a resident service.
+
+## Outbound OAuth publication recovery (Phase 3 candidate)
+
+Local `oauth-signin ID CLIENT` and `oauth-refresh ID CLIENT` are serialized per
+private configuration. They require an enabled provider, an enabled explicitly
+granted client and a working audit ledger. Policy is rechecked at exchange
+admission and before credential publication. A durable pending publication
+marker denies policy admissions until completed or recovered. If interrupted,
+run `veyl mcp-servers oauth-recover ID CLIENT --config PATH` with the original
+identities. Recovery validates the exact policy and the old/new credential
+digests, records an uncertain outcome, and never repeats the token request.
+Unexpected bytes or a different policy require local review; do not remove
+the marker to bypass recovery. A remote exchange may already have succeeded
+even when the old credential is retained locally. Sign in explicitly if
+reauthorization is needed. No remote process-termination guarantee is implied.
+
+See [Phase 3 milestones](development/PHASE3_MILESTONES.md) for verification scope.

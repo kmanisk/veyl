@@ -6,6 +6,17 @@ commands, durable jobs, native diagnostics, skills and upstream MCP servers.
 
 **Linux · Native Rust · Local or Tailscale · Web dashboard + terminal monitor**
 
+## 0.9.4 — Linux operational and performance release
+
+Adds bounded provider turns, reviewed upstream installation and recovery,
+provider-aware jobs and sessions, and native operator tooling. Reduces
+response-envelope copies, schema construction overhead, and peak gzip
+installation memory. Phase 5 acceptance covers Linux x86-64, isolated
+installation, migration, rollback, OAuth, browser/TUI, and provider workflows.
+External authenticated tailnet routing, third-party OAuth accounts, alternate
+architectures, and stock Debian tailscaled paths are not fully qualified.
+See [Phase 5 evidence](docs/development/PHASE5_OPTIMIZATION.md).
+
 ## 0.9.3 — verified checkpoint and batch-restoration candidate
 
 Bounded signed text and binary project checkpoints support guarded whole-tree

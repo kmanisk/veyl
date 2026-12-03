@@ -36,7 +36,7 @@ impl Process {
                 .arg(input.identity[0].to_string())
                 .arg(input.identity[1].to_string())
                 .arg(&input.relative)
-                .arg(if input.tree { "tree" } else { "file" });
+                .arg(input.projection.as_arg());
         }
         if let Some(path) = scratch {
             worker.arg("--crate-scratch").arg(path);

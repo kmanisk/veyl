@@ -155,6 +155,23 @@ pub(super) fn mount(sandbox: &mut Sandbox, args: &[OsString]) -> io::Result<()> 
             let file = open_item(&root, relative)?;
             budget.project_file(sandbox, &file, &destination)
         }
+        Some("sqlite") => {
+            let name = relative.file_name().ok_or_else(unsupported)?;
+            let parent = relative.parent().ok_or_else(unsupported)?;
+            let directory = open_beneath_dir(&root, parent)?;
+            let file = open_item(&directory, Path::new(name))?;
+            budget.project_file(sandbox, &file, &destination)?;
+            // REA inspects the database together with its exact sibling WAL.
+            // Absence is allowed; unsafe or unreadable siblings are not.
+            // Never project the parent directory or a shared-memory file.
+            let mut wal = name.to_os_string();
+            wal.push("-wal");
+            match open_item(&directory, Path::new(&wal)) {
+                Ok(file) => budget.project_file(sandbox, &file, &destination.with_file_name(&wal)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
         _ => Err(unsupported()),
     }
 }

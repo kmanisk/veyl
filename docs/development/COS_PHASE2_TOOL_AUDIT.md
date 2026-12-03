@@ -1,5 +1,20 @@
 # Phase 2A — CoS tool contract audit and resume point
 
+Phase 3 contract deviations and local test receipts: [PHASE3_MILESTONES.md](PHASE3_MILESTONES.md).
+Legacy enabled add-http and manual credential layouts remain compatible;
+new register-http is disabled/ungranted. Retired credentials are not silently
+deleted or reused; local recovery never replays an uncertain remote exchange.
+Known-pattern reflection rejection is not a general exfiltration guarantee.
+No remote termination claim, browser authority or automatic migration.
+
+3B/3C/3D deviations: Linux x86-64 only for the native gateway; alternate
+architectures retain inert bootstrap until native acceptance. Runtime and
+desktop diagnostics remain local observations, not tool grants. Provider
+adapter is an offline signed reference fixture, not a live browser adapter.
+Sway-first handoff remains manual via existing dashboard and human-request
+commands; no new compositor tool, clipboard or screenshot grant, desktop
+input injection, or automated browser approval.
+
 ## 3A-2 isolation and limits — 2026-12-02
 
 Local targeted PASS, not independent Phase 3 acceptance. Phase 2 owner closure fb9d665 remains controlling. Six intended red cases on exact prior NTFS release 2b51944012c89232297f139b8ff1ea2c8070bca9517cc101601fe2015e98e840: ambiguous underscore delimiter, deep schema, external schema reference, duplicate hidden declaration, oversized aggregate catalog, repeated crash launch. Existing namespace and policy gates retained; server IDs ending in underscore now fail closed (legacy ambiguous IDs require operator rename). Retain 4096-byte individual schema bound, 32-level schema traversal, local fragment references only, reject duplicate declarations before filtering, 48 valid tools and 64KiB projected catalog, reviewed REA-only discovery exception. No broader wire or output allowance. Lazy in-memory bounded provider-generation cooldown, 1/2/4/8/16/30 seconds, no pool/timer/replay, reset on success or atomic policy replacement. First version incorrectly throttled normal timeouts and descriptor-scoped worker denials; raw failures retained and corrected. Scope deliberately limited to unscoped stdio transport/startup failures; ordinary timeout/cancellation and scoped admission failures must not poison provider health. Generation here is policy-file identity, not durable registration nonce; durable registration identity and HTTP credentials remain 3A-3. No added dependencies/persistence/unsafe or sandbox relaxation.

@@ -1,5 +1,94 @@
 # Gateway Milestone 1 — Working Handoff
 
+**Phase 5D operational requalification PASS — 2026-12-03.** The private
+Linux x86-64 bundle is ready for owner testing and approval. All seven
+deployment gates passed under the accepted current browser contract.
+Verified fresh archive installation and systemd crash restart, graceful
+shutdown, upgrades, migration, rollback and forward recovery. Browser OAuth,
+TUI, jobs, goals, real process sessions and live provider teardown passed.
+The hard read-equivalence and allocation gates passed. Idle RSS remains
+above the soft relative target in the final run. Read
+[PHASE5_OPTIMIZATION.md](PHASE5_OPTIMIZATION.md) for measured limits,
+artifact identities, receipts and preserved test failures. Production
+promotion requires explicit owner approval.
+
+**Historical: Phase 5C local targeted PASS; proceed to 5D final requalification.**
+See [PHASE5_OPTIMIZATION.md](PHASE5_OPTIMIZATION.md). Exact artifact
+`../phase5-optimization/provider-5c/veyl`
+(b6af766aa2d5d044f57b467be1655cf64f537f635ee100352a61978db5b07717).
+Ownership-only gzip change, 39.95MiB paired active peak RSS reduction,
+gzip negative controls and marketplace regressions pass, installer Rust4,
+normal/release Clippy pass, both exact real provider cases pass on 5C.
+Idle direct matched RSS meets soft target in latest run, clean-page
+variability and provider install delays unresolved; no timeout relaxation.
+VMs off, logs/overlays under /mnt/Games/VirtualMachines/veyl-phase4/.
+Full Rust/allocator/hooks/locked/crash/deployment requalification pending;
+no promotion or commit.
+
+**Historical: Phase 5B local PASS; Phase 5 remains open.**
+Continue [PHASE5_OPTIMIZATION.md](PHASE5_OPTIMIZATION.md), artifact
+`../phase5-optimization/schema-5b/veyl` (f663c4267f5a9f8777227806c597ef912eb10b4e2e14ce0c3a01303bb42ac844).
+Exact 99-schema catalog; 37% lower construction time and 345KiB smaller
+ELF vs 5A; HTTP and idle RSS/startup not materially improved, read TOST PASS.
+202 Rust, 84 integration, dev/release Clippy, real browser PASS; negative
+reload and first unit-test RED preserved, correction only cfg(test).
+Next 5C provider-install stage delays and reproducible footprint costs,
+then final allocator/hooks/locked/crash/deployment verification. Phase4
+lock and 5A retained, no production promotion.
+
+**Historical: Phase 5A local PASS; Phase 5 remains open.** Continue
+[PHASE5_OPTIMIZATION.md](PHASE5_OPTIMIZATION.md). Restored verified NTFS
+cache; owned response-envelope change only, exact release at
+`../phase5-optimization/protocol-release/veyl` (f61cc7f1e132d613d95e2421ec218aa63ee8dd71813612005b82575160bf470a).
+12% lower discovery latency and 8% lower 64KiB read latency, read TOST PASS;
+RSS +916 KiB paired, binary +20KiB; not a memory optimization. Rust201,
+integration39, normal/release Clippy PASS. Next measured schema/code-size
+and provider-stage attribution, then final allocator/hooks/locked/crash
+and deployment verification. No production promotion.
+
+**Historical: Phase 4 CLOSED; Phase 5 baseline complete, build blocked.**
+Continue in [PHASE5_OPTIMIZATION.md](PHASE5_OPTIMIZATION.md).
+Codex acceptance evidence independently checked (50 hashes, three clean
+overlays, retained case exits; not a second live VM replay). Exact locked
+release preserved. Two fresh 30-pair profiles, both read TOST PASS; current
+RSS lower than historical comparisons, attribution to clean executable-page
+residency rather than a new code optimization. Restore only the authorized
+temporary NTFS cache bind per migration record before guarded builds.
+No production promotion or code changes.
+
+**Phase 4 final acceptance PASS — 2026-12-03.** Codex owns and completed
+acceptance on the exact locked release. Fresh execution passed six of six
+frozen guest gates and the corrected current browser contract, with zero
+skips. The frozen browser remains RED. Codex formally superseded its 84/78
+counts with the exact 99/93 contract. Supplemental live provider uninstall
+passed 2/2 and Phase 3 integration/recovery regressions passed 16/16.
+See [PHASE4_DEPLOYMENT.md](PHASE4_DEPLOYMENT.md) and the receipt
+`../phase4-deployment/codex-final.JyNydfnr/final-acceptance.json`.
+Phase 5 optimization remains separate. Production promotion requires owner
+approval.
+
+Resume from [PHASE3_MILESTONES.md](PHASE3_MILESTONES.md), the consolidated
+checkpoint record. Historical sections below remain evidence, not the current
+Phase 3 completion verdict.
+
+**Historical local checkpoint (2026-12-03): Phase 3 OWNER CLOSED; Phase 4 functional checks 7/7 PASS, historical frozen browser RED retained (literal frozen 6/7).** Use [PHASE4_DEPLOYMENT.md](PHASE4_DEPLOYMENT.md), exact locked artifact ../phase3-accepted-lock/release/veyl and receipts ../phase4-deployment/. Six exact real KVM guest gates PASS, zero skips; first RED preserved, Node24/private umask/Arch-path genuine vendor Tailscale fixture adjustments documented. Three fresh direct real-browser tests PASS on owner request; original browser remains RED at line49; current 99/93 matches full inventory, original marketplace assertions, six exclusions, primary YOLO and secondary Standard, cancellation and reload verified. No source/frozen test edits or AGY invocation. Both guest disks checked clean, guests off; preserve backing chain. Historical assertion disposition remains, no automatic promotion.
+
+**Latest (2026-12-03): PASS — Ready for Phase 4.** AGY completed independent post-Phase-3 verification on BridgeDev build `mx6ghm83-35bbwn` (`../phase3h-final/release/veyl` `25adc38e387fff1bbd9ba9a369eccddf05212111c4174e6b7a7dbd72168c718c`, `../phase3h-final/hooks/veyl` `f192b525da60bfa89f20d5d68ebb15328c012cf2052b29600b80d32d2784b52e`, allocator probe `1fcb0fb127ec60e1efb8ac37dc9d481c5a8c94fe7fe196a5b08d1b2b02b10b4d`) with zero new AGY Rust edits: `transaction.rs` crash/audit/missing-backup/concurrency recovery (`committed_audit_boundary.py` `6/6`, `verify_marketplace_extra.py` `10/10`), all four `POST_PHASE3_BUGFIX_TODO.md` integration repairs (`reviewed_provider_paths.py` `2/2`, `upstream_activity.py` `4/4`, `activity_features.py` `3/3`), Clippy (`dev`/`test-hooks`/`release`), `200/200` Cargo tests, release matrix `35/35` (`195` pass / `1` intentional skip), hooks matrix `29/29` (`273/273`), supplemental `6/6` (`33` pass / `4` intentional skips), V7 (`8/8`), M8 (`29/29`), REA hardening/ELF deps, allocation ceilings (`2112/5675/10815/3308` B), and read TOST (`0.9758`, CI90 `[0.9246, 1.0299]`) all pass. RSS optimization (`10438 -> 12704 KiB`, `rss_nonincrease_established: false`) is deferred to Phase 5 per owner decision in `COS_RSS_BUDGET.md`. No commits, pushes, deploys, or production changes; BridgeDev may recheck the docs-only final provenance snapshot and proceed into Phase 4 deployment verification.
+
+**Prior (2026-12-02): PARTIAL / REVIEW HOLD.** BridgeDev independently reproduced all four AGY fix regressions (103/103 targeted, 29/29 M8). A separate missing-backup recovery RED proves destructive rollback on the exact AGY candidate; repair with checked, idempotent, phase/identity-aware recovery and real interruption tests. Matched-cache RSS paired +2454 KiB crosses the +1536 KiB owner-review tripwire. Preserve all evidence and obtain explicit disposition before milestone continuation. Four integration issues remain queued in ../POST_PHASE3_BUGFIX_TODO.md; Phase 4 not authorized by these results.
+
+## AGY independent Phase 3 acceptance & remediation — 2026-12-02
+
+Overall Phase 3 independent audit verdict: PARTIAL pending independent BridgeDev verification of AGY fixes (`src/upstream/{mod.rs,admin.rs,installer.rs,http.rs}` and added tests in `tests/{product_features.py,plugin_marketplace_identity.py}`). Corrected candidate ELFs (`../phase3e-agy-audit/release/veyl` SHA-256 `0b51bd3dcf7bffe662705204bc1f18f911ea7acb34c7e856e0497608f65d7916`, `../phase3e-agy-audit/hooks/veyl` SHA-256 `6a12683c2497222d5e92cb06de340c7e5f0d25daf33912e2b12c0f51243acc84`) pass Clippy (`dev`/`test-hooks`/`release`), release Rust (`199/199`), release matrix (`32/32`, `186` passed / `1` intentional skip), twice-run crash hooks (`26/26`, `257/257`), supplemental matrix (`6/6`, `33` passed / `4` intentional skips), V7 (`8/8`), M8 clean replay (`29/29`, after 1 preserved intermittent `test_04_detached_pause_retry_and_cancel` uncertainty in `closure-m8-run1-intermittent-fail`), REA hardening/ELF deps, unchanged allocation ceilings (`2112/5675/10815/3308` B), and read-latency TOST (`1.0177`, CI90 `[0.9809, 1.0559]`; `rss_nonincrease_established: false` vs cold-cached `3D` preserved with `smaps` verification). Evidence root: `../phase3e-agy-audit/`. Prior BridgeDev snapshot `../phase3d-desktop/` left untouched. No commits, pushes, or production changes.
+
+## 3A-3 registration-bound outbound OAuth — 2026-12-02
+
+PARTIAL checkpoint on d710e4e07739f1829420e1af0759c4245af293bc; Phase 2 owner closure and 3A-1/2 local results unchanged. New CLI registrations persist a validated 128-bit random lowercase hexadecimal registration_id; exact interrupted registration retry preserves a published ID. Include identity in provider fingerprint, OAuth credential binding and per-principal credential sidecar lookup. Legacy definitions without the field retain their prior format/credential behavior; no automatic migration or deletion. Existing static bearer/private CA sidecars and installer/manual registration paths are not yet generation-fenced; do not claim general credential lifecycle completion. No new dependencies, services, or privilege changes.
+
+RED exact retained 3A-2 release db4867a3d46895d448dd00f40ac97b34a2c7757d21ca95cd7ba0ce5bc44b85ef: mx68j9l2-hsmf0m exit1, three failures (old access token dispatched, old refresh succeeded, old sidecar overwritten). Initial red mx68b7l9-sene6d had an assertion-shape KeyError on the successful response; corrected negative assertion explicitly handles absent optional isError. GREEN guarded debug test-hooks build mx68g1ft-43ekfk exit0; exact retained ELF ../phase3a3-registration/hooks/veyl SHA256 9f167f870288b1025da5ed7a3bc0f7774cd681dd946f6945a7f053cf215bc31e verified copy mx68jo5j-cvo0ov. mx68h76n-whliva exit0: OAuth1/1, policy crash11/11 (six real SIGKILL boundaries). Expanded final mx68iebh-gdju1h exit0: OAuth1/1 with old sidecar unchanged, fresh sign-in, restart and second remove/re-add, isolation17/17, product9/9, guarded all-target test-hooks Clippy -D warnings. git diff --check passed. Tests expanded after debug build; production Rust unchanged since build. No new release ELF or performance result, no locked independent acceptance run. System/project bootstrap and Rust engineering routing read; rust-skills pinned 0e94a9e517cb2539bfd30694f5d785f610c27374. Existing local-only guarded_cargo.py edit preserved. Verified shared NTFS bind still mounted (mx68831u-qyecg8); no mount change, fstab change or production service change. Candidate remains uncommitted.
+
+Next: finish 3A-3 (legacy and static bearer lifecycle, route/trust and reflected-secret negatives, OAuth credential-publication crash/rotation and active removal/cancellation checks), then guarded release and milestone footprint gates before advancing 3B. 3B–3D and full matrix remain pending; independent acceptance deferred to final completed scope.
+
 ## 3A-2 isolation and limits — 2026-12-02
 
 Local targeted PASS, not independent Phase 3 acceptance. Phase 2 owner closure fb9d665 remains controlling. Six intended red cases on exact prior NTFS release 2b51944012c89232297f139b8ff1ea2c8070bca9517cc101601fe2015e98e840: ambiguous underscore delimiter, deep schema, external schema reference, duplicate hidden declaration, oversized aggregate catalog, repeated crash launch. Existing namespace and policy gates retained; server IDs ending in underscore now fail closed (legacy ambiguous IDs require operator rename). Retain 4096-byte individual schema bound, 32-level schema traversal, local fragment references only, reject duplicate declarations before filtering, 48 valid tools and 64KiB projected catalog, reviewed REA-only discovery exception. No broader wire or output allowance. Lazy in-memory bounded provider-generation cooldown, 1/2/4/8/16/30 seconds, no pool/timer/replay, reset on success or atomic policy replacement. First version incorrectly throttled normal timeouts and descriptor-scoped worker denials; raw failures retained and corrected. Scope deliberately limited to unscoped stdio transport/startup failures; ordinary timeout/cancellation and scoped admission failures must not poison provider health. Generation here is policy-file identity, not durable registration nonce; durable registration identity and HTTP credentials remain 3A-3. No added dependencies/persistence/unsafe or sandbox relaxation.

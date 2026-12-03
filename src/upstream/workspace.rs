@@ -23,7 +23,24 @@ pub(super) struct Input {
     pub root: PathBuf,
     pub identity: [u64; 2],
     pub relative: PathBuf,
-    pub tree: bool,
+    pub projection: Projection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    File,
+    Tree,
+    Sqlite,
+}
+
+impl Projection {
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Tree => "tree",
+            Self::Sqlite => "sqlite",
+        }
+    }
 }
 
 fn visible(path: &Path) -> bool {
@@ -197,10 +214,12 @@ impl Grant {
         tool: &str,
         args: &mut Value,
     ) -> Result<Option<Input>, &'static str> {
-        let (field, tree) = match (provider, tool) {
-            ("rust-anything", "analyze") => ("root", true),
-            ("rea", "inspect_python_pyc" | "inspect_rust_binary") => ("path", false),
-            ("rea", "inspect_maven_gradle_metadata" | "inspect_nuget_nupkg") if self.artifact_metadata => ("path", false),
+        let (field, projection) = match (provider, tool) {
+            ("rust-anything", "analyze") => ("root", Projection::Tree),
+            ("rust-anything", "map") => ("repo", Projection::Tree),
+            ("rea", "inspect_python_pyc" | "inspect_rust_binary") => ("path", Projection::File),
+            ("rea", "inspect_sqlite_database") => ("path", Projection::Sqlite),
+            ("rea", "inspect_maven_gradle_metadata" | "inspect_nuget_nupkg") if self.artifact_metadata => ("path", Projection::File),
             _ => return Ok(None),
         };
         let value = args
@@ -226,9 +245,16 @@ impl Grant {
         };
         if !visible(relative)
             || relative.is_absolute()
-            || (!tree && relative.as_os_str().is_empty())
+            || (projection != Projection::Tree && relative.as_os_str().is_empty())
         {
             return Err("Invalid or hidden upstream workspace path");
+        }
+        // The repository projection is the only admitted tree for map.
+        // Explicit external crate inputs require a separate reviewed contract.
+        if provider == "rust-anything" && tool == "map"
+            && args.get("crates").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err("External crate paths are not supported by workspace port maps");
         }
         let relative = relative.to_owned();
         args[field] = Value::String(
@@ -257,7 +283,7 @@ impl Grant {
             root: self.root.clone(),
             identity: live_identity,
             relative,
-            tree,
+            projection,
         }))
     }
 }

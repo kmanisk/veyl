@@ -28,10 +28,10 @@ const CREATE: OFlags = OFlags::WRONLY
 
 // Test-only interruption points. Never compiled into shipped release builds.
 #[cfg(feature = "test-hooks")]
-fn pause_upstream_policy_edit(marker: &str, phase: &str) -> io::Result<()> {
+pub(crate) fn pause_upstream_policy_edit(marker: &str, phase: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    if !marker.starts_with("upstream:")
+    if !(marker.starts_with("upstream:") || marker.starts_with("marketplace:"))
         || std::env::var("VEYL_TEST_UPSTREAM_POLICY_PHASE")
             .ok()
             .as_deref()
@@ -424,6 +424,38 @@ impl PolicyFile {
             return Err(invalid());
         }
         self.write_named(name, bytes)
+    }
+
+    /// Serialize explicit local outbound OAuth operations without holding the
+    /// policy lease while the operator or remote peer is responding.
+    pub(crate) fn lock_upstream_oauth(&self) -> Result<OwnedFd, String> {
+        use sha2::{Digest, Sha256};
+        let name = self.path.file_name().ok_or("Invalid configuration path")?;
+        let lock_name = format!(".mcp-upstream-rotation-{:x}.lock",
+            Sha256::digest(name.as_encoded_bytes()));
+        let open = || -> io::Result<OwnedFd> {
+            let lock = match fs::openat(&self.directory, &lock_name, CREATE, PRIVATE) {
+                Ok(lock) => {
+                    fs::fsync(&lock)?;
+                    fs::fsync(&self.directory)?;
+                    lock
+                }
+                Err(rustix::io::Errno::EXIST) => open_private(&self.directory, OsStr::new(&lock_name))?,
+                Err(error) => return Err(error.into()),
+            };
+            fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+            let meta = fs::fstat(&lock)?;
+            let named = fs::statat(&self.directory, &lock_name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (meta.st_dev, meta.st_ino) != (named.st_dev, named.st_ino)
+                || FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+                || meta.st_uid != rustix::process::geteuid().as_raw()
+                || meta.st_mode & 0o7777 != 0o600 || meta.st_nlink != 1
+            {
+                return Err(invalid());
+            }
+            Ok(lock)
+        };
+        open().map_err(|_| "Outbound OAuth operation already active or unsafe lock storage".into())
     }
 
     fn write_named(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {

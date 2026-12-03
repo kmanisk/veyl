@@ -957,8 +957,6 @@ pub(crate) fn status(args: &[OsString]) -> Result<(), String> {
     }
 
     let home = unified::home_dir()?;
-    let legacy_unit_active = crate::service_cli::legacy_unit_is_active(&home).unwrap_or(false);
-    let veyl_unit_active = crate::service_cli::veyl_unit_is_active(&home).unwrap_or(false);
     let legacy_managed_active = home
         .join(crate::protected_paths::MANAGED_LOGIN_DIR)
         .exists()
@@ -988,6 +986,8 @@ pub(crate) fn status(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     }
 
+    let legacy_unit_active = crate::service_cli::legacy_unit_is_active(&home)?;
+    let veyl_unit_active = crate::service_cli::veyl_unit_is_active(&home)?;
     let reconcile = unified::ensure_reconciled(&home)?;
     let cfg = unified::config_path(&home);
     if reconcile == unified::ReconcileStatus::FreshEmpty {

@@ -849,6 +849,9 @@ impl View {
             format!("Operation: {}", strval(&value["target_summary"])),
             "",
         ));
+        if let Some(reason) = value["reason"].as_str() {
+            lines.push((format!("Reason: {reason}"), "\x1b[33m"));
+        }
         if !trace.is_null() {
             lines.push(("Captured locally; may contain sensitive values. RPC success is not a process exit code.".into(), "\x1b[2m"));
         }
@@ -1899,6 +1902,20 @@ pub(super) fn run(monitor: &Monitor, client: Option<String>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qualified_upstream_failure_detail_is_rendered() {
+        let view = View { detail_width: 96, ..View::default() };
+        let value = serde_json::json!({
+            "tool": "node-utils__probe",
+            "status": "timed_out",
+            "target_summary": "Upstream MCP access",
+            "reason": "Upstream call timed out"
+        });
+        let rows: Vec<_> = view.activity_detail_rows(&value).into_iter().map(|(line, _)| line).collect();
+        assert!(rows.iter().any(|line| line.contains("node-utils__probe")));
+        assert!(rows.iter().any(|line| line == "Reason: Upstream call timed out"));
+        assert!(rows.iter().all(|line| line.len() <= 96));
+    }
     #[test]
     fn terminal_cells_keep_wide_text_and_escape_remote_controls() {
         assert_eq!(cell("A界B", 3), "A界");

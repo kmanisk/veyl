@@ -155,6 +155,25 @@ impl Grants {
         }
     }
 
+    // Only locally configured labels enter metadata-only activity records.
+    // Neither arbitrary requested suffixes nor provider-returned names are copied.
+    pub(crate) fn activity_label(&self, payload: &Value) -> Option<String> {
+        let params = &payload["params"];
+        let requested = params["name"].as_str()?;
+        let requested = match Tool::parse(requested) {
+            Some(Tool::UpstreamsCall) => params["arguments"]["name"].as_str()?,
+            Some(_) => return None,
+            None => requested,
+        };
+        let (id, name) = requested.split_once("__")?;
+        let id = self.servers.get(id)?;
+        let name = self.tools.as_ref().and_then(|m| m.get(id)).and_then(|s| s.get(name));
+        Some(match name {
+            Some(name) => qualified(id, name),
+            None => format!("{id}__<unverified>"),
+        })
+    }
+
     pub fn allows(&self, id: &str, tool: &str) -> bool {
         self.servers.contains(id)
             && self
@@ -179,6 +198,18 @@ struct Server {
     transport: Transport,
     disabled: bool,
     oauth: Option<oauth::Config>,
+    registration_id: Option<String>,
+}
+
+// Durable incarnation of a locally registered provider, not a credential.
+fn new_registration_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "Secure registration randomness unavailable")?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn valid_registration_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 enum Transport {
@@ -355,6 +386,9 @@ impl Catalog {
             }),
         };
         let mut canonical = canonical;
+        if let Some(registration_id) = &server.registration_id {
+            canonical["registration_id"] = json!(registration_id);
+        }
         if let Some(auth) = &server.oauth { canonical["oauth"] = auth.metadata(server).map_err(|_|"PROVIDER_INVALID")?; }
         if let Some(grant) = grants.workspaces.get(id) {
             canonical["workspace_root"] = json!(grant.root);
@@ -758,12 +792,16 @@ impl Server {
             .get("enabled")
             .map_or(Some(false), |value| value.as_bool().map(|enabled| !enabled))
             .ok_or("Invalid upstream enabled flag")?;
+        let registration_id = fields.get("registration_id")
+            .map(|value| value.as_str().filter(|id| valid_registration_id(id))
+                .map(str::to_owned).ok_or("Invalid upstream registration identity"))
+            .transpose()?;
         let transport = match fields.get("transport").and_then(Value::as_str) {
             Some("stdio")
                 if fields.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "transport" | "command" | "args" | "env" | "enabled" | "runtime_bundle"
+                        "transport" | "command" | "args" | "env" | "enabled" | "runtime_bundle" | "registration_id"
                     )
                 }) =>
             {
@@ -807,7 +845,7 @@ impl Server {
                 if fields.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca" | "oauth"
+                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca" | "oauth" | "registration_id"
                     )
                 }) =>
             {
@@ -846,7 +884,7 @@ impl Server {
         if oauth.is_some() && !matches!(&transport, Transport::Http {uri,use_token:false,..} if uri.scheme_str()==Some("https")) {
             return Err("Outbound OAuth requires HTTPS without a static bearer".into());
         }
-        Ok(Self { transport, disabled, oauth })
+        Ok(Self { transport, disabled, oauth, registration_id })
     }
 }
 
@@ -1040,12 +1078,12 @@ fn open_link<T>(
             let token = if server.oauth.is_some() {
                 Some(oauth::access(config,id,server,inputs.principal).map_err(io::Error::other)?)
             } else if *use_token {
-                Some(credential(config, id)?)
+                Some(credential(config, id, server)?)
             } else {
                 None
             };
             let ca = if *private_ca {
-                Some(private_input(config, id, "ca.pem")?)
+                Some(private_input(config, id, server, "ca.pem")?)
             } else {
                 None
             };
@@ -1230,24 +1268,84 @@ fn bounded_schema(value: &Value, remaining: u8) -> bool {
     }
 }
 
-fn sidecar(config: &Path, id: &str, suffix: &str) -> io::Result<PathBuf> {
+pub(super) fn remove_server_grants(document: &mut Value, id: &str) {
+    if let Some(clients) = document["clients"].as_array_mut() {
+        for client in clients {
+            if let Some(grants) = client
+                .get_mut("allowed_servers")
+                .and_then(Value::as_array_mut)
+            {
+                grants.retain(|grant| grant.as_str() != Some(id));
+            }
+            if let Some(grants) = client
+                .get_mut("allowed_server_tools")
+                .and_then(Value::as_object_mut)
+            {
+                grants.remove(id);
+            }
+            if let Some(grants) = client
+                .get_mut("upstream_workspace_roots")
+                .and_then(Value::as_object_mut)
+            {
+                grants.remove(id);
+            }
+        }
+    }
+    if let Some(oauth) = document.get_mut("oauth").and_then(Value::as_object_mut) {
+        if let Some(grants) = oauth
+            .get_mut("allowed_server_tools")
+            .and_then(Value::as_object_mut)
+        {
+            grants.remove(id);
+            if grants.is_empty() {
+                oauth.remove("allowed_server_tools");
+                oauth.insert("workspace_upstreams".into(), json!(false));
+            }
+        }
+        if let Some(grants) = oauth
+            .get_mut("yolo_workspace_roots")
+            .and_then(Value::as_object_mut)
+        {
+            grants.remove(id);
+            if grants.is_empty() {
+                oauth.remove("yolo_workspace_roots");
+            }
+        }
+    }
+}
+
+fn sidecar(config: &Path, id: &str, server: &Server, suffix: &str) -> io::Result<PathBuf> {
     if !server_name(id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(config
-        .parent()
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .join(format!(".mcp-upstream-{id}.{suffix}")))
+    let parent = config.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let Some(registration) = &server.registration_id else {
+        // Read compatibility only for old operator-authored definitions.
+        return Ok(parent.join(format!(".mcp-upstream-{id}.{suffix}")));
+    };
+    let Transport::Http { uri, route, use_token, private_ca } = &server.transport else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    use sha2::{Digest, Sha256};
+    let oauth = server.oauth.as_ref().map(|auth| auth.binding(server))
+        .transpose().map_err(io::Error::other)?;
+    let mut digest = Sha256::new();
+    digest.update(b"VEYL-UPSTREAM-SIDECAR-V1\0");
+    digest.update(config.file_name().ok_or(io::ErrorKind::InvalidInput)?.as_encoded_bytes());
+    digest.update([0]);
+    digest.update(json!([id, registration, uri.to_string(), route.to_string(),
+        use_token, private_ca, oauth]).to_string());
+    Ok(parent.join(format!(".mcp-upstream-{id}.{:x}.{suffix}", digest.finalize())))
 }
 
-fn credential(config: &Path, id: &str) -> io::Result<String> {
-    String::from_utf8(private_input(config, id, "token")?)
+fn credential(config: &Path, id: &str, server: &Server) -> io::Result<String> {
+    String::from_utf8(private_input(config, id, server, "token")?)
         .map_err(io::Error::other)
         .and_then(valid_token)
 }
 
-fn private_input(config: &Path, id: &str, suffix: &str) -> io::Result<Vec<u8>> {
-    crate::http::admission::read_config(&sidecar(config, id, suffix)?).map_err(io::Error::other)
+fn private_input(config: &Path, id: &str, server: &Server, suffix: &str) -> io::Result<Vec<u8>> {
+    crate::http::admission::read_config(&sidecar(config, id, server, suffix)?).map_err(io::Error::other)
 }
 
 fn valid_token(value: String) -> io::Result<String> {
@@ -1261,4 +1359,34 @@ fn valid_token(value: String) -> io::Result<String> {
         return Err(io::Error::other("Invalid upstream bearer credential"));
     }
     Ok(token.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_server_grants;
+    use serde_json::json;
+
+    #[test]
+    fn remove_server_grants_clears_client_and_oauth_references() {
+        let mut doc = json!({
+            "clients": [{
+                "id": "c1",
+                "allowed_servers": ["rea", "other"],
+                "allowed_server_tools": {"rea": ["analyze"], "other": ["ping"]},
+                "upstream_workspace_roots": {"rea": "/tmp/ws"}
+            }],
+            "oauth": {
+                "workspace_upstreams": true,
+                "allowed_server_tools": {"rea": ["analyze"]},
+                "yolo_workspace_roots": {"rea": {"root": "/tmp/ws"}}
+            }
+        });
+        remove_server_grants(&mut doc, "rea");
+        assert_eq!(doc["clients"][0]["allowed_servers"], json!(["other"]));
+        assert_eq!(doc["clients"][0]["allowed_server_tools"], json!({"other": ["ping"]}));
+        assert_eq!(doc["clients"][0]["upstream_workspace_roots"], json!({}));
+        assert!(doc["oauth"].get("allowed_server_tools").is_none());
+        assert_eq!(doc["oauth"]["workspace_upstreams"], json!(false));
+        assert!(doc["oauth"].get("yolo_workspace_roots").is_none());
+    }
 }

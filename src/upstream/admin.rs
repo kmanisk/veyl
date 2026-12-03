@@ -17,7 +17,7 @@ use crate::http::operator::{PolicyFile, policy_sha256, verify_approvals};
 
 pub(crate) const OAUTH_SCOPE_REBIND_MARKER: &str = "@oauth-scope-rebind";
 
-const HELP: &str = "usage: veyl mcp-servers list | status ID | probe ID | register-stdio ID /absolute/COMMAND [ARGS...] | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
+const HELP: &str = "usage: veyl mcp-servers list | status ID | credential-paths ID | probe ID | register-stdio ID /absolute/COMMAND [ARGS...] | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | register-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-recover ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     if args == ["--help"] {
@@ -53,7 +53,9 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
         Some(path) => path,
         None => crate::unified::config_path(&crate::unified::home_dir()?),
     };
-    let result = if matches!(params.first(), Some(&"oauth-signin" | &"oauth-refresh")) {
+    let result = if let ["credential-paths", id] = params.as_slice() {
+        credential_paths(&config, id)?
+    } else if matches!(params.first(), Some(&"oauth-signin" | &"oauth-refresh" | &"oauth-recover")) {
         super::oauth::run(&config, &params)?
     } else if params.first().is_some_and(|op| {
         matches!(
@@ -67,6 +69,29 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     };
     println!("{result}");
     Ok(())
+}
+
+/// Local CLI only: report provisionable paths, never read or display secrets.
+fn credential_paths(config: &Path, id: &str) -> Result<Value, String> {
+    if rustix::process::geteuid().is_root() {
+        return Err("Use the local unprivileged operator identity".into());
+    }
+    let policy = PolicyFile::lock(config, false)?;
+    let settings = policy.snapshot()?;
+    verify_approvals(&settings)?;
+    let server = settings.upstreams.0.get(id).ok_or("Unknown upstream server")?;
+    let super::Transport::Http { uri, use_token, private_ca, .. } = &server.transport else {
+        return Err("Expected an HTTPS upstream".into());
+    };
+    if uri.scheme_str() != Some("https") {
+        return Err("Expected an HTTPS upstream".into());
+    }
+    let path = |suffix| super::sidecar(config, id, server, suffix)
+        .map_err(|_| "Invalid credential path".to_owned());
+    Ok(json!({
+        "token": if *use_token { Some(path("token")?) } else { None },
+        "ca": if *private_ca { Some(path("ca.pem")?) } else { None },
+    }))
 }
 
 fn split_oauth_flags<'a>(params: &[&'a str]) -> Result<(bool, bool, Vec<&'a str>), String> {
@@ -558,15 +583,19 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             ("restrict", "", Some(*principal), None)
         }
         [
-            op @ ("register-stdio" | "add-stdio" | "add-bundle" | "add-http"),
+            op @ ("register-stdio" | "register-http" | "add-stdio" | "add-bundle" | "add-http"),
             id,
             command,
             args @ ..,
         ] => {
-            let candidate = match (*op, args) {
+            let mut candidate = match (*op, args) {
                 ("add-http", []) => json!({"transport":"http","url":command}),
                 ("add-http", [address]) => {
                     json!({"transport":"http","url":command,"connect_ip":address})
+                }
+                ("register-http", []) => json!({"transport":"http","url":command,"enabled":false}),
+                ("register-http", [address]) => {
+                    json!({"transport":"http","url":command,"connect_ip":address,"enabled":false})
                 }
                 ("register-stdio", _) => json!({
                     "transport": "stdio",
@@ -580,10 +609,20 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
                 }
                 _ => return Err(HELP.into()),
             };
-            if let Some(previous) = servers.get(*id)
-                && (pending.is_none() || *previous != candidate)
-            {
-                return Err("Upstream server already exists".into());
+            if let Some(previous) = servers.get(*id) {
+                if pending.is_none() {
+                    return Err("Upstream server already exists".into());
+                }
+                // Preserve a published incarnation on an exact recovery retry.
+                if let Some(registration_id) = previous.get("registration_id") {
+                    candidate["registration_id"] = registration_id.clone();
+                }
+                if *previous != candidate {
+                    return Err("Upstream server already exists".into());
+                }
+            }
+            if candidate.get("registration_id").is_none() {
+                candidate["registration_id"] = json!(super::new_registration_id()?);
             }
             servers.insert((*id).into(), candidate);
             (*op, *id, None, None)
@@ -640,40 +679,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             if servers.remove(*id).is_none() && policy.pending_client()?.is_none() {
                 return Err("Unknown upstream server".into());
             }
-            for client in document["clients"].as_array_mut().ok_or(HELP)? {
-                if let Some(grants) = client
-                    .get_mut("allowed_servers")
-                    .and_then(Value::as_array_mut)
-                {
-                    grants.retain(|grant| grant.as_str() != Some(id));
-                }
-                if let Some(grants) = client
-                    .get_mut("allowed_server_tools")
-                    .and_then(Value::as_object_mut)
-                {
-                    grants.remove(*id);
-                }
-                if let Some(grants) = client
-                    .get_mut("upstream_workspace_roots")
-                    .and_then(Value::as_object_mut)
-                {
-                    grants.remove(*id);
-                }
-            }
-            if let Some(oauth) = document.get_mut("oauth").and_then(Value::as_object_mut)
-                && let Some(grants) = oauth.get_mut("allowed_server_tools").and_then(Value::as_object_mut)
-            {
-                grants.remove(*id);
-                if grants.is_empty() {
-                    oauth.remove("allowed_server_tools");
-                    oauth.insert("workspace_upstreams".into(), json!(false));
-                }
-            }
-            if let Some(oauth) = document.get_mut("oauth").and_then(Value::as_object_mut)
-                && let Some(grants) = oauth.get_mut("yolo_workspace_roots").and_then(Value::as_object_mut) {
-                grants.remove(*id);
-                if grants.is_empty() { oauth.remove("yolo_workspace_roots"); }
-            }
+            super::remove_server_grants(&mut document, id);
             ("remove", *id, None, None)
         }
         [op @ ("grant" | "revoke"), principal, id, tool] => {

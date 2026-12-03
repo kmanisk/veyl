@@ -197,6 +197,7 @@ impl Sandbox {
 /// Every gateway-owned descriptor beyond stdio must be close-on-exec.
 /// An inherited, unnamed descriptor cannot be made safe by a mount namespace.
 pub(super) fn check_inherited_fds() -> io::Result<()> {
+    let _proc = mcp_gateway::security::linux_fs::open_proc_fd_dir()?;
     let cloexec = u64::from(rustix::fs::OFlags::CLOEXEC.bits());
     for entry in fs::read_dir("/proc/self/fd")? {
         let fd = entry?.file_name();
@@ -429,10 +430,14 @@ fn filter(network: bool) -> io::Result<File> {
 }
 
 pub(crate) fn probe() -> io::Result<()> {
+    probe_at(&std::env::current_dir()?)
+}
+
+pub(crate) fn probe_at(directory: &Path) -> io::Result<()> {
     // Descriptor passing deliberately uses non-CLOEXEC duplicates. Never
     // create them in the concurrent HTTP gateway, even for a no-op probe.
     let mut command = Command::new("/proc/self/exe");
-    command.env_clear().arg("--job-sandbox-probe");
+    command.env_clear().current_dir(directory).arg("--job-sandbox-probe");
     let (status, _) =
         crate::linux_command::capture(&mut command, 256, std::time::Duration::from_secs(3))?;
     if status.success() {

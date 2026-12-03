@@ -1237,10 +1237,10 @@ fn run_loop(
                             call.finish(match &result {
                                 Ok(reply) => reply
                                     .extensions()
-                                    .get::<activity::Status>()
+                                    .get::<activity::Outcome>()
                                     .copied()
-                                    .unwrap_or(activity::Status::Failure),
-                                Err(_) => activity::Status::TimedOut,
+                                    .unwrap_or(activity::Outcome::plain(activity::Status::Failure)),
+                                Err(_) => activity::Outcome { status: activity::Status::TimedOut, reason: Some("Request deadline exceeded") },
                             });
                         }
                         Ok::<_, Infallible>(result.unwrap_or_else(|_| {
@@ -1919,7 +1919,7 @@ async fn serve_admitted(
         *call = state
             .admin
             .as_ref()
-            .and_then(|admin| admin.activity.start(&client.id, &payload));
+            .and_then(|admin| admin.activity.start(&client.id, &payload, client.upstreams.activity_label(&payload)));
         let trace_key = call.as_ref().map(activity::Call::trace_key);
         let expected_client_id = client.id.clone();
         return match tokio::task::spawn_blocking(move || {
@@ -2063,6 +2063,8 @@ fn dispatch_tools(
     });
     #[cfg(not(target_os = "linux"))]
     let _ = settings;
+    #[cfg(target_os = "linux")]
+    let upstream_outcome = std::cell::Cell::new(None);
     let response = protocol.dispatch_with_tools(
         payload,
         || {
@@ -2340,6 +2342,7 @@ fn dispatch_tools(
             if tool == Some(Tool::UpstreamsCall) || (tool.is_none() && !settings.upstreams.empty())
             {
                 if permits(Tool::UpstreamsCall).is_err() {
+                    upstream_outcome.set(Some(activity::Outcome::upstream_error("Upstream access denied")));
                     return Some(tool_text(true, "Upstream access denied"));
                 }
                 let (name, args) = if tool == Some(Tool::UpstreamsCall) {
@@ -2347,9 +2350,11 @@ fn dispatch_tools(
                         .and_then(Value::as_object)
                         .filter(|a| a.keys().all(|k| matches!(k.as_str(), "name" | "arguments")))
                     else {
+                        upstream_outcome.set(Some(activity::Outcome::upstream_error("Invalid upstream tool arguments")));
                         return Some(tool_text(true, "Invalid upstream tool arguments"));
                     };
                     let Some(name) = args.get("name").and_then(Value::as_str) else {
+                        upstream_outcome.set(Some(activity::Outcome::upstream_error("Expected a namespaced upstream tool name")));
                         return Some(tool_text(true, "Expected a namespaced upstream tool name"));
                     };
                     (name, args.get("arguments"))
@@ -2380,7 +2385,16 @@ fn dispatch_tools(
                                     .record_runtime_mode(oauth_owner.unwrap_or(&client.id), tool, mode, phase)
                             },
                         )
-                        .unwrap_or_else(|reason| tool_text(true, reason)),
+                        .map(|value| {
+                            if value["isError"] == true {
+                                upstream_outcome.set(Some(activity::Outcome::upstream_error("Provider reported an error; inspect its result")));
+                            }
+                            value
+                        })
+                        .unwrap_or_else(|reason| {
+                            upstream_outcome.set(Some(activity::Outcome::upstream_error(reason)));
+                            tool_text(true, reason)
+                        }),
                 );
             }
             if let Err(reason) = tool.ok_or("Unknown tool").and_then(permits) {
@@ -2841,9 +2855,9 @@ fn dispatch_tools(
             #[cfg(target_os = "linux")]
             let outcome =
                 if response.get("error").is_some() || response["result"]["isError"] == true {
-                    activity::Status::Failure
+                    upstream_outcome.get().unwrap_or(activity::Outcome::plain(activity::Status::Failure))
                 } else {
-                    activity::Status::Success
+                    activity::Outcome::plain(activity::Status::Success)
                 };
             let reply = json_response(StatusCode::OK, response, None);
             #[cfg(target_os = "linux")]

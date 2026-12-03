@@ -19,6 +19,12 @@ mod linux_cli;
 #[cfg(target_os = "linux")]
 mod linux_command;
 #[cfg(target_os = "linux")]
+#[path = "platform/linux/runtime.rs"]
+mod linux_runtime;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/desktop.rs"]
+mod linux_desktop;
+#[cfg(target_os = "linux")]
 mod local_cli;
 #[cfg(target_os = "linux")]
 mod mode_cli;
@@ -86,6 +92,22 @@ Use veyl help <command> for options.";
 
 fn main() {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Before aliases or worker dispatch: unaccepted Linux architectures
+    // expose only the existing inert platform bootstrap.
+    if cfg!(target_os = "linux") && !mcp_gateway::platform::LINUX_BASELINE {
+        let permitted = args == ["platform"] || args == ["platform-probe"]
+            || args == ["version"] || args == ["--version"] || args == ["-V"];
+        if permitted {
+            if let Err(message) = run(args) {
+                eprintln!("veyl: {message}");
+                std::process::exit(2);
+            }
+        } else {
+            eprintln!("Experimental Linux architecture: use platform or platform-probe.");
+            std::process::exit(2);
+        }
+        return;
+    }
     let invoked = std::env::args_os()
         .next()
         .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_owned()));
@@ -279,6 +301,24 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     if args == ["platform"] {
         println!("{}", mcp_gateway::platform::report());
         return Ok(());
+    }
+    if args == ["platform", "--runtime"] {
+        #[cfg(target_os = "linux")]
+        {
+            println!("{}", linux_runtime::report());
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Runtime prerequisites are not supported on this platform".into());
+    }
+    if args == ["platform", "--desktop"] {
+        #[cfg(target_os = "linux")]
+        {
+            println!("{}", linux_desktop::report());
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Desktop prerequisites are not supported on this platform".into());
     }
     if args.first().is_some_and(|arg| arg == "platform-probe") {
         let root = match args.as_slice() {

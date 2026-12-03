@@ -1,7 +1,7 @@
 //! Linux preview registry, owned private directory, exclusive lock, atomic snapshots.
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, FileType, Mode, OFlags, ResolveFlags},
+    fs::{self, AtFlags, FileType, Mode, OFlags},
     process::geteuid,
 };
 use serde_json::Value;
@@ -10,9 +10,6 @@ use std::{
     io::{Read, Write},
     path::{Component, Path},
 };
-const DIR: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::CLOEXEC);
 const REG: &str = "registry.json";
 pub struct Store(OwnedFd, &'static str, usize);
 impl Store {
@@ -85,15 +82,8 @@ impl Store {
         {
             return Err("Explicit non-root private state directory required".into());
         }
-        let base = fs::open("/", DIR, Mode::empty()).map_err(|_| "Root unavailable")?;
-        let fd = fs::openat2(
-            &base,
-            path.strip_prefix("/").map_err(|_| "Invalid directory")?,
-            DIR,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-        )
-        .map_err(|_| "Unsafe state directory")?;
+        let fd = crate::security::linux_fs::open_absolute_dir(path)
+            .map_err(|_| "Unsafe state directory")?;
         let st = fs::fstat(&fd).map_err(|_| "State metadata unavailable")?;
         if st.st_uid != geteuid().as_raw() || st.st_mode & 0o7777 != 0o700 {
             return Err("State directory must be owned and mode 0700".into());

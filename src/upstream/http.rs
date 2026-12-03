@@ -1,12 +1,14 @@
 use std::future::{Future, poll_fn};
+use std::fmt::Write as _;
 use std::io;
 use std::pin::pin;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
 
 use bytes::Bytes;
+use base64::{Engine as _, engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD}};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::header::{self, HeaderValue};
@@ -32,9 +34,13 @@ pub(super) struct Http {
     session: Option<HeaderValue>,
     version: Option<&'static str>,
     authorization: Option<HeaderValue>,
+    reflection: Option<ReflectionGuard>,
 }
 
 pub(super) fn endpoint(url: &str, ip: Option<&str>) -> io::Result<(Uri, SocketAddr)> {
+    if url.contains('#') {
+        return Err(invalid());
+    }
     let uri: Uri = url.parse().map_err(io::Error::other)?;
     let authority = uri.authority().ok_or_else(invalid)?;
     if authority.as_str().contains('@') || uri.query().is_some() || uri.path().len() > 512 {
@@ -59,7 +65,16 @@ pub(super) fn endpoint(url: &str, ip: Option<&str>) -> io::Result<(Uri, SocketAd
             ));
         }
     };
-    if address.is_unspecified() || address.is_multicast() || port == 0 {
+    // Evaluate mapped IPv4 addresses as IPv4, not as an IPv6 bypass.
+    let blocked = match address.to_canonical() {
+        IpAddr::V4(ip) => ip.is_unspecified() || ip.is_multicast()
+            || ip.is_link_local() || ip.is_broadcast()
+            || ip.octets()[0] == 0 || ip == Ipv4Addr::new(100, 100, 100, 200),
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast()
+            || ip.is_unicast_link_local() || (ip.to_ipv4().is_some() && !ip.is_loopback())
+            || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    };
+    if blocked || port == 0 {
         return Err(invalid());
     }
     Ok((uri, SocketAddr::new(address, port)))
@@ -99,7 +114,7 @@ impl Http {
             _ if token.is_none() && ca.is_none() => None,
             _ => return Err(io::Error::other("Upstream credentials require HTTPS")),
         };
-        let authorization = token
+        let authorization = token.as_ref()
             .map(|token| {
                 let mut value =
                     HeaderValue::from_str(&format!("Bearer {token}")).map_err(io::Error::other)?;
@@ -107,6 +122,7 @@ impl Http {
                 Ok::<_, io::Error>(value)
             })
             .transpose()?;
+        let reflection = token.map(ReflectionGuard::new).transpose()?;
         Ok(Self {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -117,6 +133,7 @@ impl Http {
             session: None,
             version: None,
             authorization,
+            reflection,
         })
     }
 
@@ -239,6 +256,9 @@ impl Http {
                     if response.status() != StatusCode::OK {
                         return Err(invalid());
                     }
+                    if response.headers().get_all("Mcp-Session-Id").iter().count() > 1 {
+                        return Err(invalid());
+                    }
                     let session = response.headers().get("Mcp-Session-Id").cloned();
                     if session.as_ref().is_some_and(|value| {
                         value.is_empty()
@@ -246,6 +266,9 @@ impl Http {
                             || !value.as_bytes().iter().all(|b| (0x21..=0x7e).contains(b))
                     }) {
                         return Err(invalid());
+                    }
+                    if let (Some(guard), Some(session)) = (&self.reflection, &session) {
+                        guard.check(session.to_str().map_err(|_| invalid())?)?;
                     }
                     let content_type = response
                         .headers()
@@ -259,10 +282,10 @@ impl Http {
                         _ => return Err(invalid()),
                     };
                     let mut data = Vec::new();
-                    let mut total = 0;
+                    let mut total = 0_usize;
                     while let Some(frame) = response.body_mut().frame().await {
                         if let Ok(chunk) = frame.map_err(io::Error::other)?.into_data() {
-                            total += chunk.len();
+                            total = total.saturating_add(chunk.len());
                             if total > MAX_FRAME {
                                 return Err(invalid());
                             }
@@ -306,12 +329,48 @@ impl Http {
         Ok(response)
     }
     fn check_reflection(&self, response: &Value) -> io::Result<()> {
-        let token = self
-            .authorization
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        if token.is_some_and(|token| response.to_string().contains(token)) {
+        if let Some(guard) = &self.reflection {
+            guard.check(&response.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Bounded, on-demand defense against common accidental secret reflections.
+/// This is not a data-loss prevention boundary against an adversarial provider
+/// which is already in possession of its own credential.
+struct ReflectionGuard {
+    patterns: Vec<String>,
+}
+
+impl ReflectionGuard {
+    fn new(token: String) -> io::Result<Self> {
+        if token.is_empty() || token.len() > 4096 {
+            return Err(invalid());
+        }
+        let mut hex = String::new();
+        let mut percent = String::new();
+        for byte in token.bytes() {
+            write!(&mut hex, "{byte:02x}").map_err(io::Error::other)?;
+            write!(&mut percent, "%{byte:02x}").map_err(io::Error::other)?;
+        }
+        let mut patterns = vec![
+            STANDARD_NO_PAD.encode(&token),
+            URL_SAFE_NO_PAD.encode(&token),
+            hex.to_ascii_uppercase(),
+            hex,
+            percent.to_ascii_uppercase(),
+            percent,
+            mcp_gateway::http_common::oauth_http::encode_oauth_component(&token),
+            token,
+        ];
+        patterns.sort_unstable();
+        patterns.dedup();
+        Ok(Self { patterns })
+    }
+
+    fn check(&self, value: &str) -> io::Result<()> {
+        if self.patterns.iter().any(|pattern| value.contains(pattern)) {
             return Err(io::Error::other("Upstream reflected its credential"));
         }
         Ok(())
@@ -402,4 +461,26 @@ pub(super) fn version(raw: &Value) -> Option<&'static str> {
     [VERSION, "2025-06-18", "2025-03-26"]
         .into_iter()
         .find(|version| raw.as_str() == Some(version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint;
+
+    #[test]
+    fn endpoint_rejects_metadata_link_local_and_fragments() {
+        for (url, ip) in [
+            ("https://fixture.invalid/mcp", Some("169.254.169.254")),
+            ("https://fixture.invalid/mcp", Some("100.100.100.200")),
+            ("https://fixture.invalid/mcp", Some("::ffff:169.254.169.254")),
+            ("https://fixture.invalid/mcp", Some("fe80::1")),
+            ("https://fixture.invalid/mcp", Some("fd00:ec2::254")),
+            ("https://fixture.invalid/mcp", Some("255.255.255.255")),
+            ("https://fixture.invalid/mcp#frag", Some("127.0.0.1")),
+        ] {
+            assert!(endpoint(url, ip).is_err(), "{url} {ip:?}");
+        }
+        assert!(endpoint("https://fixture.invalid/mcp", Some("127.0.0.1")).is_ok());
+        assert!(endpoint("http://127.0.0.1:8080/mcp", None).is_ok());
+    }
 }

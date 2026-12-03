@@ -450,6 +450,19 @@ fn query_unit() -> Result<Value, String> {
     query_unit_named(UNIT)
 }
 
+/// Query only the user manager, without installing or loading a Veyl unit.
+pub(crate) fn probe_user_manager() -> Result<(), String> {
+    if rustix::process::geteuid().is_root() {
+        return Err("User manager requires an unprivileged operator".into());
+    }
+    let reply = manager(&["show", "--property", "Version"])?;
+    if reply.lines().any(|line| line.strip_prefix("Version=").is_some_and(|v| !v.is_empty())) {
+        Ok(())
+    } else {
+        Err("Invalid user manager response".into())
+    }
+}
+
 fn query_unit_named(unit_name: &str) -> Result<Value, String> {
     let properties = "LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths,MainPID,Result,NRestarts,MemoryCurrent,TasksCurrent,NeedDaemonReload";
     let output = manager(&["show", "--property", properties, unit_name])?;
@@ -464,34 +477,29 @@ fn query_unit_named(unit_name: &str) -> Result<Value, String> {
 }
 
 pub(crate) fn legacy_unit_is_active(home: &Path) -> Result<bool, String> {
-    let legacy_unit = home.join(".config/systemd/user").join(UNIT);
-    match legacy_unit.symlink_metadata() {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("Cannot inspect legacy service unit".into()),
-    }
-    match query_unit_named(UNIT) {
-        Ok(state) => Ok(matches!(
-            state["ActiveState"].as_str(),
-            Some("active" | "activating" | "reloading")
-        )),
-        Err(_) => Ok(false),
-    }
+    installed_unit_is_active(home, UNIT)
 }
 
 pub(crate) fn veyl_unit_is_active(home: &Path) -> Result<bool, String> {
-    let unit = home.join(".config/systemd/user").join(UNIT_VEYL);
+    installed_unit_is_active(home, UNIT_VEYL)
+}
+
+fn installed_unit_is_active(home: &Path, name: &str) -> Result<bool, String> {
+    let unit = home.join(".config/systemd/user").join(name);
     match unit.symlink_metadata() {
-        Ok(_) => {}
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("Unexpected user unit file type".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("Cannot inspect veyl.service unit".into()),
+        Err(_) => return Err("Cannot inspect user service unit".into()),
     }
-    match query_unit_named(UNIT_VEYL) {
-        Ok(state) => Ok(matches!(
-            state["ActiveState"].as_str(),
-            Some("active" | "activating" | "reloading")
-        )),
-        Err(_) => Ok(false),
+    unit_active(&query_unit_named(name)?)
+}
+
+fn unit_active(state: &Value) -> Result<bool, String> {
+    match state["ActiveState"].as_str() {
+        Some("active" | "activating" | "reloading" | "deactivating" | "refreshing") => Ok(true),
+        Some("inactive" | "failed") if state["MainPID"] == "0" => Ok(false),
+        _ => Err("User systemd service state is unknown or inconsistent".into()),
     }
 }
 
@@ -1220,6 +1228,20 @@ pub(crate) fn update_start(home: &Path, config: Option<&Path>, executable: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_service_state_requires_definite_inactivity() {
+        for state in ["active", "activating", "reloading", "deactivating", "refreshing"] {
+            assert_eq!(unit_active(&json!({"ActiveState":state})), Ok(true));
+        }
+        for state in ["inactive", "failed"] {
+            assert_eq!(unit_active(&json!({"ActiveState":state,"MainPID":"0"})), Ok(false));
+            assert!(unit_active(&json!({"ActiveState":state,"MainPID":"42"})).is_err());
+            assert!(unit_active(&json!({"ActiveState":state})).is_err());
+        }
+        assert!(unit_active(&json!({})).is_err());
+        assert!(unit_active(&json!({"ActiveState":"unexpected","MainPID":"0"})).is_err());
+    }
 
     #[test]
     fn unavailable_manager_refuses_existing_unit() {

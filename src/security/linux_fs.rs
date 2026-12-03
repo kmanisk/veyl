@@ -158,6 +158,17 @@ pub fn open_beneath_dir(root: impl AsFd, relative: &Path) -> io::Result<OwnedFd>
 
 /// Reopen a pinned regular inode for I/O through the Linux procfs fd directory.
 /// Type validation on the path-only handle precedes any I/O-capable open.
+pub fn open_proc_fd_dir() -> io::Result<OwnedFd> {
+    let proc = fs::open("/proc/self/fd", DIRECTORY, Mode::empty())?;
+    if fs::fstatfs(&proc)?.f_type != fs::PROC_SUPER_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "procfs fd directory unavailable",
+        ));
+    }
+    Ok(proc)
+}
+
 pub fn reopen_regular(handle: impl AsFd, flags: OFlags) -> io::Result<OwnedFd> {
     let handle = handle.as_fd();
     let pinned = fs::fstat(handle)?;
@@ -168,13 +179,7 @@ pub fn reopen_regular(handle: impl AsFd, flags: OFlags) -> io::Result<OwnedFd> {
         ));
     }
 
-    let proc = fs::open("/proc/self/fd", DIRECTORY, Mode::empty())?;
-    if fs::fstatfs(&proc)?.f_type != fs::PROC_SUPER_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "procfs fd directory unavailable",
-        ));
-    }
+    let proc = open_proc_fd_dir()?;
     let name = handle.as_raw_fd().to_string();
     let file = fs::openat(&proc, name.as_str(), flags | OFlags::CLOEXEC, Mode::empty())?;
     let actual = fs::fstat(&file)?;

@@ -565,7 +565,7 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         }
         let installer = Arc::clone(&admin.installer);
         let config = admin.config.clone();
-        return match tokio::task::spawn_blocking(move || installer.state(&config)).await {
+        return match tokio::task::spawn_blocking(move || installer.recover(&config)).await {
             Ok(Ok(val)) => ok(val),
             Ok(Err(err)) => json_response(Status::BAD_REQUEST, json!({"error": err}), None),
             Err(_) => unavailable(),

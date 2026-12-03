@@ -96,7 +96,10 @@ impl Session {
                 {
                     error(id, -32602, "tools/list cursor must be a string")
                 } else {
-                    result(id, json!({"tools": list()}))
+                    result(
+                        id,
+                        Value::Object(Map::from_iter([("tools".into(), Value::Array(list()))])),
+                    )
                 }
             }
             "tools/call" => self.call_tool(id, params, call),
@@ -169,7 +172,13 @@ impl Session {
 }
 
 fn result(id: Value, body: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": body })
+    // The body is already an owned JSON tree. Using json! here serializes
+    // it into a second tree, copying even large tool results and listings.
+    Value::Object(Map::from_iter([
+        ("jsonrpc".into(), Value::String("2.0".into())),
+        ("id".into(), id),
+        ("result".into(), body),
+    ]))
 }
 
 fn error(id: Value, code: i32, message: &str) -> Value {
@@ -179,6 +188,75 @@ fn error(id: Value, code: i32, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_results_preserve_the_wire_contract() {
+        let mut session = Session::new("fixture", "1");
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":MCP_VERSION,"capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+        }});
+        assert!(session.dispatch(init, Vec::new, |_, _| None).unwrap()["result"].is_object());
+        assert!(
+            session
+                .dispatch(
+                    json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                    Vec::new,
+                    |_, _| None,
+                )
+                .is_none()
+        );
+
+        let listing = vec![
+            json!({"name":"fixture","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}),
+        ];
+        let expected = json!({"jsonrpc":"2.0","id":"list-id","result":{"tools":listing}});
+        let reply = session
+            .dispatch(
+                json!({"jsonrpc":"2.0","id":"list-id","method":"tools/list"}),
+                || listing,
+                |_, _| panic!("unexpected tool call"),
+            )
+            .unwrap();
+        assert_eq!(reply, expected);
+        let reply = session
+            .dispatch(
+                json!({"jsonrpc":"2.0","id":-7,"method":"tools/list","params":{"cursor":"next"}}),
+                Vec::new,
+                |_, _| None,
+            )
+            .unwrap();
+        assert_eq!(
+            reply,
+            json!({"jsonrpc":"2.0","id":-7,"result":{"tools":[]}})
+        );
+        let reply = session
+            .dispatch(
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":false}}),
+                || panic!("invalid cursor invoked listing"),
+                |_, _| None,
+            )
+            .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+
+        for is_error in [false, true] {
+            let body = json!({"content":[{"type":"text","text":"é".repeat(32768)}],
+                "isError":is_error,"structuredContent":{"items":[null,true,42,"escaped\\nvalue"]}});
+            let expected = json!({"jsonrpc":"2.0","id":u64::MAX,"result":body});
+            let ptr = body["content"][0]["text"].as_str().unwrap().as_ptr();
+            let reply = session.dispatch(
+                json!({"jsonrpc":"2.0","id":u64::MAX,"method":"tools/call","params":{"name":"fixture"}}),
+                || panic!("unexpected listing"), |_, _| Some(body),
+            ).unwrap();
+            assert_eq!(reply, expected);
+            assert_eq!(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .as_ptr(),
+                ptr
+            );
+        }
+    }
+
     #[test]
     fn common_session_owns_lifecycle_not_tool_authority() {
         let mut session = Session::new("connector", "1");

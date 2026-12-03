@@ -4,6 +4,14 @@
 
 ## Targets and review tripwire
 
+**Owner disposition — 2026-12-02:** Proceed with the remaining correctness and
+integration repairs toward Phase 4; perform optimization in Phase 5. The
+reported Phase 3E matched RSS paired increase (+2454 KiB, 10426/12928 KiB
+medians, 95% CI [2364,2692]) is accepted for continued candidate development.
+This resolves that review hold, not the measured increase. Preserve all raw
+evidence and continue reporting; no security, correctness, allocator, or
+read-equivalence gate is waived. No production promotion authorized.
+
 - Idle RSS is a **soft reporting budget**, not a release or implementation acceptance failure. Targets: below 25 MiB (25,600 KiB) absolute and no more than +3% versus the matched v0.9.3 median of 11,150 KiB (target 11,484.5 KiB). A feature addition may exceed either target; measure it, attribute it to the relevant milestone and document it.
 - Review tripwire: stop further milestone work and report for an explicit owner decision if disabled-feature idle RSS exceeds 25 MiB, or a single milestone increases paired/like-for-like median RSS by more than 1.5 MiB (1,536 KiB) relative to the preceding milestone. This is a review hold, not an automatic failure. Only the owner may change it. Do not hide a spike, silently rebaseline, change the build profile/flags, or disable already accepted functionality to avoid review.
 - Compare the absolute candidate median and matched baseline; retain raw trials and identify any individual trial crossing the absolute ceiling. Report uncertainty; if measurement validity is unresolved, repeat under matched conditions rather than treating uncertainty as permission to proceed. When prior milestone measurements are not comparable, repeat its exact retained binary with the same method before deciding the increment.

@@ -41,7 +41,7 @@ pub(crate) use cos_worker::{lifetime_path as cos_lifetime_path, restart_barrier 
 pub(crate) use sandbox::{
     GitToolRequest, git_tool_worker, git_worker,
     image_decoder_worker, image_export_worker, code_mode_worker,
-    probe_worker as probe_sandbox_worker, upstream_worker,
+    probe_worker as probe_sandbox_worker, probe_at as probe_sandbox_at, upstream_worker,
 };
 pub(crate) use session::{
     Authorization as SessionAuthorization, OAuthAuthorization as OAuthSessionAuthorization,

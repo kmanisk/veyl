@@ -2,6 +2,8 @@
 //! uninstall, progress tracking, cancellation, rollback, and crash recovery.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+mod transaction;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -253,7 +255,7 @@ pub(crate) struct InstallRequest {
     pub update: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct InstallReceipt {
     pub id: String,
     pub kind: String,
@@ -272,20 +274,6 @@ pub(crate) struct InstallReceipt {
     pub skill_name: Option<String>,
     #[serde(default)]
     pub provenance: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct CrashJournal {
-    op_id: String,
-    id: String,
-    kind: String,
-    phase: String,
-    is_skill: bool,
-    skill_name: Option<String>,
-    had_previous_bundle: bool,
-    previous_server: Option<Value>,
-    previous_receipt: Option<InstallReceipt>,
-    started_at: u64,
 }
 
 #[derive(Clone)]
@@ -338,7 +326,7 @@ impl MarketplaceManager {
     }
 
     pub(crate) fn state(&self, config: &Path) -> Result<Value, String> {
-        let _ = reconcile_interrupted_inactive(config, &self.active_ids());
+        let recovery_error = transaction::recover(config, false).err();
         let recipes: Vec<Value> = RECIPES
             .iter()
             .map(|r| {
@@ -363,20 +351,13 @@ impl MarketplaceManager {
             "recipes": recipes,
             "installed": installed,
             "operations": ops,
+            "recovery_error": recovery_error,
         }))
     }
 
-    fn active_ids(&self) -> BTreeSet<String> {
-        self.ops
-            .lock()
-            .map(|guard| {
-                guard
-                    .values()
-                    .filter(|op| !op.snapshot.done)
-                    .map(|op| op.snapshot.op_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub(crate) fn recover(&self, config: &Path) -> Result<Value, String> {
+        transaction::recover(config, true)?;
+        self.state(config)
     }
 
     fn operations_json(&self) -> Vec<Value> {
@@ -544,7 +525,7 @@ impl MarketplaceManager {
                     if was_cancelled {
                         op.snapshot.phase = "cancelled".into();
                         op.snapshot.percent = None;
-                        op.snapshot.message = "Cancelled by operator; staged files cleaned".into();
+                        op.snapshot.message = "Cancelled by operator; inspect operation outcome".into();
                         op.snapshot.error = Some(err);
                     } else {
                         op.snapshot.phase = "failed".into();
@@ -985,7 +966,7 @@ fn validate_rel_path(raw: &str, strip_prefix: Option<&str>) -> Result<Option<Pat
     Ok(Some(pb))
 }
 
-fn gunzip_bounded(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn gunzip_bounded(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
         return Err("Expected gzip-compressed archive (.tar.gz/.tgz)".into());
     }
@@ -997,8 +978,9 @@ fn gunzip_bounded(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| "Failed to launch /usr/bin/gzip")?;
     let mut stdin = child.stdin.take().ok_or("Missing gzip stdin")?;
-    let owned = bytes.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&owned));
+    // The caller has already verified the complete owned archive. Transfer
+    // it to the pipe writer instead of retaining a second compressed copy.
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
     let mut out = Vec::new();
     {
         let stdout = child.stdout.take().ok_or("Missing gzip stdout")?;
@@ -1846,7 +1828,7 @@ fn stage_npm(
         expected_sha256.as_deref(),
         expected_sri.as_deref(),
     )?;
-    let root_tar = gunzip_bounded(&root_tgz)?;
+    let root_tar = gunzip_bounded(root_tgz)?;
 
     if let Some(m) = manager {
         m.set_phase(
@@ -1930,7 +1912,7 @@ fn stage_npm(
                 total_counter,
             )?;
             verify_sha512_sri(&dep_tgz, dep_sri)?;
-            let dep_tar = gunzip_bounded(&dep_tgz)?;
+            let dep_tar = gunzip_bounded(dep_tgz)?;
             let rel_target = Path::new("node_modules").join(&dep_name);
             let dep_fd = ensure_dir_chain(staging_fd, &rel_target)
                 .map_err(|_| format!("Failed creating node_modules dir for {dep_name}"))?;
@@ -2302,7 +2284,7 @@ fn stage_binary(
     let elf_bytes = if raw.starts_with(b"\x7fELF") {
         raw
     } else if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let tar = gunzip_bounded(&raw)?;
+        let tar = gunzip_bounded(raw)?;
         let mut found: Option<Vec<u8>> = None;
         iterate_tar(&tar, |name, typeflag, data| {
             if !matches!(typeflag, b'0' | 0 | b'5') {
@@ -2440,7 +2422,7 @@ fn stage_skill(
     }
 
     let document = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let tar = gunzip_bounded(&raw)?;
+        let tar = gunzip_bounded(raw)?;
         let expected_suffix = req
             .binary_member
             .as_deref()
@@ -2524,7 +2506,9 @@ fn execute_install(
         parse_req_kind_and_package(req, catalog_entry.as_ref(), recipe)?;
 
     let state_root = state_root_of(config)?;
-    let bundles_root = ensure_private_dir(&state_root, "upstream-bundles")?;
+    let _lease = transaction::lease(&state_root)?.ok_or("Marketplace operation already active")?;
+    transaction::require_no_journal(&state_root)?;
+    ensure_private_dir(&state_root, "upstream-bundles")?;
     let staging_root = ensure_private_dir(&state_root, "upstream-staging")?;
     let installs_root = ensure_private_dir(&state_root, "upstream-installs")?;
 
@@ -2623,269 +2607,7 @@ fn execute_install(
         );
     }
 
-    let bundle_dst = bundles_root.join(&id);
-    let backup_dst = bundles_root.join(format!(".backup-{id}"));
-    if backup_dst.exists() {
-        return Err("Interrupted backup exists; run `veyl marketplace recover` first".into());
-    }
-    let receipt_path = installs_root.join(format!("{id}.json"));
-    let prev_receipt = fs::read(&receipt_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<InstallReceipt>(&b).ok());
-
-    let (prev_server, had_previous_bundle) = {
-        let policy = PolicyFile::lock(config, true)?;
-        let bytes = policy.bytes()?;
-        let settings = parse_clients(config, &bytes)?;
-        verify_approvals(&settings)?;
-        let ledger = settings
-            .audit_log
-            .as_deref()
-            .ok_or("Marketplace install requires audit logging")?;
-        let audit = AuditSink::open_with_limits(ledger, settings.audit_limits)
-            .map_err(|_| "Marketplace install requires a healthy audit ledger")?;
-
-        let mut document = parse_document(&bytes)?;
-        if document.get("mcp_servers").is_none() {
-            document["mcp_servers"] = json!({});
-        }
-        let servers = document["mcp_servers"]
-            .as_object_mut()
-            .ok_or("Invalid mcp_servers configuration")?;
-        let existing_server = servers.get(&id).cloned();
-        if existing_server.is_some() && !req.update && prev_receipt.is_none() {
-            return Err("Server ID already configured; use update or choose a different ID".into());
-        }
-        let had_prev_bundle = bundle_dst.exists();
-        let journal = CrashJournal {
-            op_id: op_id.to_owned(),
-            id: id.clone(),
-            kind: prepared.kind.as_str().to_owned(),
-            phase: "swapping".into(),
-            is_skill: false,
-            skill_name: None,
-            had_previous_bundle: had_prev_bundle,
-            previous_server: existing_server.clone(),
-            previous_receipt: prev_receipt.clone(),
-            started_at: now_secs(),
-        };
-        write_private_json(
-            &installs_root,
-            &format!(".journal-{op_id}.json"),
-            &serde_json::to_value(&journal).map_err(|_| "Journal encode error")?,
-        )?;
-
-        if had_prev_bundle {
-            fs::rename(&bundle_dst, &backup_dst)
-                .map_err(|_| "Failed preparing backup of existing bundle")?;
-        }
-        if let Err(e) = fs::rename(&stage_dir, &bundle_dst) {
-            if had_prev_bundle {
-                let _ = fs::rename(&backup_dst, &bundle_dst);
-            }
-            let _ = fs::remove_file(installs_root.join(format!(".journal-{op_id}.json")));
-            return Err(format!(
-                "Failed moving staged bundle into upstream-bundles: {e}"
-            ));
-        }
-
-        let server_entry = json!({
-            "transport": "stdio",
-            "command": prepared.command,
-            "args": prepared.args,
-            "enabled": true,
-            "runtime_bundle": true,
-        });
-        servers.insert(id.clone(), server_entry);
-
-        let marker = format!("marketplace:install:{id}:{op_id}");
-        if let Err(err) = policy.commit_edit(&document, &marker, |phase| {
-            audit.record_upstream_change("marketplace_install", &id, None, None, phase, now_secs())
-        }) {
-            remove_dir_tree_safe(&bundle_dst);
-            if had_prev_bundle {
-                let _ = fs::rename(&backup_dst, &bundle_dst);
-            }
-            let _ = fs::remove_file(installs_root.join(format!(".journal-{op_id}.json")));
-            return Err(err);
-        }
-        (existing_server, had_prev_bundle)
-    };
-
-    if cancelled.load(Ordering::Relaxed) {
-        rollback_failed_swap(
-            config,
-            &id,
-            &bundle_dst,
-            &backup_dst,
-            had_previous_bundle,
-            prev_server,
-            prev_receipt,
-            &installs_root,
-            op_id,
-        );
-        return Err("Operation cancelled during finalization; rolled back cleanly".into());
-    }
-
-    if let Some(m) = manager {
-        m.set_phase(
-            op_id,
-            "probing",
-            format!("Probing {id} inside Bubblewrap"),
-            Some(95),
-        );
-    }
-    let probe = {
-        let policy = PolicyFile::lock(config, false)?;
-        let bytes = policy.bytes()?;
-        let settings = parse_clients(config, &bytes)?;
-        settings.upstreams.probe(config, &id)
-    };
-
-    let healthy = probe
-        .as_ref()
-        .is_ok_and(|p| p["health"].as_str() == Some("ready"));
-    if !healthy {
-        rollback_failed_swap(
-            config,
-            &id,
-            &bundle_dst,
-            &backup_dst,
-            had_previous_bundle,
-            prev_server,
-            prev_receipt,
-            &installs_root,
-            op_id,
-        );
-        let detail = match probe {
-            Ok(p) => format!(
-                "Provider health check returned '{}'",
-                p["health"].as_str().unwrap_or("unavailable")
-            ),
-            Err(e) => format!("Provider health probe error: {e}"),
-        };
-        return Err(format!("{detail}; automatically rolled back"));
-    }
-
-    let receipt = InstallReceipt {
-        id: id.clone(),
-        kind: prepared.kind.as_str().to_owned(),
-        version: prepared.version.clone(),
-        source_url: prepared.source_url.clone(),
-        digest: prepared.digest.clone(),
-        installed_at: now_secs(),
-        enabled: true,
-        tool_families: prepared.tool_families.clone(),
-        command: prepared.command.clone(),
-        args: prepared.args.clone(),
-        skill_name: None,
-        provenance: prepared.provenance.clone(),
-    };
-    write_private_json(
-        &installs_root,
-        &format!("{id}.json"),
-        &serde_json::to_value(&receipt).map_err(|_| "Receipt encode error")?,
-    )?;
-    if backup_dst.exists() {
-        remove_dir_tree_safe(&backup_dst);
-    }
-    let _ = fs::remove_file(installs_root.join(format!(".journal-{op_id}.json")));
-
-    Ok(json!({
-        "id": id,
-        "installed": true,
-        "version": prepared.version,
-        "digest": prepared.digest,
-        "probe": probe.unwrap_or_else(|_| json!({"health":"ready"})),
-        "message": format!("Installed and verified {id} ({})", prepared.version),
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rollback_failed_swap(
-    config: &Path,
-    id: &str,
-    bundle_dst: &Path,
-    backup_dst: &Path,
-    had_prev_bundle: bool,
-    prev_server: Option<Value>,
-    prev_receipt: Option<InstallReceipt>,
-    installs_root: &Path,
-    op_id: &str,
-) {
-    if let Ok(policy) = PolicyFile::lock(config, true)
-        && let Ok(bytes) = policy.bytes()
-        && let Ok(settings) = parse_clients(config, &bytes)
-        && let Ok(mut document) = parse_document(&bytes)
-    {
-        if let Some(servers) = document
-            .get_mut("mcp_servers")
-            .and_then(Value::as_object_mut)
-        {
-            match prev_server {
-                Some(prev) => {
-                    servers.insert(id.to_owned(), prev);
-                }
-                None => {
-                    servers.remove(id);
-                    if let Some(clients) = document["clients"].as_array_mut() {
-                        for c in clients {
-                            if let Some(arr) =
-                                c.get_mut("allowed_servers").and_then(Value::as_array_mut)
-                            {
-                                arr.retain(|x| x.as_str() != Some(id));
-                            }
-                            if let Some(obj) = c
-                                .get_mut("allowed_server_tools")
-                                .and_then(Value::as_object_mut)
-                            {
-                                obj.remove(id);
-                            }
-                            if let Some(obj) = c
-                                .get_mut("upstream_workspace_roots")
-                                .and_then(Value::as_object_mut)
-                            {
-                                obj.remove(id);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let audit = settings
-            .audit_log
-            .as_deref()
-            .and_then(|l| AuditSink::open_with_limits(l, settings.audit_limits).ok());
-        let marker = format!("marketplace:rollback:{id}:{op_id}");
-        let _ = policy.commit_edit(&document, &marker, |phase| {
-            if let Some(ref sink) = audit {
-                let _ = sink.record_upstream_change(
-                    "marketplace_rollback",
-                    id,
-                    None,
-                    None,
-                    phase,
-                    now_secs(),
-                );
-            }
-            Ok(())
-        });
-    }
-    remove_dir_tree_safe(bundle_dst);
-    if had_prev_bundle && backup_dst.exists() {
-        let _ = fs::rename(backup_dst, bundle_dst);
-    }
-    let receipt_path = installs_root.join(format!("{id}.json"));
-    if let Some(prev) = prev_receipt {
-        let _ = write_private_json(
-            installs_root,
-            &format!("{id}.json"),
-            &serde_json::to_value(prev).unwrap_or(Value::Null),
-        );
-    } else {
-        let _ = fs::remove_file(receipt_path);
-    }
-    let _ = fs::remove_file(installs_root.join(format!(".journal-{op_id}.json")));
+    transaction::install(config, op_id, req, manager, cancelled, &prepared, &stage_dir)
 }
 
 fn commit_skill_install(
@@ -2973,6 +2695,8 @@ pub(crate) fn configure(
 ) -> Result<Value, String> {
     let target_id = server_id_from_catalog(id)?;
     let state_root = state_root_of(config)?;
+    let _lease = transaction::lease(&state_root)?.ok_or("Marketplace operation already active")?;
+    transaction::require_no_journal(&state_root)?;
     let installs_root = state_root.join("upstream-installs");
     let receipt_path = installs_root.join(format!("{target_id}.json"));
     let receipt_raw =
@@ -3053,6 +2777,8 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
         server_id_from_catalog(raw_id)?
     };
     let state_root = state_root_of(config)?;
+    let _lease = transaction::lease(&state_root)?.ok_or("Marketplace operation already active")?;
+    transaction::require_no_journal(&state_root)?;
     let installs_root = state_root.join("upstream-installs");
     let receipt_path = installs_root.join(format!("{target_id}.json"));
     let receipt = fs::read(&receipt_path)
@@ -3073,6 +2799,9 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
     if let Some(ref r) = receipt
         && r.kind == "skill"
     {
+        if policy.pending_client()?.is_some() {
+            return Err("Interrupted policy update requires local operator recovery".into());
+        }
         if let Some(skills) = &settings.skills
             && let Some(skill_name) = &r.skill_name
         {
@@ -3105,28 +2834,7 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
     {
         servers.remove(&target_id);
     }
-    if let Some(clients) = document["clients"].as_array_mut() {
-        for client in clients {
-            if let Some(grants) = client
-                .get_mut("allowed_servers")
-                .and_then(Value::as_array_mut)
-            {
-                grants.retain(|g| g.as_str() != Some(&target_id));
-            }
-            if let Some(grants) = client
-                .get_mut("allowed_server_tools")
-                .and_then(Value::as_object_mut)
-            {
-                grants.remove(&target_id);
-            }
-            if let Some(grants) = client
-                .get_mut("upstream_workspace_roots")
-                .and_then(Value::as_object_mut)
-            {
-                grants.remove(&target_id);
-            }
-        }
-    }
+    super::remove_server_grants(&mut document, &target_id);
     let marker = format!("marketplace:uninstall:{target_id}");
     policy.commit_edit(&document, &marker, |phase| {
         audit.record_upstream_change(
@@ -3286,67 +2994,6 @@ pub(crate) fn update_client_grants(config: &Path, body: &Value) -> Result<Value,
     Ok(json!({"client": client_id, "updated": true}))
 }
 
-fn reconcile_interrupted_inactive(
-    config: &Path,
-    active: &BTreeSet<String>,
-) -> Result<Vec<String>, String> {
-    let state_root = state_root_of(config)?;
-    let installs_root = state_root.join("upstream-installs");
-    let bundles_root = state_root.join("upstream-bundles");
-    let staging_root = state_root.join("upstream-staging");
-    let mut recovered = Vec::new();
-
-    if installs_root.is_dir()
-        && let Ok(entries) = fs::read_dir(&installs_root)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !name_str.starts_with(".journal-") || !name_str.ends_with(".json") {
-                continue;
-            }
-            let Ok(raw) = fs::read(entry.path()) else {
-                continue;
-            };
-            let Ok(journal) = serde_json::from_slice::<CrashJournal>(&raw) else {
-                let _ = fs::remove_file(entry.path());
-                continue;
-            };
-            if active.contains(&journal.op_id) {
-                continue;
-            }
-            rollback_failed_swap(
-                config,
-                &journal.id,
-                &bundles_root.join(&journal.id),
-                &bundles_root.join(format!(".backup-{}", journal.id)),
-                journal.had_previous_bundle,
-                journal.previous_server,
-                journal.previous_receipt,
-                &installs_root,
-                &journal.op_id,
-            );
-            recovered.push(journal.id);
-        }
-    }
-    if staging_root.is_dir()
-        && let Ok(entries) = fs::read_dir(&staging_root)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if !active.contains(name_str) {
-                remove_dir_tree_safe(&entry.path());
-            }
-        }
-    }
-    Ok(recovered)
-}
-
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     if args == ["--help"] {
         println!("{HELP}");
@@ -3368,7 +3015,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
         ["list"] | ["status"] => mgr.state(config)?,
         ["recipes"] => json!({"recipes": mgr.state(config)?["recipes"]}),
         ["recover"] => {
-            let recovered = reconcile_interrupted_inactive(config, &BTreeSet::new())?;
+            let recovered = transaction::recover(config, true)?;
             json!({"recovered": recovered})
         }
         ["uninstall", id] => uninstall(config, id)?,

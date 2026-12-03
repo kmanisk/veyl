@@ -118,8 +118,10 @@ pub struct ActivityRecord {
     pub call_id: Option<String>,
     pub time: u64,
     pub client: Option<String>,
-    pub tool: &'static str,
+    pub tool: std::borrow::Cow<'static, str>,
     pub status: ActivityStatus,
+    #[cfg_attr(target_os = "linux", serde(skip_serializing_if = "Option::is_none"))]
+    pub reason: Option<&'static str>,
     pub duration_ms: Option<u64>,
     pub target_summary: &'static str,
 }

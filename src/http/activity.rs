@@ -1,5 +1,6 @@
 //! Bounded, metadata-only operator view of this gateway's MCP calls.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,6 +11,27 @@ use serde_json::{Value, json};
 
 use crate::tools::registry::Tool;
 use mcp_gateway::security::policy::Action;
+
+#[derive(Clone, Copy)]
+pub(super) struct Outcome {
+    pub status: Status,
+    pub reason: Option<&'static str>,
+}
+
+impl Outcome {
+    pub(super) fn plain(status: Status) -> Self {
+        Self { status, reason: None }
+    }
+
+    pub(super) fn upstream_error(reason: &'static str) -> Self {
+        let status = match reason {
+            "Upstream call timed out" => Status::TimedOut,
+            "Upstream call cancelled" => Status::Canceled,
+            _ => Status::Failure,
+        };
+        Self { status, reason: Some(reason) }
+    }
+}
 
 const RECENT_CALLS: usize = 128;
 const RECENT_ADMISSIONS: usize = 32;
@@ -39,7 +61,7 @@ impl Records {
 pub(super) struct Activity(Mutex<Records>);
 
 impl Activity {
-    pub(super) fn start(self: &Arc<Self>, client: &str, payload: &Value) -> Option<Call> {
+    pub(super) fn start(self: &Arc<Self>, client: &str, payload: &Value, upstream: Option<String>) -> Option<Call> {
         if payload["method"] != "tools/call" || payload.get("id").is_none() {
             return None;
         }
@@ -53,15 +75,17 @@ impl Activity {
         let tool = payload["params"]["name"].as_str().and_then(Tool::parse);
         // Copy only server-owned labels. A path, profile, section, upstream
         // name or even an unknown tool name can itself contain a credential.
+        let target_summary = if upstream.is_some() { "Upstream MCP access" } else { summary(tool) };
         let record = Record {
             kind: "mcp_call",
             call_id: Some(id.clone()),
             time: super::unix_seconds(),
             client: Some(client.to_owned()),
-            tool: tool.map_or("tools/call", Tool::name),
+            tool: upstream.map_or_else(|| Cow::Borrowed(tool.map_or("tools/call", Tool::name)), Cow::Owned),
             status: Status::Running,
+            reason: None,
             duration_ms: None,
-            target_summary: summary(tool),
+            target_summary,
         };
         records.active.insert(sequence, Active { record, started });
         Some(Call {
@@ -85,8 +109,9 @@ impl Activity {
             call_id: None,
             time: super::unix_seconds(),
             client: client.map(str::to_owned),
-            tool: "funnel_admission",
+            tool: Cow::Borrowed("funnel_admission"),
             status,
+            reason: None,
             duration_ms: None,
             target_summary: "Public MCP admission",
         };
@@ -158,16 +183,17 @@ impl Call {
         (self.id.clone(), self.started)
     }
 
-    pub(super) fn finish(mut self, status: Status) {
-        self.record_outcome(status);
+    pub(super) fn finish(mut self, outcome: Outcome) {
+        self.record_outcome(outcome);
     }
 
-    fn record_outcome(&mut self, status: Status) {
+    fn record_outcome(&mut self, outcome: Outcome) {
         self.finished = true;
         if let Ok(mut records) = self.tracker.0.lock()
             && let Some(mut call) = records.active.remove(&self.sequence)
         {
-            call.record.status = status;
+            call.record.status = outcome.status;
+            call.record.reason = outcome.reason;
             call.record.duration_ms = Some(duration_ms(call.started));
             push_bounded(
                 &mut records.recent,
@@ -181,7 +207,7 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         if !self.finished {
-            self.record_outcome(Status::Canceled);
+            self.record_outcome(Outcome::plain(Status::Canceled));
         }
     }
 }
@@ -266,15 +292,15 @@ mod tests {
     #[test]
     fn simultaneous_calls_are_distinct_and_cleanup_is_monotonic() {
         let tracker = Arc::new(Activity::default());
-        let first = tracker.start("client", &payload("job_logs")).unwrap();
-        let identical = tracker.start("client", &payload("job_logs")).unwrap();
-        let cancel = tracker.start("client", &payload("job_cancel")).unwrap();
+        let first = tracker.start("client", &payload("job_logs"), None).unwrap();
+        let identical = tracker.start("client", &payload("job_logs"), None).unwrap();
+        let cancel = tracker.start("client", &payload("job_cancel"), None).unwrap();
         assert_eq!(tracker.active_count(), 3);
         assert_ne!(first.id, identical.id);
         assert_ne!(first.id, cancel.id);
         std::thread::sleep(std::time::Duration::from_millis(12));
-        identical.finish(Status::Failure);
-        cancel.finish(Status::TimedOut);
+        identical.finish(Outcome::plain(Status::Failure));
+        cancel.finish(Outcome::plain(Status::TimedOut));
         assert_eq!(tracker.active_count(), 1);
         drop(first);
         let view = tracker.view(false).unwrap();
@@ -296,15 +322,15 @@ mod tests {
     fn history_and_live_slots_are_independently_bounded() {
         let tracker = Arc::new(Activity::default());
         let active: Vec<_> = (0..super::super::MAX_CONNECTIONS)
-            .map(|_| tracker.start("client", &payload("read_file")).unwrap())
+            .map(|_| tracker.start("client", &payload("read_file"), None).unwrap())
             .collect();
-        assert!(tracker.start("client", &payload("read_file")).is_none());
+        assert!(tracker.start("client", &payload("read_file"), None).is_none());
         drop(active);
         for _ in 0..(RECENT_CALLS + RECENT_ADMISSIONS) {
             tracker
-                .start("client", &payload("CREDENTIAL"))
+                .start("client", &payload("CREDENTIAL"), None)
                 .unwrap()
-                .finish(Status::Success);
+                .finish(Outcome::plain(Status::Success));
             tracker.funnel_admission(None, Status::Failure);
         }
         let view = tracker.view(true).unwrap();

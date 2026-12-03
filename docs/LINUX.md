@@ -6,6 +6,32 @@ daemon. Linux jobs and Git inspection need unprivileged user namespaces
 and Bubblewrap. The Git tool also needs `/usr/bin/git`. Neither systemd
 nor Tailscale is required for a foreground server.
 
+## Local platform diagnostics
+
+On the supported Linux x86-64 target, run:
+
+```sh
+veyl platform --runtime
+veyl platform --desktop
+```
+
+The first command checks descriptor resolution, genuine procfs, pidfd,
+Bubblewrap admission and the user systemd manager. An unavailable manager
+is not evidence that an installed unit is inactive. These are prerequisite
+observations, not client authorization.
+
+The second command reports coarse Sway and session-bus endpoint availability
+and whether manual dashboard pairing is suggested. It verifies the canonical
+private runtime directory and socket peer identity. It does not query
+compositor state, launch a browser, grant desktop permissions or establish
+D-Bus protocol readiness. In a headless or unrecognized session use the
+existing local dashboard pairing and human-request operator commands.
+This diagnostic is not exposed through MCP. Real screenshot, clipboard
+and input control are not provided by this diagnostic.
+
+Other Linux architectures retain only the inert platform bootstrap;
+native acceptance on alternate architectures is still required.
+
 ## Install and run
 
 Check the archive against its accompanying SHA-256 file, extract it into

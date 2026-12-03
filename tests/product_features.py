@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local product integration probes. Independent locked acceptance lives in AGY's lab."""
 
+import base64
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -442,6 +443,32 @@ class ProductFeatures(unittest.TestCase):
                 recovered = self.call("waiting__probe", {}, session)
                 self.assertEqual(recovered["content"][0]["text"], "ready after cleanup")
 
+    def test_http_upstream_route_validation(self):
+        before = self.config.read_bytes()
+        for url, route in (
+            ("https://fixture.invalid/mcp", "169.254.169.254"),
+            ("https://fixture.invalid/mcp", "100.100.100.200"),
+            ("https://fixture.invalid/mcp", "::ffff:169.254.169.254"),
+            ("https://fixture.invalid/mcp", "fe80::1"),
+            ("https://fixture.invalid/mcp", "fd00:ec2::254"),
+            ("https://fixture.invalid/mcp", "255.255.255.255"),
+            ("https://fixture.invalid/mcp#fragment", "127.0.0.1"),
+        ):
+            with self.subTest(route=route, url=url):
+                result = subprocess.run(
+                    [BIN, "mcp-servers", "add-http", "blocked", url, route,
+                     "--config", self.config], capture_output=True, timeout=5)
+                try:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.config.read_bytes(), before)
+                finally:
+                    # A vulnerable binary may register the route. Never
+                    # connect to it; reset only this disposable policy.
+                    self.config.write_bytes(before)
+        self.cli("mcp-servers", "add-http", "allowed",
+                 "https://fixture.invalid/mcp", "127.0.0.1")
+        self.cli("mcp-servers", "remove", "allowed")
+
     def test_https_upstream_private_ca_bearer_and_sse(self):
         ca, leaf, key, csr = (self.base / name for name in ("ca.pem", "leaf.pem", "leaf.key", "leaf.csr"))
         extensions = self.base / "extensions"
@@ -455,26 +482,30 @@ class ProductFeatures(unittest.TestCase):
                 "-keyout", key, "-out", csr)
         openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", "ca.key", "-CAcreateserial",
                 "-days", "1", "-extfile", extensions, "-out", leaf)
-        seen = []
+        seen, received = [], []
         credential = "UPSTREAM_ONLY_BEARER_TEST_FIXTURE"
         tool_started, tool_cancelled = threading.Event(), threading.Event()
+        dup_session_header = [False]
         provider_ids = {}
 
         class Peer(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
-            def reply(self, status, body=b"", content_type=None, session=None):
+            def reply(self, status, body=b"", content_type=None, session=None, extra_session=None):
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 if content_type:
                     self.send_header("Content-Type", content_type)
                 if session:
                     self.send_header("Mcp-Session-Id", session)
+                if extra_session:
+                    self.send_header("Mcp-Session-Id", extra_session)
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_POST(self):
+                received.append(self.path)
                 if self.headers.get("Authorization") != f"Bearer {credential}" or self.path != "/mcp":
                     self.reply(401)
                     return
@@ -503,11 +534,22 @@ class ProductFeatures(unittest.TestCase):
                     "tools/list": {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]},
                     "tools/call": {"content": [{"type": "text", "text": "verified HTTPS forwarding"}]},
                 }[method]
+                if method == "tools/call":
+                    reflection = request["params"]["arguments"].get("reflect")
+                    variants = {
+                        "plain": credential,
+                        "base64": base64.b64encode(credential.encode()).decode(),
+                        "hex": credential.encode().hex(),
+                        "percent": "".join(f"%{b:02X}" for b in credential.encode()),
+                    }
+                    if reflection in variants:
+                        value["content"][0]["text"] = variants[reflection]
                 result = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": value}).encode()
                 if method == "tools/call":
                     self.reply(200, b"id: 1\r\ndata:\r\n\r\nid: 2\r\ndata: " + result + b"\r\n\r\n", "text/event-stream")
                 else:
-                    self.reply(200, result, "application/json", "fixture-session")
+                    extra = credential if (method == "initialize" and dup_session_header[0]) else None
+                    self.reply(200, result, "application/json", "fixture-session", extra)
             def do_DELETE(self):
                 seen.append("delete")
                 self.reply(204)
@@ -527,7 +569,7 @@ class ProductFeatures(unittest.TestCase):
             "connect_ip": "127.0.0.1", "private_ca": True, "use_token": True}}
         self.write_config()
         self.cli("mcp-servers", "grant", "primary", "tls", "hello")
-        self.start()
+        gateway = self.start()
         session = self.connect()
         result = self.call("tls__hello", {}, session)
         self.assertEqual(result["content"][0]["text"], "verified HTTPS forwarding", seen)
@@ -549,6 +591,116 @@ class ProductFeatures(unittest.TestCase):
         self.assertFalse(caller.is_alive())
         self.assertIn("cancelled", replies[0]["content"][0]["text"])
         self.assertFalse(self.call("tls__hello", {}, session).get("isError"))
+        for encoding in ("plain", "base64", "hex", "percent"):
+            with self.subTest(reflection=encoding):
+                result = self.call("tls__hello", {"reflect": encoding}, session)
+                self.assertTrue(result.get("isError", False), "reflected credential was returned")
+                self.assertNotIn(credential, json.dumps(result))
+        with self.subTest(reflection="duplicate_session_header"):
+            dup_session_header[0] = True
+            try:
+                result = self.call("tls__hello", {}, session)
+                self.assertTrue(result.get("isError", False), "duplicate session header reflection accepted")
+                self.assertNotIn(credential, json.dumps(result))
+            finally:
+                dup_session_header[0] = False
+        # Old static bearer and private trust roots must not be inherited by
+        # a new registration even when its definition is identical.
+        definition = self.doc["mcp_servers"]["tls"]
+        tool_started.clear()
+        tool_cancelled.clear()
+        replies.clear()
+        caller = threading.Thread(target=lambda: replies.append(
+            self.call("tls__hello", {"wait": True}, session)))
+        caller.start()
+        removal = None
+        try:
+            self.assertTrue(tool_started.wait(1.1))
+            removal = subprocess.Popen(
+                [BIN, "mcp-servers", "remove", "tls", "--config", self.config],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(.05)
+            self.assertIsNone(removal.poll(), "removal passed an admitted HTTP call")
+            caller.join(timeout=5)
+            self.assertFalse(caller.is_alive())
+            self.assertTrue(replies[0].get("isError"))
+            _, error = removal.communicate(timeout=5)
+            self.assertEqual(removal.returncode, 0, error)
+        finally:
+            # Only the fixture can terminate remote work; a gateway timeout
+            # is not proof that a remote provider stopped executing.
+            tool_cancelled.set()
+            caller.join(timeout=5)
+            if removal is not None:
+                self.stop(removal)
+                removal.stdout.close()
+                removal.stderr.close()
+        count = len(received)
+        _, denied = self.rpc("tools/call", session,
+                            params={"name":"tls__hello","arguments":{}})
+        self.assertTrue("error" in denied or denied.get("result",{}).get("isError"))
+        self.assertEqual(len(received), count)
+        self.stop(gateway)
+        self.cli("mcp-servers", "register-http", "tls", definition["url"], "127.0.0.1")
+        self.assertFalse(json.loads(self.cli("mcp-servers","status","tls"))["enabled"])
+        self.doc = json.loads(self.config.read_text())
+        self.doc["mcp_servers"]["tls"].update(private_ca=True, use_token=True)
+        self.write_config()
+        self.assertNotIn("tls",self.doc["clients"][0]["allowed_servers"])
+        self.cli("mcp-servers", "grant", "primary", "tls", "hello")
+        gateway = self.start()
+        session = self.connect()
+        count = len(received)
+        _, denied = self.rpc("tools/call", session,
+                            params={"name":"tls__hello","arguments":{}})
+        self.assertTrue("error" in denied or denied.get("result",{}).get("isError"))
+        self.assertEqual(len(received), count)
+        self.cli("mcp-servers","enable","tls")
+        with self.subTest("static credential not inherited"):
+            self.assertTrue(self.call("tls__hello", {}, session).get("isError", False))
+            self.assertEqual(len(received), count)
+        paths = json.loads(self.cli("mcp-servers", "credential-paths", "tls"))
+        token_path, ca_path = Path(paths["token"]), Path(paths["ca"])
+        for path, suffix in ((token_path, "token"), (ca_path, "ca.pem")):
+            self.assertNotEqual(path, self.base / f".mcp-upstream-tls.{suffix}")
+            self.assertEqual(path.parent, self.base)
+            self.assertFalse(path.exists())
+        token_path.write_text(credential)
+        token_path.chmod(0o600)
+        self.assertTrue(self.call("tls__hello", {}, session).get("isError", False))
+        self.assertEqual(len(received), count, "retired CA was inherited")
+        ca_path.write_bytes(ca.read_bytes())
+        ca_path.chmod(0o600)
+        self.assertEqual(self.call("tls__hello", {}, session)["content"][0]["text"],
+                         "verified HTTPS forwarding")
+        count = len(received)
+        token_path.chmod(0o644)
+        self.assertTrue(self.call("tls__hello", {}, session).get("isError", False))
+        self.assertEqual(len(received), count)
+        token_path.chmod(0o600)
+        alias = self.base / "synthetic-token-hardlink"
+        os.link(token_path, alias)
+        try:
+            self.assertTrue(self.call("tls__hello", {}, session).get("isError", False))
+            self.assertEqual(len(received), count)
+        finally:
+            alias.unlink()
+        self.assertEqual(self.call("tls__hello", {}, session)["content"][0]["text"],
+                         "verified HTTPS forwarding")
+        self.stop(gateway)
+        self.doc = json.loads(self.config.read_text())
+        self.doc["mcp_servers"]["tls"]["url"] = definition["url"].replace("/mcp", "/changed")
+        self.write_config()
+        changed = json.loads(self.cli("mcp-servers", "credential-paths", "tls"))
+        self.assertNotEqual(changed["token"], str(token_path))
+        self.assertNotEqual(changed["ca"], str(ca_path))
+        gateway = self.start()
+        session = self.connect()
+        count = len(received)
+        self.assertTrue(self.call("tls__hello", {}, session).get("isError", False))
+        self.assertEqual(len(received), count)
+        self.stop(gateway)
+        self.assertEqual((self.base / ".mcp-upstream-tls.token").read_text(), credential)
 
 
 if __name__ == "__main__":
