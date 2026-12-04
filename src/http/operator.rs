@@ -139,19 +139,29 @@ pub(crate) fn verify_approvals_except(
         })
         .collect();
     let Some(audit) = settings.audit_log.as_deref() else {
-        return if expected.is_empty() { Ok(()) } else { Err("Managed YOLO requires a private audit ledger".into()) };
+        return if expected.is_empty() {
+            Ok(())
+        } else {
+            Err("Managed YOLO requires a private audit ledger".into())
+        };
     };
     let mut head = audit.as_os_str().to_os_string();
     head.push(".head");
-    if expected.is_empty() && !Path::new(&head).try_exists()
-        .map_err(|_| "Cannot inspect audit checkpoint")?
+    if expected.is_empty()
+        && !Path::new(&head)
+            .try_exists()
+            .map_err(|_| "Cannot inspect audit checkpoint")?
     {
         return Ok(());
     }
     let schema_four = settings.policy_version == Some(4);
     let activation: Vec<_> = if schema_four {
-        settings.clients.iter().filter(|client| Some(client.id.as_str()) != skip)
-            .map(|client| (client.id.as_str(), client.is_disabled())).collect()
+        settings
+            .clients
+            .iter()
+            .filter(|client| Some(client.id.as_str()) != skip)
+            .map(|client| (client.id.as_str(), client.is_disabled()))
+            .collect()
     } else {
         Vec::new()
     };
@@ -216,7 +226,10 @@ impl PolicyCache {
         Ok((policy, snapshot.settings.clone()))
     }
 
-    pub(super) fn accept_reauthorized_oauth_scopes(&self, policy: &PolicyFile) -> Result<(), String> {
+    pub(super) fn accept_reauthorized_oauth_scopes(
+        &self,
+        policy: &PolicyFile,
+    ) -> Result<(), String> {
         let (bytes, stamp) = policy.admitted_snapshot()?;
         let settings = parse_clients(&self.path, &bytes)?;
         let mut snapshot = self
@@ -385,14 +398,19 @@ impl PolicyFile {
     }
 
     fn generation_name(&self) -> OsString {
-        companion(self.path.file_name().unwrap_or_default(), ".policy-generation")
+        companion(
+            self.path.file_name().unwrap_or_default(),
+            ".policy-generation",
+        )
     }
 
     pub(crate) fn authorization_generation(&self) -> Result<Option<String>, String> {
         match open_private(&self.directory, &self.generation_name()) {
             Ok(file) => {
                 let mut value = String::new();
-                File::from(file).take(33).read_to_string(&mut value)
+                File::from(file)
+                    .take(33)
+                    .read_to_string(&mut value)
                     .map_err(|_| "Invalid policy generation")?;
                 if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err("Invalid policy generation".into());
@@ -420,7 +438,11 @@ impl PolicyFile {
     /// Caller holds the exclusive policy lock and has verified the old value.
     pub(crate) fn replace_upstream_oauth(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let raw = name.as_encoded_bytes();
-        if !raw.starts_with(b".mcp-upstream-") || raw.contains(&b'/') || raw.len() > 160 || bytes.len() > 65_536 {
+        if !raw.starts_with(b".mcp-upstream-")
+            || raw.contains(&b'/')
+            || raw.len() > 160
+            || bytes.len() > 65_536
+        {
             return Err(invalid());
         }
         self.write_named(name, bytes)
@@ -431,8 +453,10 @@ impl PolicyFile {
     pub(crate) fn lock_upstream_oauth(&self) -> Result<OwnedFd, String> {
         use sha2::{Digest, Sha256};
         let name = self.path.file_name().ok_or("Invalid configuration path")?;
-        let lock_name = format!(".mcp-upstream-rotation-{:x}.lock",
-            Sha256::digest(name.as_encoded_bytes()));
+        let lock_name = format!(
+            ".mcp-upstream-rotation-{:x}.lock",
+            Sha256::digest(name.as_encoded_bytes())
+        );
         let open = || -> io::Result<OwnedFd> {
             let lock = match fs::openat(&self.directory, &lock_name, CREATE, PRIVATE) {
                 Ok(lock) => {
@@ -440,7 +464,9 @@ impl PolicyFile {
                     fs::fsync(&self.directory)?;
                     lock
                 }
-                Err(rustix::io::Errno::EXIST) => open_private(&self.directory, OsStr::new(&lock_name))?,
+                Err(rustix::io::Errno::EXIST) => {
+                    open_private(&self.directory, OsStr::new(&lock_name))?
+                }
                 Err(error) => return Err(error.into()),
             };
             fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
@@ -449,7 +475,8 @@ impl PolicyFile {
             if (meta.st_dev, meta.st_ino) != (named.st_dev, named.st_ino)
                 || FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
                 || meta.st_uid != rustix::process::geteuid().as_raw()
-                || meta.st_mode & 0o7777 != 0o600 || meta.st_nlink != 1
+                || meta.st_mode & 0o7777 != 0o600
+                || meta.st_nlink != 1
             {
                 return Err(invalid());
             }
@@ -552,6 +579,40 @@ impl PolicyFile {
             .map_err(|_| "Cannot remove Serve receipt".into())
     }
 
+    fn workspace_request_name(&self) -> OsString {
+        companion(self.path.file_name().unwrap_or_default(), ".workspace-request")
+    }
+
+    pub(crate) fn read_workspace_request(&self) -> Result<Option<Vec<u8>>, String> {
+        match open_private(&self.directory, &self.workspace_request_name()) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                File::from(file).take(8193).read_to_end(&mut bytes)
+                    .map_err(|_| "Cannot read workspace request")?;
+                if bytes.len() > 8192 {
+                    return Err("Workspace request too large".into());
+                }
+                Ok(Some(bytes))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("Unsafe workspace request storage".into()),
+        }
+    }
+
+    pub(crate) fn write_workspace_request(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > 8192 {
+            return Err("Workspace request too large".into());
+        }
+        self.write_named(&self.workspace_request_name(), bytes)
+            .map_err(|_| "Cannot persist workspace request".into())
+    }
+
+    pub(crate) fn remove_workspace_request(&self) -> Result<(), String> {
+        fs::unlinkat(&self.directory, self.workspace_request_name(), AtFlags::empty())
+            .and_then(|()| fs::fsync(&self.directory))
+            .map_err(|_| "Cannot remove workspace request".into())
+    }
+
     pub(super) fn write_pairing(&self, bytes: &[u8]) -> io::Result<()> {
         self.write_named(&self.pairing_name(), bytes)
     }
@@ -615,10 +676,12 @@ fn invalid() -> io::Error {
 
 pub(crate) fn policy_path(config: &Path, path: &Path) -> bool {
     config == path
-        || config
-            .parent()
-            .is_some_and(|parent| path.starts_with(parent.join("timeshift"))
-                || path.starts_with(parent.join(companion(config.file_name().unwrap_or_default(), ".goals"))))
+        || config.parent().is_some_and(|parent| {
+            path.starts_with(parent.join("timeshift"))
+                || path.starts_with(
+                    parent.join(companion(config.file_name().unwrap_or_default(), ".goals")),
+                )
+        })
         || config.parent() == path.parent()
             && path.file_name().is_some_and(|name| {
                 let config_name = config.file_name().unwrap_or_default();
@@ -706,27 +769,45 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
     if let Some(default_mode) = document.get("default_mode")
         && (version != Some(4) || !matches!(default_mode.as_str(), Some("standard" | "yolo")))
     {
-        return Err("default_mode requires policy_version 4 and must be 'standard' or 'yolo'".into());
+        return Err(
+            "default_mode requires policy_version 4 and must be 'standard' or 'yolo'".into(),
+        );
     }
-    if document.get("workspace").is_some_and(|v| version != Some(4) || !v.is_string()) {
+    if document
+        .get("workspace")
+        .is_some_and(|v| version != Some(4) || !v.is_string())
+    {
         return Err("workspace requires policy_version 4 and an absolute path".into());
     }
-    if document.get("oauth").is_some_and(|v| version != Some(4) || !v.is_object()) {
+    if document
+        .get("oauth")
+        .is_some_and(|v| version != Some(4) || !v.is_object())
+    {
         return Err("oauth requires policy_version 4 and a settings object".into());
     }
-    if document.get("cloudflare_tunnel").is_some_and(|v| version != Some(4) || !v.is_object()) {
+    if document
+        .get("cloudflare_tunnel")
+        .is_some_and(|v| version != Some(4) || !v.is_object())
+    {
         return Err("cloudflare_tunnel requires policy_version 4 and a settings object".into());
     }
     let entries = document["clients"].as_array().ok_or("Invalid clients")?;
     for entry in entries {
         if entry.get("provider_turn_keys").is_some() {
             if version != Some(4) || entry["automatic_project_checkpoints"] != true {
-                return Err("provider_turn_keys requires schema 4 automatic project checkpoints".into());
+                return Err(
+                    "provider_turn_keys requires schema 4 automatic project checkpoints".into(),
+                );
             }
             super::provider_turn::parse_keys(entry.get("provider_turn_keys"))?;
         }
-        if entry.get("automatic_project_checkpoints").is_some_and(|v| version != Some(4) || !v.is_boolean()) {
-            return Err("automatic_project_checkpoints requires policy_version 4 and a boolean".into());
+        if entry
+            .get("automatic_project_checkpoints")
+            .is_some_and(|v| version != Some(4) || !v.is_boolean())
+        {
+            return Err(
+                "automatic_project_checkpoints requires policy_version 4 and a boolean".into(),
+            );
         }
         for (key, min, max) in [
             ("job_cpu_percent_limit", 10, 1600),
@@ -801,8 +882,10 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
 
 struct StrictJson(Value);
 
-pub(crate) fn parse_unique_json(bytes:&[u8])->Result<Value,String>{
-    serde_json::from_slice::<StrictJson>(bytes).map(|v|v.0).map_err(|_|"Invalid or ambiguous JSON".into())
+pub(crate) fn parse_unique_json(bytes: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice::<StrictJson>(bytes)
+        .map(|v| v.0)
+        .map_err(|_| "Invalid or ambiguous JSON".into())
 }
 
 impl<'de> Deserialize<'de> for StrictJson {

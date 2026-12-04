@@ -53,6 +53,10 @@ use resources::Scopes;
 use store::Store;
 
 const SHORT_TIMEOUT: u64 = 2;
+pub(crate) const OAUTH_WAIT_MAX: u64 = 2;
+pub(crate) const TASK_TIMEOUT_DEFAULT: u64 = 120;
+pub(crate) const TASK_OUTPUT_DEFAULT: u64 = config::MAX_OUTPUT as u64;
+pub(crate) const TASK_MEMORY_DEFAULT: u64 = config::default_memory();
 
 // Reserved only inside the separate onboarded OAuth job store. The suffix
 // is a domain-separated digest, not an access token or code verifier.

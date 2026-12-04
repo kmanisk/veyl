@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub(super) use mcp_gateway::core::lifecycle::ActivityStatus as Status;
 use mcp_gateway::core::lifecycle::ActivityRecord as Record;
+pub(super) use mcp_gateway::core::lifecycle::ActivityStatus as Status;
 use serde_json::{Value, json};
 
 use crate::tools::registry::Tool;
@@ -20,7 +20,10 @@ pub(super) struct Outcome {
 
 impl Outcome {
     pub(super) fn plain(status: Status) -> Self {
-        Self { status, reason: None }
+        Self {
+            status,
+            reason: None,
+        }
     }
 
     pub(super) fn upstream_error(reason: &'static str) -> Self {
@@ -29,13 +32,15 @@ impl Outcome {
             "Upstream call cancelled" => Status::Canceled,
             _ => Status::Failure,
         };
-        Self { status, reason: Some(reason) }
+        Self {
+            status,
+            reason: Some(reason),
+        }
     }
 }
 
 const RECENT_CALLS: usize = 128;
 const RECENT_ADMISSIONS: usize = 32;
-
 
 struct Active {
     record: Record,
@@ -61,7 +66,12 @@ impl Records {
 pub(super) struct Activity(Mutex<Records>);
 
 impl Activity {
-    pub(super) fn start(self: &Arc<Self>, client: &str, payload: &Value, upstream: Option<String>) -> Option<Call> {
+    pub(super) fn start(
+        self: &Arc<Self>,
+        client: &str,
+        payload: &Value,
+        upstream: Option<String>,
+    ) -> Option<Call> {
         if payload["method"] != "tools/call" || payload.get("id").is_none() {
             return None;
         }
@@ -75,13 +85,20 @@ impl Activity {
         let tool = payload["params"]["name"].as_str().and_then(Tool::parse);
         // Copy only server-owned labels. A path, profile, section, upstream
         // name or even an unknown tool name can itself contain a credential.
-        let target_summary = if upstream.is_some() { "Upstream MCP access" } else { summary(tool) };
+        let target_summary = if upstream.is_some() {
+            "Upstream MCP access"
+        } else {
+            summary(tool)
+        };
         let record = Record {
             kind: "mcp_call",
             call_id: Some(id.clone()),
             time: super::unix_seconds(),
             client: Some(client.to_owned()),
-            tool: upstream.map_or_else(|| Cow::Borrowed(tool.map_or("tools/call", Tool::name)), Cow::Owned),
+            tool: upstream.map_or_else(
+                || Cow::Borrowed(tool.map_or("tools/call", Tool::name)),
+                Cow::Owned,
+            ),
             status: Status::Running,
             reason: None,
             duration_ms: None,
@@ -149,21 +166,33 @@ impl Activity {
         let records = self.0.lock().ok()?;
         // Serialize directly from borrowed completed records. Only active
         // records need a fresh elapsed-time value.
-        let mut events: Vec<_> = records.recent.iter().map(|(seq, record)| (*seq, record, None)).collect();
+        let mut events: Vec<_> = records
+            .recent
+            .iter()
+            .map(|(seq, record)| (*seq, record, None))
+            .collect();
         events.extend(records.active.iter().map(|(&sequence, active)| {
             (sequence, &active.record, Some(duration_ms(active.started)))
         }));
         if include_funnel {
-            events.extend(records.admissions.iter().map(|(seq, record)| (*seq, record, None)));
+            events.extend(
+                records
+                    .admissions
+                    .iter()
+                    .map(|(seq, record)| (*seq, record, None)),
+            );
         }
         events.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-        let events: Vec<_> = events.into_iter().map(|(_, record, elapsed)| {
-            let mut value = json!(record);
-            if let Some(ms) = elapsed {
-                value["duration_ms"] = json!(ms);
-            }
-            value
-        }).collect();
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|(_, record, elapsed)| {
+                let mut value = json!(record);
+                if let Some(ms) = elapsed {
+                    value["duration_ms"] = json!(ms);
+                }
+                value
+            })
+            .collect();
         let mut snapshot = json!({"active_calls": records.active.len()});
         snapshot["events"] = Value::Array(events);
         Some(snapshot)
@@ -294,7 +323,9 @@ mod tests {
         let tracker = Arc::new(Activity::default());
         let first = tracker.start("client", &payload("job_logs"), None).unwrap();
         let identical = tracker.start("client", &payload("job_logs"), None).unwrap();
-        let cancel = tracker.start("client", &payload("job_cancel"), None).unwrap();
+        let cancel = tracker
+            .start("client", &payload("job_cancel"), None)
+            .unwrap();
         assert_eq!(tracker.active_count(), 3);
         assert_ne!(first.id, identical.id);
         assert_ne!(first.id, cancel.id);
@@ -322,9 +353,17 @@ mod tests {
     fn history_and_live_slots_are_independently_bounded() {
         let tracker = Arc::new(Activity::default());
         let active: Vec<_> = (0..super::super::MAX_CONNECTIONS)
-            .map(|_| tracker.start("client", &payload("read_file"), None).unwrap())
+            .map(|_| {
+                tracker
+                    .start("client", &payload("read_file"), None)
+                    .unwrap()
+            })
             .collect();
-        assert!(tracker.start("client", &payload("read_file"), None).is_none());
+        assert!(
+            tracker
+                .start("client", &payload("read_file"), None)
+                .is_none()
+        );
         drop(active);
         for _ in 0..(RECENT_CALLS + RECENT_ADMISSIONS) {
             tracker

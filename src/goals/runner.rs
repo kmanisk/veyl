@@ -11,6 +11,13 @@ use super::*;
 use crate::http::operator::{PolicyFile, verify_approvals};
 use crate::jobs::{JobPolicy, Jobs};
 
+#[path = "schedule.rs"]
+mod schedule;
+
+pub(super) fn schedule_cli(args: &[OsString]) -> Result<(), String> {
+    schedule::cli(args)
+}
+
 const USAGE: &str = "Usage: veyl goal run|retry ID --runner ABSOLUTE_PATH --confirm-runner [--iterations N] [--seconds N] [--retries N] [--config PATH]";
 const MAX_ITERATIONS: u32 = 16;
 const MAX_SECONDS: u64 = 86_400;
@@ -165,6 +172,13 @@ impl Execution {
         }
     }
 
+    pub(super) fn recurrence_may_continue(&self) -> bool {
+        self.active.is_none()
+            && self.history.last().is_some_and(|last| {
+                matches!(last.outcome.as_str(), "progress" | "completed")
+            })
+    }
+
     pub(super) fn stop_reason(&self) -> Option<&str> {
         self.stop_reason.as_deref()
     }
@@ -227,6 +241,16 @@ struct Options {
     iterations: u32,
     seconds: u64,
     retries: u32,
+    expected_grant: Option<String>,
+}
+
+impl Options {
+    fn check_grant(&self, client: &crate::http::admission::Client) -> Result<(), String> {
+        if self.expected_grant.as_ref().is_some_and(|revision| client.yolo_revision.as_ref() != Some(revision)) {
+            return Err("Scheduled runner authorization changed".into());
+        }
+        Ok(())
+    }
 }
 
 struct Controller<'a> {
@@ -300,6 +324,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         iterations: iterations.unwrap_or(8),
         seconds: seconds.unwrap_or(900),
         retries: retries.unwrap_or(2),
+        expected_grant: None,
     };
     let config = resolve_config(config)?;
     let controller = Controller::open(&config, id)?;
@@ -474,7 +499,7 @@ impl<'a> Controller<'a> {
         }
         if !initial.execution.is_active() && (retry || initial.execution.budget.is_none()) {
             let (_policy, settings) = self.authority()?;
-            eligible_client(&initial, &settings)?;
+            options.check_grant(eligible_client(&initial, &settings)?)?;
             self.change(if retry { "retry" } else { "run" }, |goal| {
                 if matches!(goal.state, State::Completed | State::Cancelled)
                     || !goal.blockers.is_empty()
@@ -526,9 +551,18 @@ impl<'a> Controller<'a> {
                 self.stop("Execution budget reached")?;
                 continue;
             }
-            let context = context(&goal)?;
+            let context = match context(&goal) {
+                Ok(context) => context,
+                Err(reason) => {
+                    // No iteration intent has been published or job admitted yet.
+                    // Keep the full stored context; never silently truncate it.
+                    self.stop(&reason)?;
+                    continue;
+                }
+            };
             let (policy, settings) = self.authority()?;
             let client = eligible_client(&goal, &settings)?;
+            options.check_grant(client)?;
             if identify(&options.runner)?.1 != options.digest {
                 return Err("Runner changed before launch".into());
             }
@@ -1211,11 +1245,14 @@ fn context(goal: &Goal) -> Result<String, String> {
         "iteration": goal.execution.count() + 1, "acceptance_criteria": goal.acceptance_criteria,
         "roadmap": goal.roadmap, "active_task": goal.active_task, "progress": goal.progress,
         "checkpoint": goal.checkpoints.last(), "recent_iteration": goal.execution.history.last(),
+        "decisions": goal.decisions, "findings": goal.findings,
+        "blockers": goal.blockers, "evidence": goal.evidence,
+        "require_review": goal.require_review,
     })
     .to_string();
     if text.len() > 8_000 {
         return Err(
-            "The runner handoff exceeds 8 KB. Condense the roadmap or latest checkpoint".into(),
+            "The runner handoff exceeds 8 KB. Condense goal context before an explicit retry".into(),
         );
     }
     Ok(text)

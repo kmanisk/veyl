@@ -34,6 +34,15 @@ impl Store {
         Self::open_named(path, "oauth-state.json", 4 * 1024 * 1024, false)
     }
     pub fn open_goals(config: &Path) -> Result<Self, String> {
+        Self::open_goal_records(config, "goals.json", 2 * 1024 * 1024)
+    }
+
+    pub fn open_goal_schedules(config: &Path) -> Result<Self, String> {
+        Self::open_goal_records(config, "schedules.json", 256 * 1024)
+    }
+
+    fn open_goal_records(config: &Path, name: &'static str, limit: usize) -> Result<Self, String> {
+        let registry_name = name;
         let parent = config.parent().ok_or("Goal state parent unavailable")?;
         let directory = crate::security::linux_fs::open_operator_dir(parent)
             .map_err(|_| "Goal state parent unavailable")?;
@@ -45,7 +54,7 @@ impl Store {
             Err(rustix::io::Errno::EXIST) => (),
             Err(_) => return Err("Cannot create goal state directory".into()),
         }
-        Self::open_named(&parent.join(name), "goals.json", 2 * 1024 * 1024, true)
+        Self::open_named(&parent.join(name), registry_name, limit, true)
     }
 
     pub fn goal_run_guard(&self, id: &str) -> Result<OwnedFd, String> {

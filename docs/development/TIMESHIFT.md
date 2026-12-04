@@ -1,4 +1,4 @@
-# TimeShift — 0.4.0-beta
+# TimeShift
 
 Scope: native text mutation history. This is native text mutation history, not a filesystem snapshot or general-purpose backup system. Nightshift is out of scope.
 
@@ -10,16 +10,18 @@ The optional `oauth.yolo_timeshift_retention_count` (1–256) enables scoped nat
 
 TimeShift is opt-in per managed client. Grant `rewind` and `read_file` for capture and history. Grant `rewind_restore` and `write_file` for restore; grant `rewind_clear` and `write_file` for clearing retained history. The three rewind grants are excluded from the YOLO preset and dashboard bulk selection. Existing clients remain opted out until explicitly granted. FULL mode does not expose TimeShift. Current file scope, mode, protected paths, permissions and audit availability are checked by the normal gateway admission path.
 
-- `rewind {"path":"src/example.rs","action":"list"}` lists the owner's retained checkpoints for a path; `status` returns the same metadata and total retained count/limit.
+- `rewind {"path":"src/example.rs","action":"list"}` lists active and archived checkpoints for one path. `status` returns the same metadata and retention totals.
+- `rewind {"path":"src/example.rs","action":"inventory"}` lists the owner's active checkpoints and their paths in the approved workspace. Use it to locate a checkpoint when the active retention limit is reached.
 - `rewind {"path":"src/example.rs","action":"preview","checkpoint":"<id>"}` returns the original/current text, a changed-line region and a current checkpoint guard if restore is possible.
 - `rewind_restore {"path":"src/example.rs","checkpoint":"<id>","current_checkpoint":"<guard>","confirm":true}` restores a retained pre-edit version. Use the guard from preview. The guard defaults to the requested checkpoint for immediate undo.
-- `rewind_clear {"path":"src/example.rs","checkpoint":"<id>","confirm":true}` clears one retained checkpoint, not the source file.
+- `rewind_clear {"path":"src/example.rs","checkpoint":"<id>","archive":true,"confirm":true}` frees an active slot by archiving a finalized checkpoint. Use the exact ID and path returned by inventory. The archived record remains available for preview and guarded restore.
+- `rewind_clear {"path":"src/example.rs","checkpoint":"<id>","confirm":true}` permanently clears the selected active or archived checkpoint. The source file is unaffected.
 
-The local dashboard's client grant section has a per-client retention setting (default 64, 1–256). Changing the setting does not delete existing history. At capacity, covered mutations and restore fail closed until the owner clears a checkpoint or the operator raises the limit.
+The local dashboard's client grant section sets the active retention limit (default 64, 1–256). Changing the setting preserves history. At capacity, covered mutations and restores pause until the owner archives or explicitly clears a checkpoint, or the operator raises the active limit. The separate archive allows up to 256 records of up to 512 KiB each per owner. At its limit, explicitly review earlier history before deleting an archived record. An interrupted mutation must be resolved before its checkpoint can be archived.
 
 ## Persistence and security
 
-Capture occurs within the native audited write path before publication. Records are HMAC-SHA256 authenticated with a private per-config/per-owner key. The store uses descriptor-relative, no-symlink/no-mount-crossing access, private directories/files, an exclusive advisory lock, bounded records and atomic publication. Snapshot content is stored as plaintext under the gateway's private state directory; the audit ledger receives metadata rather than file contents. Do not treat this as encryption or protection against the local account/root. Protect backups of the private state. Restart retains history; loss of an existing signing key fails closed. Interrupted private staging files are cleaned under the store lock.
+Capture occurs within the native audited write path before publication. Records are HMAC-SHA256 authenticated with a private per-config/per-owner key. The store uses descriptor-relative, no-symlink/no-mount-crossing access, private directories/files, an exclusive advisory lock, bounded records and atomic publication. Snapshot content is stored as plaintext under the gateway's private state directory. The audit ledger receives metadata. Protect backups of the private state and retain the archived records and signing key together. Restart retains history. Loss of an existing signing key fails closed. The store cleans interrupted private staging files under its lock.
 
 Restore checks the current file against a signed post-write checkpoint (path, parent and inode identity, birth time, ownership, link count, mode/group where recorded, and content hash). Rewind uses the existing audited descriptor-pinned publication path and captures the version being replaced for redo. Stale guards, changed current contents, path escape, symlink/hardlink targets, foreign client records and tampering are rejected. Advisory locks and pre-publication identity checks do not eliminate the final race with a noncooperating external writer. Quiesce external writers before restoring.
 
@@ -29,11 +31,13 @@ Automatic capture covers native UTF-8 `write_file`, `apply_patch`, `edit_file` a
 
 ## Candidate verification
 
-From the isolated source directory, with the adjacent optimized bundle:
+From the isolated source directory, with the adjacent 1.0.0 qualification artifacts:
 
 ```sh
-(cd ../release-tui-bin && sha256sum -c SHA256SUMS)
-MCP_GATEWAY_BIN="$PWD/../release-tui-bin/mcp-gateway" python3 -B tests/timeshift.py -v
+(cd ../qualification/final-release && sha256sum -c SHA256SUMS)
+MCP_GATEWAY_BIN="$PWD/../qualification/final-release/veyl" python3 -B tests/timeshift.py -v
+python3 -B tests/live_100_oauth.py ../qualification/final-release/veyl
+VEYL_TIMESHIFT_CRASH=1 python3 -B tests/live_100_oauth.py ../qualification/final-hooks/veyl
 ```
 
 No production upgrade, connector refresh, grant activation, commit or publication before exact-candidate operator approval.

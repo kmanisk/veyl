@@ -15,6 +15,8 @@ mod batch_dirs;
 mod binary;
 #[path = "project_checkpoint_dirs.rs"]
 mod dirs;
+#[path = "project_checkpoint_reconstruct.rs"]
+mod reconstruct;
 #[path = "project_checkpoint_tree.rs"]
 mod tree;
 use MutationError::{Rejected, Uncertain};
@@ -634,44 +636,95 @@ fn summary(record: &Project) -> Value {
 // lock as the eventual mutation. The request ID is derived from VerifiedTurn,
 // never a caller-supplied string. Existing durable records are revalidated.
 pub(in crate::tools) fn capture_verified(
-    config: &Path, root: &MutationRoot, owner: &str, at: u64, request: &str,
-    path: Option<(&str, bool)>, allowed: &dyn Fn(&str) -> bool,
+    config: &Path,
+    root: &MutationRoot,
+    owner: &str,
+    at: u64,
+    request: &str,
+    path: Option<(&str, bool)>,
+    allowed: &dyn Fn(&str) -> bool,
 ) -> Result<(), MutationError> {
-    if !request.starts_with("auto:") || request.len() != 69 { return Err(INVALID); }
+    if !request.starts_with("auto:") || request.len() != 69 {
+        return Err(INVALID);
+    }
     if let Some((path, directory)) = path {
         check_path(path, allowed)?;
         // Changing ignore rules mid-turn could hide a path from the baseline.
-        if path.split('/').any(|part| part == ".gitignore") { return Err(INVALID); }
-        let checked = if directory { format!("{path}/") } else { path.to_owned() };
-        let result = tree::git(root, vec!["check-ignore".into(),"-q".into(),"--".into(),checked],
-            Instant::now() + Duration::from_secs(10))?;
+        if path.split('/').any(|part| part == ".gitignore") {
+            return Err(INVALID);
+        }
+        let checked = if directory {
+            format!("{path}/")
+        } else {
+            path.to_owned()
+        };
+        let result = tree::git(
+            root,
+            vec!["check-ignore".into(), "-q".into(), "--".into(), checked],
+            Instant::now() + Duration::from_secs(10),
+        )?;
         if result["exit_code"].as_i64() != Some(1) {
-            return Err(Rejected("Provider mutation path is ignored or inventory unavailable"));
+            return Err(Rejected(
+                "Provider mutation path is ignored or inventory unavailable",
+            ));
         }
     }
     let store = Store::open_kind(config, owner, LIMIT, true)?;
     let mut scratch = [0u8; MAX_TEXT_BYTES];
-    tree::capture(&store,root,owner,at,request,None,allowed,&mut scratch)?;
+    tree::capture(
+        &store,
+        root,
+        owner,
+        at,
+        request,
+        None,
+        allowed,
+        &mut scratch,
+    )?;
     #[cfg(feature = "test-hooks")]
     crash_auto_at("after_capture");
     Ok(())
 }
 
 /// Verify every patch path before the single whole-project capture.
-pub(in crate::tools) fn validate_patch_path(root:&MutationRoot,path:&str,allowed:&dyn Fn(&str)->bool)->Result<(),MutationError>{
-    check_path(path,allowed)?;
-    if path.split('/').any(|part|part==".gitignore"){return Err(INVALID);}
-    let result=tree::git(root,vec!["check-ignore".into(),"-q".into(),"--".into(),path.to_owned()],
-        Instant::now()+Duration::from_secs(10))?;
-    if result["exit_code"].as_i64()!=Some(1){return Err(Rejected("Provider mutation path is ignored or inventory unavailable"));}
+pub(in crate::tools) fn validate_patch_path(
+    root: &MutationRoot,
+    path: &str,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<(), MutationError> {
+    check_path(path, allowed)?;
+    if path.split('/').any(|part| part == ".gitignore") {
+        return Err(INVALID);
+    }
+    let result = tree::git(
+        root,
+        vec![
+            "check-ignore".into(),
+            "-q".into(),
+            "--".into(),
+            path.to_owned(),
+        ],
+        Instant::now() + Duration::from_secs(10),
+    )?;
+    if result["exit_code"].as_i64() != Some(1) {
+        return Err(Rejected(
+            "Provider mutation path is ignored or inventory unavailable",
+        ));
+    }
     Ok(())
 }
 
-pub(in crate::tools) fn reject_active_clear(config: &Path, owner: &str, id: &str, request: &str) -> Result<(), MutationError> {
+pub(in crate::tools) fn reject_active_clear(
+    config: &Path,
+    owner: &str,
+    id: &str,
+    request: &str,
+) -> Result<(), MutationError> {
     let store = Store::open_kind(config, owner, LIMIT, true)?;
     let mut scratch = [0u8; MAX_TEXT_BYTES];
     if store.ids().map_err(denied)?.iter().any(|saved| saved == id)
-        && store.load_project(id, &mut scratch)?.record.request_id == request {
+        && store.load_project(id, &mut scratch)?.record.request_id == request
+    {
         return Err(Rejected("Cannot clear the active provider-turn checkpoint"));
     }
     Ok(())
@@ -680,7 +733,8 @@ pub(in crate::tools) fn reject_active_clear(config: &Path, owner: &str, id: &str
 #[cfg(feature = "test-hooks")]
 fn crash_auto_at(point: &str) {
     if std::env::var("VEYL_TEST_AUTO_CAPTURE_CRASH").as_deref() == Ok(point) {
-        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     }
 }
 
@@ -1096,6 +1150,20 @@ fn call_inner(
             {
                 return Ok(result);
             }
+            if let Some(result) = reconstruct::resume_clear(
+                &store,
+                root,
+                field("checkpoint")?,
+                allowed,
+                &mut scratch,
+            )? {
+                return Ok(result);
+            }
+            if let Some(result) =
+                reconstruct::clear(&store, root, field("checkpoint")?, allowed, &mut scratch)?
+            {
+                return Ok(result);
+            }
             let loaded = store.load_project(field("checkpoint")?, &mut scratch)?;
             let record = &loaded.record;
             if !scoped(record, root, &identity, allowed) {
@@ -1104,6 +1172,7 @@ fn call_inner(
             if batch::is_undo(record) {
                 return batch::clear(&store, root, record, allowed, &mut scratch);
             }
+            reconstruct::reject_active_source_clear(&store, &record.id)?;
             if deletion_backup(record) {
                 let saved = record.files.first().ok_or(INVALID)?;
                 let target = root.target(&saved.path)?;

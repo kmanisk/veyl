@@ -99,7 +99,26 @@ ChatGPT conversation are required to close Phase 5.
 
 ## Qualification record
 
-**Phase 5 PARTIAL — OPEN.**
+**Phase 5 COMPLETE — LOCKED (2026-12-03; owner accepted).**
+
+The preceding stale-catalog observation is retained as historical evidence.
+After the owner refreshed the original ChatGPT plugin, the live tool
+catalog advertised `read_file(format="json")` and both `edit_file` forms.
+Independent live calls returned the exact 29-byte UTF-8 fixture, including
+CRLF, tabs, Unicode, trailing spaces and final newlines. A separate guarded
+single edit and ordered batch edit passed, with the final 25-byte fixture
+verified independently on disk. Both installed executable hashes and the
+running executable matched the release; audit verification passed, the
+service remained active without unexpected restarts, and BridgeDev remained
+active. No re-pairing, policy change, rebuild or service restart was needed.
+
+The new closure receipt is sealed separately at
+`~/.local/share/veyl-development/artifacts/debc3e397c2e73bc9f26cbf6dcaa22951e686a1d/0becdff837fd6bd551c90de6b3f072621054b63420c398351ec2ce8a3ec80426/`.
+The previous 31 manifest entries verified unchanged. This closure does not
+alter any published binary, tag, acceptance pin or historical failure.
+The intermittent 0.9.4 timeout and the soft older-baseline RSS target are
+retained limitations, not claimed fixed. Full BridgeDev/CoS parity and
+alternate-platform certification are separate scopes. Phase 6 not started.
 
 The sealed evidence is at `~/.local/share/veyl-development/artifacts/debc3e397c2e73bc9f26cbf6dcaa22951e686a1d/e2b9040cb00db5d1c97b0d195884e25cff75da722c2652df9ac239e1acce670e/`.
 The directory name is the SHA-256 of its `SHA256SUMS` file.

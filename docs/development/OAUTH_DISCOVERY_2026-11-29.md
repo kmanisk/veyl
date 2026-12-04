@@ -76,7 +76,7 @@ See [OpenAI's authentication guide](https://developers.openai.com/plugins/build/
 
 ## Mandatory live gate
 
-Keep the issuer at `https://onyx.tail646579.ts.net:10000`. After the
+Keep the issuer at `https://example-tailnet.ts.net:10000`. After the
 operator approves the exact bundle, enable the temporary diagnostic for
 one service start. Validate the trace with an anonymous public 401 and
 both public metadata requests. Retry the ChatGPT OAuth setup using

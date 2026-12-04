@@ -35,11 +35,24 @@ pub(super) struct Inventory {
     paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     opaque: Vec<String>,
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    file_coverage: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    metadata: Vec<DirectoryEvidence>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DirectoryEvidence {
+    path: String,
+    state: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_count: Option<usize>,
 }
 #[derive(PartialEq, Eq)]
 pub(super) struct Scan {
     paths: Vec<String>,
     opaque: Vec<String>,
+    metadata: Vec<DirectoryEvidence>,
 }
 impl Inventory {
     pub(super) fn capture(scan: Scan) -> Result<Self, MutationError> {
@@ -53,10 +66,17 @@ impl Inventory {
             )?,
             paths: scan.paths,
             opaque: scan.opaque,
+            file_coverage: true,
+            metadata: scan.metadata,
         })
     }
     pub(super) fn valid(&self) -> bool {
-        self.paths.len() + self.opaque.len() <= TREE_FILES
+        (self.metadata.is_empty() || self.metadata.iter().map(|m| &m.path).eq(self.paths.iter()))
+            && self
+                .metadata
+                .iter()
+                .all(|m| m.child_count.is_none_or(|n| n <= MAX_ENTRIES))
+            && self.paths.len() + self.opaque.len() <= TREE_FILES
             && self.cutoff[0] >= 0
             && (0..1_000_000_000).contains(&self.cutoff[1])
             && self.paths.iter().all(|p| path_valid(p))
@@ -70,6 +90,330 @@ impl Inventory {
     pub(super) fn scoped(&self, allowed: &dyn Fn(&str) -> bool) -> bool {
         self.paths.iter().chain(&self.opaque).all(|p| allowed(p))
     }
+
+    // Opaque roots were not traversed at capture. Neither an absent entry
+    // nor a later ignore-rule change establishes absence within them.
+    pub(super) fn is_opaque(&self, path: &str) -> bool {
+        self.opaque
+            .iter()
+            .any(|root| Path::new(path).starts_with(root))
+    }
+
+    pub(super) fn proves_absence(&self, path: &str) -> bool {
+        self.file_coverage
+            && self
+                .paths
+                .binary_search_by(|p| p.as_str().cmp(path))
+                .is_err()
+            && !self.is_opaque(path)
+    }
+}
+
+/// Observation only: old inventories have directory names, not enough
+/// metadata to recreate lost directory identities. Never follow a replaced
+/// ancestor or mistake inaccessible directories for proven absent ones.
+#[derive(Serialize)]
+pub(super) struct UnavailableDirectory<'a> {
+    pub(super) path: &'a str,
+    pub(super) state: &'static str,
+}
+
+pub(super) struct DirPlan {
+    pub(super) path: String,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) mode: u32,
+    pub(super) modified: [i64; 2],
+    pub(super) child_count: usize,
+}
+
+pub(super) struct SubtreePlan {
+    pub(super) revision: String,
+    pub(super) anchor: Identity,
+    pub(super) total_bytes: usize,
+    pub(super) dirs: Vec<DirPlan>,
+}
+
+fn evaluate_candidate(
+    root: &MutationRoot,
+    record: &Project,
+    before: &Inventory,
+    allowed: &dyn Fn(&str) -> bool,
+    target_path: &str,
+    deadline: Instant,
+) -> Result<Result<SubtreePlan, &'static str>, MutationError> {
+    if Instant::now() >= deadline {
+        return Err(CHANGED);
+    }
+    let path = Path::new(target_path);
+    if before
+        .opaque
+        .iter()
+        .any(|p| Path::new(p).starts_with(path) || path.starts_with(p))
+    {
+        return Ok(Err("opaque_content"));
+    }
+    let Some(state) = before
+        .metadata
+        .iter()
+        .find(|m| m.path == target_path)
+        .and_then(|m| m.state.as_ref())
+    else {
+        return Ok(Err("unsupported_directory_metadata"));
+    };
+    let dirs = before
+        .metadata
+        .iter()
+        .filter(|m| Path::new(&m.path).starts_with(path));
+    let dir_count = dirs.clone().count();
+    if dirs.clone().any(|m| m.state.is_none()) {
+        return Ok(Err("unsupported_directory_metadata"));
+    }
+    let anchor_matches = root
+        .snapshot_target(target_path)
+        .and_then(|target| {
+            let matching = Identity::dir(&target.directory)? == state.parent
+                && absent(&target.directory, target.name)?;
+            target.check_directory()?;
+            Ok(matching)
+        })
+        .unwrap_or(false);
+    if !anchor_matches {
+        return Ok(Err("anchor_changed"));
+    }
+    let files = record
+        .files
+        .iter()
+        .filter(|f| f.file.is_some() && Path::new(&f.path).starts_with(path));
+    let file_count = files.clone().count();
+    if dir_count + file_count > TREE_FILES {
+        return Ok(Err("subtree_limit"));
+    }
+    let scoped = |p: &str| allowed(p) && p.match_indices('/').all(|(i, _)| allowed(&p[..i]));
+    if dirs.clone().any(|d| !scoped(&d.path)) || files.clone().any(|f| !scoped(&f.path)) {
+        return Ok(Err("scope_changed"));
+    }
+    let mut children = std::collections::BTreeMap::<&str, (&State, usize, usize)>::new();
+    let mut complete = true;
+    for dir in dirs.clone() {
+        let (Some(s), Some(count)) = (&dir.state, dir.child_count) else {
+            complete = false;
+            break;
+        };
+        if children.insert(&dir.path, (s, count, 0)).is_some() {
+            complete = false;
+            break;
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bytes = 0usize;
+    if complete {
+        for dir in dirs.clone().filter(|d| d.path != target_path) {
+            let Some(s) = &dir.state else {
+                complete = false;
+                break;
+            };
+            let Some(parent) = Path::new(&dir.path)
+                .parent()
+                .and_then(Path::to_str)
+                .and_then(|p| children.get_mut(p))
+            else {
+                complete = false;
+                break;
+            };
+            if s.parent != parent.0.identity {
+                complete = false;
+                break;
+            }
+            parent.2 += 1;
+        }
+        for file in files.clone() {
+            let Some(s) = &file.file else {
+                complete = false;
+                break;
+            };
+            let Some(parent) = Path::new(&file.path)
+                .parent()
+                .and_then(Path::to_str)
+                .and_then(|p| children.get_mut(p))
+            else {
+                complete = false;
+                break;
+            };
+            if file.parent != parent.0.identity
+                || !seen.insert(file.path.as_str())
+                || before.paths.binary_search(&file.path).is_ok()
+            {
+                complete = false;
+                break;
+            }
+            parent.2 += 1;
+            bytes = bytes
+                .checked_add(super::storage::Range::decode(&s.content)?.size)
+                .ok_or(INVALID)?;
+        }
+    }
+    if !complete
+        || children
+            .values()
+            .any(|(_, expected, actual)| expected != actual)
+    {
+        return Ok(Err("incomplete_directory_coverage"));
+    }
+    if bytes > super::BINARY_BYTES || Instant::now() >= deadline {
+        return Err(CHANGED);
+    }
+    // Hash the authenticated immutable record, including owner, root,
+    // checkpoint ID, metadata, and all signed binary range digests.
+    // This is a plan identity only, not a mutation authorization.
+    let revision = super::fingerprint(&("veyl-subtree-plan-v1", record, target_path))?;
+    let mut planned_dirs = Vec::with_capacity(dir_count);
+    for (dir_path, (s, expected, _)) in &children {
+        planned_dirs.push(DirPlan {
+            path: (*dir_path).to_owned(),
+            uid: s.uid,
+            gid: s.gid,
+            mode: s.mode & 0o777,
+            modified: s.modified,
+            child_count: *expected,
+        });
+    }
+    planned_dirs.sort_unstable_by(|a, b| {
+        depth(&a.path)
+            .cmp(&depth(&b.path))
+            .then(a.path.cmp(&b.path))
+    });
+    Ok(Ok(SubtreePlan {
+        revision,
+        anchor: state.parent.clone(),
+        total_bytes: bytes,
+        dirs: planned_dirs,
+    }))
+}
+
+pub(super) fn unavailable<'a>(
+    root: &MutationRoot,
+    record: &'a Project,
+    deadline: Instant,
+) -> Result<Vec<UnavailableDirectory<'a>>, MutationError> {
+    let Some(before) = &record.tree_inventory else {
+        return Ok(Vec::new());
+    };
+    let mut result: Vec<UnavailableDirectory<'a>> = Vec::new();
+    // The authenticated inventory is sorted; ancestors precede descendants.
+    for path in &before.paths {
+        if Instant::now() >= deadline {
+            return Err(CHANGED);
+        }
+        let state = if let Some(parent) = result
+            .iter()
+            .find(|parent| Path::new(path).starts_with(parent.path))
+        {
+            if parent.state == "missing" {
+                "missing"
+            } else {
+                "unavailable"
+            }
+        } else if let Ok(target) = root.snapshot_target(path) {
+            let stat = fs::statat(&target.directory, target.name, AtFlags::SYMLINK_NOFOLLOW);
+            target.check_directory()?;
+            match stat {
+                Err(Errno::NOENT) => "missing",
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::Directory => {
+                    "type_conflict"
+                }
+                Ok(_) => {
+                    // Existing directory must also pass protected-identity
+                    // and no-symlink/mount traversal checks.
+                    let probe = format!("{path}/.mcp-proof");
+                    if root.snapshot_target(&probe).is_ok() {
+                        continue;
+                    }
+                    "unavailable"
+                }
+                Err(_) => "unavailable",
+            }
+        } else {
+            "unavailable"
+        };
+        result.push(UnavailableDirectory { path, state });
+    }
+    Ok(result)
+}
+
+/// Read-only planning, not authorization or a publication revision.
+pub(super) fn reconstruction_candidates(
+    root: &MutationRoot,
+    record: &Project,
+    allowed: &dyn Fn(&str) -> bool,
+    unavailable: &[UnavailableDirectory<'_>],
+    deadline: Instant,
+) -> Result<Vec<serde_json::Value>, MutationError> {
+    use serde_json::json;
+    let Some(before) = &record.tree_inventory else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    for entry in unavailable.iter().filter(|e| e.state == "missing") {
+        if Instant::now() >= deadline {
+            return Err(CHANGED);
+        }
+        let path = Path::new(entry.path);
+        if unavailable
+            .iter()
+            .any(|parent| parent.path != entry.path && path.starts_with(parent.path))
+        {
+            continue;
+        }
+        match evaluate_candidate(root, record, before, allowed, entry.path, deadline)? {
+            Ok(plan) => {
+                let root_dir = plan.dirs.first().ok_or(INVALID)?;
+                let file_count = record
+                    .files
+                    .iter()
+                    .filter(|f| f.file.is_some() && Path::new(&f.path).starts_with(path))
+                    .count();
+                result.push(json!({"path":entry.path,"state":"ready_for_planning",
+                    "directories":plan.dirs.len(),"files":file_count,"mode":root_dir.mode,
+                    "uid":root_dir.uid,"gid":root_dir.gid,"total_bytes":plan.total_bytes,"plan_revision":plan.revision}));
+            }
+            Err(reason) => {
+                result.push(json!({"path":entry.path,"state":"blocked","reason":reason}))
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn validate_reconstruction_plan(
+    root: &MutationRoot,
+    record: &Project,
+    allowed: &dyn Fn(&str) -> bool,
+    path: &str,
+    expect_revision: &str,
+    deadline: Instant,
+) -> Result<SubtreePlan, MutationError> {
+    if !record.whole_project || !record.binary || super::batch::is_undo(record) {
+        return Err(CHANGED);
+    }
+    let Some(before) = &record.tree_inventory else {
+        return Err(CHANGED);
+    };
+    let unavailable = unavailable(root, record, deadline)?;
+    let target = Path::new(path);
+    let missing_top = unavailable
+        .iter()
+        .any(|e| e.path == path && e.state == "missing")
+        && !unavailable
+            .iter()
+            .any(|parent| parent.path != path && target.starts_with(parent.path));
+    if !missing_top {
+        return Err(CHANGED);
+    }
+    match evaluate_candidate(root, record, before, allowed, path, deadline)? {
+        Ok(plan) if plan.revision == expect_revision => Ok(plan),
+        _ => Err(CHANGED),
+    }
 }
 
 fn open(parent: impl AsFd, path: &OsStr) -> Result<OwnedFd, MutationError> {
@@ -80,9 +424,11 @@ pub(super) fn inventory(
     root: &MutationRoot,
     allowed: &dyn Fn(&str) -> bool,
     deadline: Instant,
+    captured: Option<&[String]>,
 ) -> Result<Scan, MutationError> {
     let mut paths = Vec::new();
     let mut opaque = Vec::new();
+    let mut metadata = Vec::new();
     let mut next = 0;
     let mut entries = 0;
     loop {
@@ -98,20 +444,43 @@ pub(super) fn inventory(
             open(root.directory(), OsStr::new(current))?
         };
         let mut children = Vec::new();
+        let mut child_count = 0usize;
         for entry in Dir::read_from(&fd).map_err(|_| CHANGED)? {
             let entry = entry.map_err(|_| CHANGED)?;
             let name = entry.file_name();
             let bytes = name.to_bytes();
-            if matches!(bytes, b"." | b".." | b".git") || bytes.starts_with(b".mcp-") {
+            if matches!(bytes, b"." | b"..") {
                 continue;
             }
             entries += 1;
+            child_count += 1;
             if entries > MAX_ENTRIES || Instant::now() >= deadline {
                 return Err(CHANGED);
             }
-            let stat = fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            if bytes == b".git" || bytes.starts_with(b".mcp-") {
                 continue;
+            }
+            let stat = fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
+            let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+            if !directory {
+                let Some(captured) = captured else {
+                    continue;
+                };
+                let name = name.to_str().map_err(|_| INVALID)?;
+                // Avoid allocating paths for ordinary captured files.
+                let known = captured
+                    .binary_search_by(|p| {
+                        if current.is_empty() {
+                            p.as_str().cmp(name)
+                        } else {
+                            p.bytes()
+                                .cmp(current.bytes().chain(*b"/").chain(name.bytes()))
+                        }
+                    })
+                    .is_ok();
+                if known {
+                    continue;
+                }
             }
             let name = name.to_str().map_err(|_| INVALID)?;
             let path = if current.is_empty() {
@@ -124,6 +493,12 @@ pub(super) fn inventory(
                 || paths.len() + opaque.len() + children.len() >= TREE_FILES
             {
                 return Err(Rejected("Directory inventory exceeds scope or limit"));
+            }
+            // Omitted non-directory entries are unknown, not absent. Record
+            // names only; never open or read their contents.
+            if !directory {
+                opaque.push(path);
+                continue;
             }
             // Record the ignored root as opaque; never enumerate its descendants.
             // If ignores change later, absence under this root is not proven.
@@ -139,7 +514,25 @@ pub(super) fn inventory(
             // Check protected directory identities, not just the path name.
             let probe = format!("{path}/.mcp-proof");
             root.snapshot_target(&probe)?;
+            if captured.is_some() {
+                // Unsupported attributes or identity evidence are retained as
+                // explicitly non-reconstructable rather than guessed.
+                let state = inspect(root, &path).ok();
+                metadata.push(DirectoryEvidence {
+                    path: path.clone(),
+                    state,
+                    child_count: None,
+                });
+            }
             children.push(path);
+        }
+        if captured.is_some() && !current.is_empty() {
+            // Metadata is inserted in the same order as the traversal queue.
+            let evidence = metadata.get_mut(next - 1).ok_or(INVALID)?;
+            if evidence.path != current {
+                return Err(CHANGED);
+            }
+            evidence.child_count = Some(child_count);
         }
         paths.extend(children);
         if next == paths.len() {
@@ -153,7 +546,12 @@ pub(super) fn inventory(
         return Err(CHANGED);
     }
     root.snapshot_target(".mcp-proof")?;
-    Ok(Scan { paths, opaque })
+    metadata.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(Scan {
+        paths,
+        opaque,
+        metadata,
+    })
 }
 
 fn ignored(root: &MutationRoot, path: &str, deadline: Instant) -> Result<bool, MutationError> {
@@ -241,7 +639,7 @@ fn inspect(root: &MutationRoot, path: &str) -> Result<State, MutationError> {
     Ok(state)
 }
 
-fn depth(path: &str) -> usize {
+pub(super) fn depth(path: &str) -> usize {
     path.bytes().filter(|&b| b == b'/').count()
 }
 
@@ -270,13 +668,8 @@ pub(super) fn compare(
         return Ok(Vec::new());
     };
     let mut result = Vec::new();
-    for path in inventory(root, allowed, deadline)?.paths {
-        if before.paths.binary_search(&path).is_ok()
-            || before
-                .opaque
-                .iter()
-                .any(|p| Path::new(&path).starts_with(p))
-        {
+    for path in inventory(root, allowed, deadline, None)?.paths {
+        if before.paths.binary_search(&path).is_ok() || before.is_opaque(&path) {
             continue;
         }
         let state = inspect(root, &path)
@@ -311,7 +704,7 @@ fn matches(fd: &OwnedFd, expected: &State, require_empty: bool) -> Result<Stat, 
     Ok(stat)
 }
 
-fn absent(parent: impl AsFd, name: &OsStr) -> Result<bool, MutationError> {
+pub(super) fn absent(parent: impl AsFd, name: &OsStr) -> Result<bool, MutationError> {
     match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => Ok(true),
         Ok(_) => Ok(false),

@@ -1,5 +1,69 @@
 # BridgeDev capability comparison
 
+**Veyl 1.0.0 Linux release review — native integration PASS (2026-12-04).**
+Production 0.9.6 remains unchanged. AGY independently qualified the 407-file
+source seal, release/hooks Rust (208/208 each), Clippy, V7 (8/8), M8 (29/29),
+allocator ceilings and 30-pair performance workloads. The exact audited
+release and hooks ELFs are 13f9c44dc7f378be08d570f5a7ba2bd675884879e9d5f96dc30ea8044647184f
+and 2d1e2d7c2bbd95a8ad57e493aca4383e704495cd981ed10c590c20c0fb483ad2.
+Four integration fixtures were corrected to distinguish release-version
+downgrade refusal from persistent-state reader refusal. Runtime source and
+dependency manifests are unchanged. ChatGPT replayed all seven affected
+suite runs against 1.0.0 and all seven against historical 0.9.6 controls:
+14/14 suites, 44 passing executions, 8 intentional hook-only skips.
+Native complete matrix replay passed 97/97 suites (593 passes, 10 intentional skips, zero failures). No deployment or publication; exact release build reconciliation and operator approval remain separate gates.
+See the release-review candidate receipt for exact evidence and environment
+limitations. Browser automation and Wayland portal/desktop control are
+deliberately deferred. Existing optional local observation remains.
+Remote MCP access to approved host-resident projects is not an external-host
+SSH project backend. Full BridgeDev retirement is a separate acceptance gate.
+
+## Historical checkpoint records (superseded)
+
+## Current checkpoint — Veyl 0.9.6 (2026-12-03)
+
+**Phase 5 COMPLETE — LOCKED.** The original refreshed ChatGPT connector,
+exact JSON read, guarded single and ordered batch edits, installed release,
+audit integrity and rollback evidence are verified. See the
+[release qualification](development/RELEASE_0.9.6_QUALIFICATION.md).
+
+The historical seven-domain comparison is a planning rubric, not a
+percentage of tool equivalence or security certification. The six core
+non-Nightshift domains have implemented and tested equivalents within
+Veyl's accepted Linux x86-64 scope. The seventh now has durable goals,
+scoped text/project checkpoints, signed continuation and bounded worker
+and review workflows; unrestricted model-provider autonomy remains partial.
+Leased privileged host-controller, complete desktop/browser control and
+alternate architecture/platform acceptance are not implied. BridgeDev
+remains active as an independent fallback. No automatic migration or
+retirement is authorized.
+
+| Comparison area | Verified scope / remaining difference |
+| --- | --- |
+| File/directory operations | Native guarded writes, patches, atomic edit batches and exact JSON reads; scoped checkpoints |
+| Shell/process supervision | Durable command jobs, pipe/PTy, cancellation and logs; separate named sessions |
+| Git | Structured authorized local operations and fixture remote/worktree workflows; distinct security/latency tradeoffs |
+| Durable execution | Signed receipts, recovery, bounded resource/timeout admission; no leased root-controller equivalent |
+| Goals and rewind | Scoped checkpoint, review, worker and continuation workflows; broader autonomy and mutation coverage incomplete |
+| System/context | Live Linux diagnostics and source-aware inspection; no privilege escalation or desktop control inferred |
+| Extensions | Real provider installation, grants, teardown, skills and marketplace; browser/desktop adapters limited to accepted contracts |
+
+Catalog: 99 native tools implemented; 81 core tools exposed by the current
+original OAuth YOLO connection. Neither count represents a parity score.
+CoS scope is measured against the pinned 2.1.57 capability inventory, not
+its complete application or UI. See [CoS matrix](development/COS_CAPABILITY_MATRIX.md)
+and [Phase 3 milestones](development/PHASE3_MILESTONES.md). Browser adapter
+reference tests and manual Sway handoff are not general browser/desktop
+control. Original generated-image export, broader provider-session binding,
+scheduled autonomous work and alternate platforms require separate gates.
+
+The dated 0.9.1-beta BridgeDev comparison remains historical evidence;
+no new matched BridgeDev speed/footprint comparison is claimed for 0.9.6.
+
+## 2026-12-04 — Phase 6 integrated candidate
+
+Guarded reconstruction/undo and crash recovery, expanded strict PNG export, durable one-shot due dispatch, local CDP tab discovery, and authenticated Sway window/output observation plus explicitly confirmed local screenshot capture have targeted passing evidence. See [Phase 6 capability matrix](development/COS_CAPABILITY_MATRIX.md) and [current status](development/STATUS.md). Local-only capture is not remote MCP/portal parity. Recurring scheduling, scoped remote browser/desktop control, provider-bound assets, explicit remote projects, real-provider continuation, and full independent qualification remain open. Production 0.9.6 unchanged; no aggregate parity percentage or promotion claimed.
+
 ## 2026-11-29 — 0.9.0-beta lifecycle and scope expansion
 
 Candidate tests verify correct unified systemd status, managed alias ownership, shared/dedicated Tailscale status, and separately authorized Maven/Gradle and NuGet metadata workspace access. The bounded Nightshift controller passes its deterministic acceptance tests; real model-provider autonomous execution and privileged root-controller parity remain open. This is not a stable release or full parity declaration.

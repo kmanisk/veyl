@@ -135,7 +135,7 @@ pub(super) fn capture(
         }
     }
     let original = inventory(root, allowed, deadline)?;
-    let original_dirs = super::batch_dirs::inventory(root, allowed, deadline)?;
+    let original_dirs = super::batch_dirs::inventory(root, allowed, deadline, Some(&original))?;
     let mut paths = original.clone();
     if let Some(path) = mutation_path {
         check_path(path, allowed)?;
@@ -161,6 +161,17 @@ pub(super) fn capture(
     }
     paths.sort_unstable();
     let checkpoint = id()?;
+    // The existing policy/store locks are already held. This updater lock
+    // is nonblocking, so a concurrent update refuses capture instead of
+    // deadlocking. Publish the durable compatible-reader floor before any
+    // record using the new signed coverage schema can become visible.
+    let floor = crate::update_cli::PersistentStateFence::lock()
+        .map_err(|_| Rejected("Checkpoint format update fence unavailable"))?;
+    floor
+        .publish_checkpoint_plan()
+        .map_err(|_| Rejected("Checkpoint format floor unavailable"))?;
+    // Release the heap PathBuf before publish_v3_deadline while holding the flock FD.
+    let _floor_lock = floor.into_lock();
     store.publish_v3_deadline(&checkpoint, Some(deadline), |output| {
         let mut files: Vec<Entry<'static>> = Vec::with_capacity(paths.len());
         let mut offset = MAGIC.len() as u64;
@@ -175,7 +186,9 @@ pub(super) fn capture(
                 scratch,
             )?);
             #[cfg(feature = "test-hooks")]
-            if request.starts_with("auto:") { super::crash_auto_at("mid_capture"); }
+            if request.starts_with("auto:") {
+                super::crash_auto_at("mid_capture");
+            }
         }
         // Detect changing inventory before revalidating every captured inode.
         if inventory(root, allowed, deadline)? != original {
@@ -186,7 +199,8 @@ pub(super) fn capture(
             verify_target(&root.snapshot_target(&saved.path)?, saved, scratch)?;
         }
         check_budget(deadline)?;
-        if super::batch_dirs::inventory(root, allowed, deadline)? != original_dirs {
+        if super::batch_dirs::inventory(root, allowed, deadline, Some(&original))? != original_dirs
+        {
             return Err(CHANGED);
         }
         let tree_inventory = super::batch_dirs::Inventory::capture(original_dirs)?;

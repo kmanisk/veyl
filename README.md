@@ -2,7 +2,7 @@
 
 **Your machine. Your tools. Your rules.**
 
-Veyl is a lightweight, local-first MCP gateway for Linux. Connect AI assistants to your development environment through a single Rust executable, and manage what they can read, change and execute from your own machine.
+Veyl 1.0 is a lightweight, local-first MCP gateway and agent control plane for Linux. Connect ChatGPT, Codex and compatible MCP clients to your development environment through one Rust executable. Keep workspace access, persistent permissions, supervised jobs, recoverable edits and monitoring under your own control.
 
 [Download Veyl](https://github.com/kmanisk/veyl/releases/latest) · [Install from crates.io](https://crates.io/crates/veyl) · [Documentation](https://github.com/kmanisk/veyl/tree/main/docs)
 
@@ -13,7 +13,8 @@ Veyl is a lightweight, local-first MCP gateway for Linux. Connect AI assistants 
 - **Run long-lived work.** Supervise durable jobs, interactive terminal sessions and development goals across MCP sessions.
 - **Expand your toolkit.** Register upstream MCP servers, install reviewed marketplace providers and choose the capabilities each client can access.
 - **Stay in control.** Inspect activity, job output, permissions and resource usage from a web dashboard or native terminal monitor.
-- **Recover safely.** Keep project checkpoints, inspect proposed restoration, and use guarded recovery and transactional application updates.
+- **Recover safely.** Use TimeShift snapshots and project checkpoints, inspect proposed restoration, archive older snapshots, and use guarded recovery and transactional application updates.
+- **Coordinate durable work.** Resume goals, dispatch approved workers and scheduled work, and use explicitly authorized provider adapters.
 
 Veyl runs on your machine. No hosted relay is required for local operation, and the dashboard and terminal monitor are built into the same executable.
 
@@ -76,6 +77,21 @@ Add the printed MCP URL to your client's custom MCP connection settings. When th
 
 See the [ChatGPT setup guide](https://github.com/kmanisk/veyl/blob/main/docs/CHATGPT.md) for prerequisites and issuer configuration, and the [Tailscale guide](https://github.com/kmanisk/veyl/blob/main/docs/TAILSCALE.md) for private access. Remote availability depends on your client, network and HTTPS configuration.
 
+## Change the default workspace
+
+Choose an existing absolute directory in the local dashboard or terminal:
+
+```sh
+veyl workspace show
+veyl workspace set /absolute/path/to/projects
+# After reviewing the staged change and finishing active work:
+systemctl --user restart veyl.service
+```
+
+For foreground operation, stop and start Veyl instead. Use `veyl workspace cancel` before restarting to discard the request. Applying the change invalidates old OAuth credentials; reauthorize the existing client. Earlier TimeShift snapshots remain private to their original grant family and are not transferred. Preview and save needed snapshots before changing the workspace.
+
+With the TimeShift grant, call `rewind` with `{"action":"inventory"}` to list active snapshots in the approved workspace, or include a descendant directory to filter them.
+
 ## Built for everyday development
 
 | Capability | What it provides |
@@ -122,6 +138,7 @@ Keep the administrative interface private. See [permissions and recovery](https:
 | `veyl tui` | Open the terminal monitor |
 | `veyl connect` | Approve a client connection |
 | `veyl clients` | Manage registered clients |
+| `veyl workspace show/set/cancel` | Inspect or stage the default workspace |
 | `veyl goal list` | Inspect durable goals |
 | `veyl marketplace` | Manage reviewed provider packages |
 | `veyl update` | Update the installed release |
@@ -148,7 +165,7 @@ For updates, finish active work first. Veyl's updater verifies release payloads,
 | [Upstream MCP](https://github.com/kmanisk/veyl/blob/main/docs/UPSTREAM-MCP.md) | Providers, installation and grants |
 | [Skills](https://github.com/kmanisk/veyl/blob/main/docs/SKILLS.md) | Agent guidance |
 
-Linux x86-64 is the supported release profile. Other architectures, external OAuth providers and alternate remote-network configurations are not generally qualified. See [releases](https://github.com/kmanisk/veyl/releases) for shipped changes and [issues](https://github.com/kmanisk/veyl/issues) for feedback and bug reports.
+Linux x86-64 is the supported release profile. Veyl 1.0 has passed release and test-hook suites, workspace/OAuth recovery, and real ChatGPT connection acceptance. Strict latency repeatability remains inconclusive; measured pooled bounds passed and the operator accepted the residual uncertainty. See [releases](https://github.com/kmanisk/veyl/releases) for shipped changes and [issues](https://github.com/kmanisk/veyl/issues) for feedback and bug reports.
 
 ## License
 

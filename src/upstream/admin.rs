@@ -112,7 +112,7 @@ fn split_oauth_flags<'a>(params: &[&'a str]) -> Result<(bool, bool, Vec<&'a str>
     Ok((reauthorize, yes, core))
 }
 
-fn validate_oauth_state_dir(home: &Path, oauth: &UnifiedOAuthSettings) -> Result<bool, String> {
+pub(crate) fn validate_oauth_state_dir(home: &Path, oauth: &UnifiedOAuthSettings) -> Result<bool, String> {
     let root = crate::unified::state_root(home);
     let canon_root = root.canonicalize().ok();
     let expected_parent = oauth

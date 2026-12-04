@@ -43,8 +43,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::ProjectCheckpoint => {
             r#"{
   "annotations":{"destructiveHint":true,"readOnlyHint":false},
-  "description":"Capture bounded text paths (capture), raw bytes up to 64 MiB total (capture_binary), Git-tracked and nonignored files (capture_tree), or explicitly absent directory paths (capture_dirs). Preview and restore files or prune verified new empty directories bottom-up (prune_dirs), with a fresh guard and confirmation. recover_delete reverses interrupted file removal. preview_tree returns a batch revision and eligible new directories; restore_tree requires that revision as expect and confirmation, then restores files and quarantines verified empty directories bottom-up. batch_status reads durable per-path receipts. Recover retained directories top-down with recover_batch_delete before previewing file undo; clear explicitly discards empty retained directories. Mutations require rewind_restore and write_file; clear requires rewind_clear. Never recursively delete files or modify Git state.",
-  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["capture","capture_binary","capture_tree","capture_dirs","list","preview","restore","clear","recover_delete","prune_dirs","preview_tree","restore_tree","batch_status","recover_batch_delete"]},"checkpoint":{"type":"string"},"confirm":{"const":true,"type":"boolean"},"expect":{"type":"string"},"path":{"type":"string"},"paths":{"items":{"type":"string"},"maxItems":16,"minItems":1,"type":"array"},"request_id":{"maxLength":128,"type":"string"}},"required":["action"],"type":"object"},
+  "description":"Capture bounded text paths (capture), raw bytes up to 64 MiB total (capture_binary), Git-tracked and nonignored files (capture_tree), or explicitly absent directory paths (capture_dirs). Preview and restore files or prune verified new empty directories bottom-up (prune_dirs), with a fresh guard and confirmation. recover_delete reverses interrupted file removal. preview_tree returns a batch revision, eligible new directories, and missing-subtree reconstruction plans; restore_tree requires that revision as expect and confirmation, then restores files and quarantines verified empty directories bottom-up. batch_status reads durable per-path receipts. Recover retained directories top-down with recover_batch_delete before previewing file undo; clear explicitly discards empty retained directories. reconstruct_subtree atomically reconstructs one proven-absent subtree using expect=plan_revision and confirmation; reconstruct_status inspects reconstruction receipts and live state; recover_reconstruction settles interrupted reconstruction/undo; undo_reconstruction quarantines an unchanged reconstructed subtree using expect=undo_revision and confirmation. Mutations require rewind_restore and write_file; clear requires rewind_clear. Never recursively delete files or modify Git state.",
+  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["capture","capture_binary","capture_tree","capture_dirs","list","preview","restore","clear","recover_delete","prune_dirs","preview_tree","restore_tree","batch_status","recover_batch_delete","reconstruct_subtree","reconstruct_status","recover_reconstruction","undo_reconstruction"]},"checkpoint":{"type":"string"},"confirm":{"const":true,"type":"boolean"},"expect":{"type":"string"},"path":{"type":"string"},"paths":{"items":{"type":"string"},"maxItems":16,"minItems":1,"type":"array"},"request_id":{"maxLength":128,"type":"string"}},"required":["action"],"type":"object"},
   "name":"project_checkpoint"
 }"#
         }
@@ -74,6 +74,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::SearchFiles => {
             r#"{
+  "annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},
   "description":"Bounded literal path or UTF-8 content search in the configured workspace",
   "inputSchema":{"additionalProperties":false,"properties":{"content":{"type":"boolean"},"path":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},
   "name":"search_files"
@@ -81,6 +82,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::GitInspect => {
             r#"{
+  "annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},
   "description":"Inspect a Git checkout in a bounded read-only offline snapshot",
   "inputSchema":{"additionalProperties":false,"properties":{"operation":{"enum":["info","status","diff","history"]},"path":{"type":"string"}},"required":["operation"],"type":"object"},
   "name":"git_inspect"
@@ -88,6 +90,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::SystemInfo => {
             r#"{
+  "annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},
   "description":"Read Linux resource totals and workspace filesystem capacity",
   "inputSchema":{"additionalProperties":false,"type":"object"},
   "name":"system_info"
@@ -159,6 +162,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::ServiceStatus => {
             r#"{
+  "annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},
   "description":"Inspect the Veyl systemd user unit",
   "inputSchema":{"additionalProperties":false,"type":"object"},
   "name":"service_status"
@@ -398,6 +402,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::UpstreamsList => {
             r#"{
+  "annotations":{"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true},
   "description":"List granted upstream MCP servers",
   "inputSchema":{"additionalProperties":false,"type":"object"},
   "name":"mcp_servers_list"
@@ -405,6 +410,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::UpstreamsCall => {
             r#"{
+  "annotations":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":true,"readOnlyHint":false},
   "description":"Invoke a discovered and granted namespaced upstream tool",
   "inputSchema":{"additionalProperties":false,"properties":{"arguments":{"type":"object"},"name":{"type":"string"}},"required":["name"],"type":"object"},
   "name":"mcp_servers_call"
@@ -535,8 +541,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::CosSaveImage => {
             r#"{
   "annotations":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false},
-  "description":"Export validated static 8-bit RGB/RGBA PNG bytes. JPEG/WebP/animation unsupported. Exactly one of base64 data or source_path, 512 KiB maximum. Existing parent and explicit matching extension; overwrite defaults false. Signed provider session, no retrieval or network.",
-  "inputSchema":{"additionalProperties":false,"oneOf":[{"required":["data"]},{"required":["source_path"]}],"properties":{"data":{"maxLength":699052,"type":"string"},"overwrite":{"default":false,"type":"boolean"},"path":{"maxLength":1024,"type":"string"},"source_path":{"maxLength":1024,"type":"string"}},"required":["path"],"type":"object"},
+  "description":"Export validated static non-interlaced PNG bytes (grayscale, indexed, RGB, RGBA and grayscale-alpha; legal sample depths). JPEG/WebP/animation unsupported. Exactly one of base64 data or source_path, 512 KiB maximum. Optional expected_sha256 binds exact input bytes before publication. Existing parent and explicit matching extension; overwrite defaults false. Signed provider session, no retrieval or network.",
+  "inputSchema":{"additionalProperties":false,"oneOf":[{"required":["data"]},{"required":["source_path"]}],"properties":{"data":{"maxLength":699052,"type":"string"},"expected_sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"},"overwrite":{"default":false,"type":"boolean"},"path":{"maxLength":1024,"type":"string"},"source_path":{"maxLength":1024,"type":"string"}},"required":["path"],"type":"object"},
   "name":"save_image"
 }"#
         }
@@ -552,7 +558,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
             r#"{
   "annotations":{"destructiveHint":true,"readOnlyHint":false},
   "description":"Start a mode-confined durable task with an optional deduplication key; use job_status, job_wait, job_logs or job_cancel to continue",
-  "inputSchema":{"additionalProperties":false,"properties":{"argv":{"items":{"type":"string"},"type":"array"},"command":{"description":"Command line to execute","type":"string"},"cpu_percent":{"maximum":1600,"minimum":10,"type":"integer"},"cwd":{"description":"Working directory relative to root","type":"string"},"ephemeral_worktree":{"default":false,"description":"Run the task in a disposable isolated Git worktree","type":"boolean"},"head_tail":{"default":false,"description":"Reserve up to 4096 bytes within the stream cap for a terminal suffix; use job_logs tail=true","type":"boolean"},"max_output_bytes":{"maximum":16777216,"minimum":1,"type":"integer"},"memory_bytes":{"maximum":17179869184,"minimum":16777216,"type":"integer"},"request_id":{"description":"Client-assigned deduplication key","type":"string"},"timeout_seconds":{"default":120,"maximum":300,"minimum":1,"type":"integer"},"wait_seconds":{"default":15,"maximum":20,"minimum":0,"type":"integer"}},"required":[],"type":"object"},
+  "inputSchema":{"additionalProperties":false,"oneOf":[{"required":["command"]},{"required":["argv"]}],"properties":{"argv":{"items":{"type":"string"},"minItems":1,"type":"array"},"command":{"description":"Nonblank command line to execute","minLength":1,"type":"string"},"cpu_percent":{"maximum":1600,"minimum":10,"type":"integer"},"cwd":{"description":"Working directory relative to root","type":"string"},"ephemeral_worktree":{"default":false,"description":"Run the task in a disposable isolated Git worktree","type":"boolean"},"head_tail":{"default":false,"description":"Reserve up to 4096 bytes within the stream cap for a terminal suffix; use job_logs tail=true","type":"boolean"},"max_output_bytes":{"maximum":16777216,"minimum":1,"type":"integer"},"memory_bytes":{"maximum":17179869184,"minimum":16777216,"type":"integer"},"request_id":{"description":"Client-assigned deduplication key","type":"string"},"timeout_seconds":{"default":120,"maximum":300,"minimum":1,"type":"integer"},"wait_seconds":{"default":15,"description":"Requested wait before returning a durable job ID. Local calls wait at most 20 seconds.","maximum":60,"minimum":0,"type":"integer"}},"required":[],"type":"object"},
   "name":"task_run"
 }"#
         }
@@ -695,8 +701,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::Rewind => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"List or preview owned TimeShift file snapshots. Explicit grant enables automatic checkpoints before native file writes and patches.",
-  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["list","status","preview"]},"checkpoint":{"type":"string"},"path":{"type":"string"}},"required":["path","action"],"type":"object"},
+  "description":"List or preview owned TimeShift file snapshots. Use inventory without a path (or with . or the exact approved root) to list active checkpoints for the approved workspace. An existing descendant directory filters the results. An existing regular file path retains workspace-wide inventory for compatibility. Counts are for the entire owner store. Other actions require an explicit file path. Explicit grant enables snapshots before native writes and patches.",
+  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["list","status","preview","inventory"]},"checkpoint":{"type":"string"},"path":{"type":"string"}},"required":["action"],"if":{"properties":{"action":{"enum":["list","status","preview"]}}},"then":{"required":["path"]},"type":"object"},
   "name":"rewind"
 }"#
         }
@@ -711,8 +717,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::RewindClear => {
             r#"{
   "annotations":{"destructiveHint":true,"readOnlyHint":false},
-  "description":"Clear one owned checkpoint. Requires explicit confirmation.",
-  "inputSchema":{"additionalProperties":false,"properties":{"checkpoint":{"type":"string"},"confirm":{"const":true,"type":"boolean"},"path":{"type":"string"}},"required":["path","checkpoint","confirm"],"type":"object"},
+  "description":"Clear one owned checkpoint, or use archive=true to free an active slot while keeping the checkpoint available to preview and restore. Requires explicit confirmation.",
+  "inputSchema":{"additionalProperties":false,"properties":{"archive":{"type":"boolean","default":false},"checkpoint":{"type":"string"},"confirm":{"const":true,"type":"boolean"},"path":{"type":"string"}},"required":["path","checkpoint","confirm"],"type":"object"},
   "name":"rewind_clear"
 }"#
         }
@@ -751,8 +757,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::GoalCheckpoint => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":false},
-  "description":"Save a compact durable handoff for a later AI session.",
-  "inputSchema":{"additionalProperties":false,"properties":{"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"handoff":{"additionalProperties":false,"properties":{"commits":{"items":{"type":"string"},"type":"array"},"completed_work":{"type":"string"},"files":{"items":{"type":"string"},"type":"array"},"jobs":{"items":{"type":"string"},"type":"array"},"next_action":{"type":"string"},"outstanding_work":{"type":"string"},"test_results":{"type":"string"}},"required":["completed_work","outstanding_work","test_results","next_action"],"type":"object"},"revision":{"minimum":1,"type":"integer"}},"required":["goal_id","revision","handoff"],"type":"object"},
+  "description":"Save a compact durable handoff for a later AI session. Omit commits, files and jobs if empty.",
+  "inputSchema":{"additionalProperties":false,"properties":{"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"handoff":{"additionalProperties":false,"properties":{"commits":{"default":[],"items":{"type":"string"},"type":["array","null"]},"completed_work":{"type":"string"},"files":{"default":[],"items":{"type":"string"},"type":["array","null"]},"jobs":{"default":[],"items":{"type":"string"},"type":["array","null"]},"next_action":{"type":"string"},"outstanding_work":{"type":"string"},"test_results":{"type":"string"}},"required":["completed_work","outstanding_work","test_results","next_action"],"type":"object"},"revision":{"minimum":1,"type":"integer"}},"required":["goal_id","revision","handoff"],"type":"object"},
   "name":"goal_checkpoint"
 }"#
         }

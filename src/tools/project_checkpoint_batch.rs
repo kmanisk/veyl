@@ -147,6 +147,18 @@ fn compare(
             if is_undo(source) {
                 check_quarantine(root, source, &path)?;
             }
+            // Refuse unknown/excluded paths before opening their contents.
+            // Legacy inventories provide no complete absence proof.
+            if saved.is_none()
+                && !source
+                    .tree_inventory
+                    .as_ref()
+                    .is_some_and(|before| before.proves_absence(&path))
+            {
+                return Err(Rejected(
+                    "Path absence was not established at checkpoint capture",
+                ));
+            }
             let target = root.target(&path)?;
             let (now, _) = binary::current(&target, &path, scratch)?;
             if saved.is_some_and(|e| e.parent != now.parent || !binary::permitted(&now, e)) {
@@ -238,7 +250,7 @@ fn read<T: DeserializeOwned>(
     ))
 }
 
-fn open_dir(parent: &OwnedFd, name: &str) -> Result<Option<OwnedFd>, MutationError> {
+pub(super) fn open_dir(parent: &OwnedFd, name: &str) -> Result<Option<OwnedFd>, MutationError> {
     match fs::openat2(
         parent,
         name,
@@ -453,7 +465,7 @@ fn receipt_name(name: &str) -> Option<(usize, &str)> {
     Some((n, phase))
 }
 
-fn check_private_file(dir: &OwnedFd, name: &str) -> Result<(), MutationError> {
+pub(super) fn check_private_file(dir: &OwnedFd, name: &str) -> Result<(), MutationError> {
     let st = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| CHANGED)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
         || st.st_nlink != 1
@@ -765,6 +777,7 @@ fn require_directories_recovered(
     undo: &Project,
     allowed: &dyn Fn(&str) -> bool,
 ) -> Result<(), MutationError> {
+    super::reconstruct::require_settled(store, root, allowed)?;
     if !is_undo(undo) {
         return Ok(());
     }
@@ -865,12 +878,17 @@ fn restore(
     if items.len() + directories.len() > TREE_FILES {
         return Err(INVALID);
     }
+    let unavailable = batch_dirs::unavailable(root, &source.record, deadline)?;
     let rev = revision(&source.record, &items, &directories)?;
     if rev != expect {
         return Err(CHANGED);
     }
     if items.is_empty() && directories.is_empty() {
-        return Ok(json!({"confirmed":false,"paths":items,"undo_checkpoint":null}));
+        let mut result = json!({"confirmed":false,"paths":items,"undo_checkpoint":null});
+        if !unavailable.is_empty() {
+            result["unavailable_directories"] = json!(unavailable);
+        }
+        return Ok(result);
     }
     // A comparison with only unsupported paths still needs a signed plan and
     // durable skipped outcomes. Its undo checkpoint contains no file bytes.
@@ -990,6 +1008,9 @@ fn restore(
     }
     let mut result = status(store, root, &undo, allowed)?;
     result["confirmed"] = Value::Bool(true);
+    if !unavailable.is_empty() {
+        result["unavailable_directories"] = json!(unavailable);
+    }
     Ok(result)
 }
 
@@ -1005,6 +1026,40 @@ pub(super) fn call(
     let store = Store::open_kind(config, owner, super::LIMIT, true)?;
     let field = |name: &str| args.get(name).and_then(Value::as_str).ok_or(INVALID);
     let mut scratch = [0u8; MAX_TEXT_BYTES];
+    let confirmed = args.get("confirm") == Some(&Value::Bool(true));
+    match field("action")? {
+        "reconstruct_status" if args.len() == 2 => {
+            return super::reconstruct::status(
+                &store,
+                root,
+                field("checkpoint")?,
+                allowed,
+                &mut scratch,
+            );
+        }
+        "recover_reconstruction" if args.len() == 3 && confirmed => {
+            return super::reconstruct::recover(
+                &store,
+                root,
+                field("checkpoint")?,
+                allowed,
+                &mut scratch,
+                audit,
+            );
+        }
+        "undo_reconstruction" if args.len() == 4 && confirmed => {
+            return super::reconstruct::undo(
+                &store,
+                root,
+                field("checkpoint")?,
+                field("expect")?,
+                allowed,
+                &mut scratch,
+                audit,
+            );
+        }
+        _ => {}
+    }
     let loaded = store.load_project(field("checkpoint")?, &mut scratch)?;
     if !scoped(
         &loaded.record,
@@ -1014,7 +1069,18 @@ pub(super) fn call(
     ) {
         return Err(CHANGED);
     }
-    let confirmed = args.get("confirm") == Some(&Value::Bool(true));
+    if field("action")? == "reconstruct_subtree" && args.len() == 5 && confirmed {
+        return super::reconstruct::reconstruct(
+            &store,
+            root,
+            &loaded,
+            field("path")?,
+            field("expect")?,
+            allowed,
+            &mut scratch,
+            audit,
+        );
+    }
     if field("action")? != "batch_status" {
         check_not_clearing(&store, &loaded.record)?;
     }
@@ -1028,14 +1094,30 @@ pub(super) fn call(
                 return Err(INVALID);
             }
             let rev = revision(&loaded.record, &items, &directories)?;
-            if directories.is_empty() {
-                Ok(json!({"checkpoint":loaded.record.id,"revision":rev,"changes":items}))
-            } else {
-                Ok(
-                    json!({"checkpoint":loaded.record.id,"revision":rev,"changes":items,
-                    "directories":directories.iter().map(|i| json!({"path":i.path,"restorable":i.state.is_some()})).collect::<Vec<_>>()}),
-                )
+            let unavailable = batch_dirs::unavailable(root, &loaded.record, deadline)?;
+            let mut result = json!({"checkpoint":loaded.record.id,"revision":rev,"changes":items});
+            if !directories.is_empty() {
+                result["directories"] = json!(
+                    directories
+                        .iter()
+                        .map(|i| json!({"path":i.path,"restorable":i.state.is_some()}))
+                        .collect::<Vec<_>>()
+                );
             }
+            if !unavailable.is_empty() {
+                let candidates = batch_dirs::reconstruction_candidates(
+                    root,
+                    &loaded.record,
+                    allowed,
+                    &unavailable,
+                    deadline,
+                )?;
+                if !candidates.is_empty() {
+                    result["reconstruction_candidates"] = json!(candidates);
+                }
+                result["unavailable_directories"] = json!(unavailable);
+            }
+            Ok(result)
         }
         "restore_tree" if args.len() == 4 && confirmed => restore(
             &store,

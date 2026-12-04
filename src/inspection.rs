@@ -7,12 +7,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs::{self as host_fs, File},
+    fs::File,
     io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::Command,
-    time::{Duration, Instant},
+        time::{Duration, Instant},
 };
 
 use crate::http::admission::{Client, Configuration};
@@ -38,7 +37,6 @@ pub(crate) fn local_diagnostics(section: &str) -> Result<Value, String> {
 const MAX_ENTRIES: usize = 16_384;
 const MAX_LIST_ITEMS: usize = 512;
 const MAX_TREE_ENTRIES: usize = 512;
-const MAX_COPY: u64 = 64 * 1024 * 1024;
 static GIT_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn system(root: Option<&MutationRoot>) -> Value {
@@ -90,6 +88,12 @@ pub(crate) fn run(
         Ok(value) => tool_text(false, &value.to_string()),
         Err(err) => tool_text(true, &err),
     }
+}
+
+pub(crate) fn remote_project_allowed(root: &Path, config: &Path, settings: &Configuration) -> bool {
+    root.parent().is_some()
+        && !std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with(root))
+        && !crate::protected_paths::denies_host_path(root, config, settings, true)
 }
 
 fn inspect(
@@ -160,6 +164,17 @@ fn inspect(
             &reserved,
         );
     }
+    if tool == Tool::ProjectContext && args.contains_key("discover_projects") {
+        if args.len() != 1 || args["discover_projects"] != true || !client.explicit_extra_roots {
+            return Err("Project discovery requires a Standard client with explicit workspace scopes".into());
+        }
+        let mut roots: Vec<_> = client.extra_roots.iter().filter(|root| {
+            remote_project_allowed(root.path(), config, settings)
+                && root.strict_alias_scope().is_ok()
+        }).map(MutationRoot::path).collect();
+        roots.sort_unstable();
+        return Ok(json!({"projects": roots}));
+    }
     let workspace_root = client
         .mutation_root
         .as_ref()
@@ -169,7 +184,29 @@ fn inspect(
     // Standard continues using only its original workspace descriptor.
     let absolute = args.get("path").and_then(Value::as_str)
         .filter(|raw| Path::new(raw).is_absolute());
-    let native_path = if let Some(raw) = absolute {
+    let project_path = if let Some(raw) = absolute
+        && client.explicit_extra_roots
+        && matches!(tool, Tool::ProjectContext | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo)
+    {
+        if raw.len() >= 1024 || raw.chars().any(char::is_control)
+            || raw[1..].split('/').any(|part| part.is_empty() || matches!(part, "." | ".."))
+        {
+            return Err("Invalid project path".into());
+        }
+        let target = Path::new(raw);
+        let (root, relative) = client.extra_roots.iter().find_map(|root| {
+            target.strip_prefix(root.path()).ok().map(|relative| (root, relative))
+        }).ok_or("Project outside approved scope")?;
+        if !remote_project_allowed(root.path(), config, settings) {
+            return Err("Project outside approved scope".into());
+        }
+        Some((root.strict_alias_scope().map_err(|_| "Project identity changed")?, relative.to_path_buf()))
+    } else {
+        None
+    };
+    let native_path = if project_path.is_some() {
+        project_path
+    } else if let Some(raw) = absolute {
         if client.mode != mcp_gateway::security::policy::ExecutionMode::Yolo
             || raw.len() >= 1024 || raw.as_bytes().contains(&0)
             || Path::new(raw).components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -633,98 +670,6 @@ impl Walk<'_> {
     }
 }
 
-struct Snapshot(PathBuf);
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        let _ = host_fs::remove_dir_all(&self.0);
-    }
-}
-
-fn git_snapshot(
-    directory: OwnedFd,
-    base: &Path,
-    operation: &str,
-    walk: &mut Walk<'_>,
-) -> Result<Value, String> {
-    if open_beneath_dir(&directory, Path::new(".git")).is_err() {
-        return Err("Expected a workspace checkout with an in-tree .git directory".into());
-    }
-    let path = Path::new("/tmp").join(format!(
-        "veyl-git-{}",
-        crate::http::operator::revision().map_err(|e| e.to_string())?
-    ));
-    host_fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .map_err(|_| "Cannot create private Git snapshot")?;
-    let snapshot = Snapshot(path);
-    let mut bytes = 0_u64;
-    let mut omitted = 0;
-    let metadata_only = matches!(operation, "history" | "info");
-    let complete = walk
-        .visit(&directory, base, true, 0, &mut |path, entry| {
-            let rel = path.strip_prefix(base).map_err(io::Error::other)?;
-            let value = rel.to_str().unwrap_or_default();
-            if value == ".git/config"
-                || value == ".git/config.worktree"
-                || value.starts_with(".git/hooks")
-                || matches!(
-                    value,
-                    ".git/objects/info/alternates" | ".git/objects/info/http-alternates"
-                )
-                || (metadata_only && !rel.starts_with(".git"))
-            {
-                return Ok(true);
-            }
-            let target = snapshot.0.join(rel);
-            match entry {
-                Entry::Directory => {
-                    host_fs::create_dir(&target)?;
-                }
-                Entry::File(file, size) => {
-                    bytes = bytes.saturating_add(size);
-                    if bytes > MAX_COPY {
-                        return Ok(false);
-                    }
-                    let mode = fs::fstat(&file)?.st_mode;
-                    let mut into = File::options().write(true).create_new(true).open(&target)?;
-                    let wrote = io::copy(&mut (&file).take(size + 1), &mut into)?;
-                    if wrote != size || fs::fstat(&file)?.st_nlink != 1 {
-                        return Err(io::Error::other("File changed"));
-                    }
-                    use std::os::unix::fs::PermissionsExt;
-                    into.set_permissions(host_fs::Permissions::from_mode(if mode & 0o100 != 0 {
-                        0o700
-                    } else {
-                        0o600
-                    }))?;
-                }
-                Entry::Other => omitted += 1,
-            }
-            Ok(true)
-        })
-        .map_err(|_| "Git snapshot could not be built safely")?;
-    if !complete || walk.truncated {
-        return Err("Git snapshot exceeded its time, entry, or byte budget".into());
-    }
-    host_fs::write(
-        snapshot.0.join(".git/config"),
-        "[core]\nrepositoryformatversion=0\nbare=false\n",
-    )
-    .map_err(|_| "Cannot initialize isolated Git configuration")?;
-    let mut command =
-        Command::new(std::env::current_exe().map_err(|_| "Gateway executable unavailable")?);
-    command
-        .env_clear()
-        .args(["--git-inspect-worker", operation])
-        .arg(&snapshot.0);
-    let (status, output) =
-        crate::linux_command::capture(&mut command, 65_536, Duration::from_secs(2))
-            .map_err(|_| "Git inspection exceeded its deadline or output limit")?;
-    if !status.success() {
-        return Err("Git inspection failed in the required sandbox".into());
-    }
-    Ok(
-        json!({"operation":operation,"output":String::from_utf8_lossy(&output),"omitted_special_entries":omitted}),
-    )
-}
+#[path = "inspection/git.rs"]
+mod git;
+use git::git_snapshot;

@@ -1,13 +1,16 @@
 # Phase 5 — measured optimization
 
-**Phase 5 PARTIAL — OPEN (2026-12-03).**
-The exact 0.9.6 release is published, independently replayed and deployed.
-The original OAuth connection, plain read and both edit forms work. Phase
-5 is open pending live JSON delivery and revised schema discovery through
-the refreshed ChatGPT catalog.
-See [0.9.6 qualification](RELEASE_0.9.6_QUALIFICATION.md) for the
-release hashes, production recovery location, acceptance receipts and
-remaining limitations.
+**Phase 5 COMPLETE — LOCKED (2026-12-03; owner accepted).**
+Published and running 0.9.6 (`debc3e397c2e73bc9f26cbf6dcaa22951e686a1d`).
+The refreshed original ChatGPT connector exposes the JSON read format and
+both edit forms. Independent live replay verified exact 29-byte UTF-8
+JSON, guarded single and ordered batch edits, existing OAuth, service
+identity, audit integrity, and zero unexpected restarts. The prior sealed
+qualification evidence remains intact. The new closure receipt is sealed
+separately. See [0.9.6 qualification](RELEASE_0.9.6_QUALIFICATION.md).
+Phase 5 closure applies to the accepted Linux x86-64 contract; no claim of
+full BridgeDev or CoS parity. Historical startup timeout and soft older-
+baseline RSS target remain documented limitations. Phase 6 not started.
 
 **Historical Phase 5 connector follow-up (2026-12-03).** The exact
 staged 0.9.5 follow-up passed guarded build, runtime and rollback

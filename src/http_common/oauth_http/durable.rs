@@ -444,6 +444,26 @@ pub(super) fn switch_global_stopped_clients_mode(
     Ok(reauth)
 }
 
+pub(super) enum ScopeRebind<'a> {
+    Optional {
+        max_timeshift: Option<usize>,
+        retained_roots: &'a std::collections::BTreeMap<String, Value>,
+    },
+    Workspace,
+}
+
+impl ScopeRebind<'_> {
+    fn adjust_grants(&self, grants: &mut GrantStore, binding_changed: bool) {
+        match self {
+            Self::Optional { max_timeshift, retained_roots } => {
+                grants.clamp_optional_scopes(*max_timeshift, retained_roots);
+            }
+            Self::Workspace if binding_changed => *grants = GrantStore::default(),
+            Self::Workspace => {}
+        }
+    }
+}
+
 /// Apply an explicit stopped-state OAuth optional-scope reauthorization with
 /// two-phase durable intent so crash recovery either rolls back or completes
 /// without invalidating unrelated registrations or silently widening grants.
@@ -452,8 +472,7 @@ pub(super) fn rebind_stopped_scopes(
     local: &str,
     old_binding: &str,
     new_binding: &str,
-    max_timeshift: Option<usize>,
-    retained_roots: &std::collections::BTreeMap<String, Value>,
+    change: ScopeRebind<'_>,
     publish_policy: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let store = Store::open_oauth_state(dir)?;
@@ -470,6 +489,11 @@ pub(super) fn rebind_stopped_scopes(
         .begin("oauth_scope_rebind", now)
         .map_err(|_| "Cannot publish OAuth scope rebind intent")?;
     if let Err(err) = publish_policy() {
+        // A failed replacement may have reached rename but failed fsync.
+        // Workspace recovery must determine which binding was published.
+        if matches!(change, ScopeRebind::Workspace) {
+            return Err(err);
+        }
         let _ = durable.finish(
             Transition {
                 operation: "oauth_scope_rebind",
@@ -483,7 +507,7 @@ pub(super) fn rebind_stopped_scopes(
         );
         return Err(err);
     }
-    grants.clamp_optional_scopes(max_timeshift, retained_roots);
+    change.adjust_grants(&mut grants, old_binding != new_binding);
     durable.set_binding(new_binding.to_owned());
     durable
         .finish(
@@ -506,8 +530,7 @@ pub(super) fn recover_stopped_scope_rebind(
     dir: &Path,
     local: &str,
     current_binding: &str,
-    max_timeshift: Option<usize>,
-    retained_roots: &std::collections::BTreeMap<String, Value>,
+    change: ScopeRebind<'_>,
 ) -> Result<(), String> {
     let store = Store::open_oauth_state(dir)?;
     let snapshot = unseal(&store.read()?).map_err(|_| "Invalid OAuth state")?;
@@ -539,7 +562,7 @@ pub(super) fn recover_stopped_scope_rebind(
     let epoch = durable
         .begin("oauth_scope_rebind", now)
         .map_err(|_| "Cannot recover OAuth scope rebind intent")?;
-    grants.clamp_optional_scopes(max_timeshift, retained_roots);
+    change.adjust_grants(&mut grants, saved_binding != current_binding);
     durable.set_binding(current_binding.to_owned());
     durable
         .finish(

@@ -27,8 +27,11 @@ const PROVIDER_CAPTURE_FAILED: &str = r#"{"code":"PROVIDER_CAPTURE_FAILED","mess
 #[cfg(target_os = "linux")]
 fn mutation_error(error: MutationError) -> Value {
     match error {
-        MutationError::Rejected(reason) => tool_text(true,reason),
-        MutationError::Uncertain => tool_text(true,"Project checkpoint outcome uncertain; verify before retrying"),
+        MutationError::Rejected(reason) => tool_text(true, reason),
+        MutationError::Uncertain => tool_text(
+            true,
+            "Project checkpoint outcome uncertain; verify before retrying",
+        ),
     }
 }
 
@@ -78,7 +81,11 @@ impl MutationAudit {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn recover(&self, clients: &[crate::http::admission::Client], oauth_workspace: Option<&Path>) -> Result<(), String> {
+    pub(crate) fn recover(
+        &self,
+        clients: &[crate::http::admission::Client],
+        oauth_workspace: Option<&Path>,
+    ) -> Result<(), String> {
         let guard = self.sink.lock().map_err(|_| "Audit lock failed")?;
         let Some(sink) = guard.as_ref() else {
             return Ok(());
@@ -94,13 +101,18 @@ impl MutationAudit {
                 };
                 host_root = root;
                 &host_root
-            } else if principal.strip_prefix("oauth-job-v1-").is_some_and(|id|
-                id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                && oauth_workspace == Some(proof.root.as_path()) {
+            } else if principal.strip_prefix("oauth-job-v1-").is_some_and(|id| {
+                id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }) && oauth_workspace == Some(proof.root.as_path())
+            {
                 // Signed stage proof and exact configured workspace; only
                 // recover the matching staged inode, never a target file.
-                let Ok(root) = MutationRoot::open(&proof.root) else { continue; };
-                let Ok(root) = root.strict_alias_scope() else { continue; };
+                let Ok(root) = MutationRoot::open(&proof.root) else {
+                    continue;
+                };
+                let Ok(root) = root.strict_alias_scope() else {
+                    continue;
+                };
                 host_root = root;
                 &host_root
             } else {
@@ -181,8 +193,13 @@ impl MutationAudit {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn project_checkpoint_scoped(
-        &self, args: Option<&Value>, root: &MutationRoot, principal: &str, at: u64,
-        allowed: impl Fn(&str) -> bool, scope: Option<(&str, &str, bool)>,
+        &self,
+        args: Option<&Value>,
+        root: &MutationRoot,
+        principal: &str,
+        at: u64,
+        allowed: impl Fn(&str) -> bool,
+        scope: Option<(&str, &str, bool)>,
     ) -> Value {
         let Some(args) = args.and_then(Value::as_object) else {
             return tool_text(true, "Invalid project checkpoint arguments");
@@ -193,7 +210,10 @@ impl MutationAudit {
         let Some(sink) = guard.as_ref() else {
             return tool_text(true, "Audit unavailable");
         };
-        let record = |phase| sink.record_runtime_mode(principal, "project_checkpoint", "standard", phase, at).is_ok();
+        let record = |phase| {
+            sink.record_runtime_mode(principal, "project_checkpoint", "standard", phase, at)
+                .is_ok()
+        };
         if !record(AuditPhase::Intent) {
             *guard = None;
             return tool_text(true, "Project checkpoint audit unavailable");
@@ -201,36 +221,78 @@ impl MutationAudit {
         let owner = scope.map_or(principal, |s| s.0);
         if let Some((owner, request, mutation)) = scope {
             if args.get("action").and_then(Value::as_str) == Some("clear") {
-                let result = args.get("checkpoint").and_then(Value::as_str)
+                let result = args
+                    .get("checkpoint")
+                    .and_then(Value::as_str)
                     .ok_or(MutationError::Rejected("Invalid checkpoint ID"))
-                    .and_then(|id| super::timeshift::project::reject_active_clear(&self.credentials,owner,id,request));
+                    .and_then(|id| {
+                        super::timeshift::project::reject_active_clear(
+                            &self.credentials,
+                            owner,
+                            id,
+                            request,
+                        )
+                    });
                 if let Err(error) = result {
                     let _ = record(AuditPhase::Failure);
                     return mutation_error(error);
                 }
             }
-            if mutation && !self.capture_fenced(sink,root,principal,at,(owner,request,&allowed),None) {
+            if mutation
+                && !self.capture_fenced(sink, root, principal, at, (owner, request, &allowed), None)
+            {
                 let _ = record(AuditPhase::Failure);
                 return tool_text(true, PROVIDER_CAPTURE_FAILED);
             }
         }
         let mut journal = MutationJournal {
-            sink, principal, action: AuditAction::WriteFile, unix_seconds: at,
-            mode: ExecutionMode::Standard, attempted: false, healthy: true, proof: None,
+            sink,
+            principal,
+            action: AuditAction::WriteFile,
+            unix_seconds: at,
+            mode: ExecutionMode::Standard,
+            attempted: false,
+            healthy: true,
+            proof: None,
         };
-        let result = if matches!(args.get("action").and_then(Value::as_str),
-            Some("preview_tree"|"restore_tree"|"batch_status"|"recover_batch_delete"))
-        {
+        let result = if matches!(
+            args.get("action").and_then(Value::as_str),
+            Some(
+                "preview_tree"
+                    | "restore_tree"
+                    | "batch_status"
+                    | "recover_batch_delete"
+                    | "reconstruct_subtree"
+                    | "reconstruct_status"
+                    | "recover_reconstruction"
+                    | "undo_reconstruction"
+            )
+        ) {
             super::timeshift::project::call_batch(
-                &self.credentials, root, owner, at, args, allowed, &mut journal,
+                &self.credentials,
+                root,
+                owner,
+                at,
+                args,
+                allowed,
+                &mut journal,
             )
         } else {
             super::timeshift::project::call(
-                &self.credentials, root, owner, at, args, allowed,
+                &self.credentials,
+                root,
+                owner,
+                at,
+                args,
+                allowed,
                 &mut |proof, _, _| journal.prepare(Some(proof)),
             )
         };
-        let result = if journal.attempted { journal.finish(result) } else { result };
+        let result = if journal.attempted {
+            journal.finish(result)
+        } else {
+            result
+        };
         let phase = match &result {
             Ok(_) => AuditPhase::Success,
             Err(MutationError::Rejected(_)) => AuditPhase::Failure,
@@ -238,52 +300,110 @@ impl MutationAudit {
         };
         if !journal.healthy || !record(phase) {
             *guard = None;
-            return tool_text(true, "Project checkpoint outcome uncertain; verify before retrying");
+            return tool_text(
+                true,
+                "Project checkpoint outcome uncertain; verify before retrying",
+            );
         }
         match result {
             Ok(value) => tool_text(false, &value.to_string()),
             Err(MutationError::Rejected(reason)) => tool_text(true, reason),
-            Err(MutationError::Uncertain) => tool_text(true, "Project checkpoint outcome uncertain; verify before retrying"),
+            Err(MutationError::Uncertain) => tool_text(
+                true,
+                "Project checkpoint outcome uncertain; verify before retrying",
+            ),
         }
     }
 
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn cos_patch(&self,args:Option<&Value>,root:&MutationRoot,principal:&str,now:u64,
-        permissions:super::cos_patch::Permissions,allowed:&dyn Fn(&str)->bool,fence:Option<CaptureFence<'_>>)->Value {
-        if self.read_only {return tool_text(true,"Not authorized or capability unavailable");}
-        let Ok(mut guard)=self.sink.lock() else{return tool_text(true,"Audit unavailable");};
-        let Some(sink)=guard.as_ref() else{return tool_text(true,"Audit unavailable");};
-        let record=|phase|sink.record_runtime_mode(principal,"cos_apply_patch","standard",phase,now).is_ok();
-        if !record(AuditPhase::Intent){*guard=None;return tool_text(true,"Audit intent unavailable");}
-        let started=std::time::Instant::now();
-        let mut uncertain=false;
-        let mut journal_healthy=true;
-        let result=(||{
-            let plan=super::cos_patch::Plan::prepare(args,root,permissions,allowed).map_err(|e|tool_text(true,&e.render()))?;
-            if let Some(fence)=fence
-                && (plan.paths().any(|path|super::timeshift::project::validate_patch_path(root,path,fence.2).is_err())
-                    || !self.capture_fenced(sink,root,principal,now,fence,None)) {
-                return Err(tool_text(true,PROVIDER_CAPTURE_FAILED));
+    pub(crate) fn cos_patch(
+        &self,
+        args: Option<&Value>,
+        root: &MutationRoot,
+        principal: &str,
+        now: u64,
+        permissions: super::cos_patch::Permissions,
+        allowed: &dyn Fn(&str) -> bool,
+        fence: Option<CaptureFence<'_>>,
+    ) -> Value {
+        if self.read_only {
+            return tool_text(true, "Not authorized or capability unavailable");
+        }
+        let Ok(mut guard) = self.sink.lock() else {
+            return tool_text(true, "Audit unavailable");
+        };
+        let Some(sink) = guard.as_ref() else {
+            return tool_text(true, "Audit unavailable");
+        };
+        let record = |phase| {
+            sink.record_runtime_mode(principal, "cos_apply_patch", "standard", phase, now)
+                .is_ok()
+        };
+        if !record(AuditPhase::Intent) {
+            *guard = None;
+            return tool_text(true, "Audit intent unavailable");
+        }
+        let started = std::time::Instant::now();
+        let mut uncertain = false;
+        let mut journal_healthy = true;
+        let result = (|| {
+            let plan = super::cos_patch::Plan::prepare(args, root, permissions, allowed)
+                .map_err(|e| tool_text(true, &e.render()))?;
+            if let Some(fence) = fence
+                && (plan.paths().any(|path| {
+                    super::timeshift::project::validate_patch_path(root, path, fence.2).is_err()
+                }) || !self.capture_fenced(sink, root, principal, now, fence, None))
+            {
+                return Err(tool_text(true, PROVIDER_CAPTURE_FAILED));
             }
-            let mut journal=MutationJournal{sink,principal,action:AuditAction::ApplyPatch,unix_seconds:now,
-                mode:ExecutionMode::Standard,attempted:false,healthy:true,proof:None};
-            let result=plan.publish(root,&mut journal);
-            journal_healthy=journal.healthy;
-            uncertain=matches!(result,Err(MutationError::Uncertain))||!journal_healthy;
-            if !journal_healthy {return Err(tool_text(true,"Patch audit outcome uncertain; verify before retrying"));}
+            let mut journal = MutationJournal {
+                sink,
+                principal,
+                action: AuditAction::ApplyPatch,
+                unix_seconds: now,
+                mode: ExecutionMode::Standard,
+                attempted: false,
+                healthy: true,
+                proof: None,
+            };
+            let result = plan.publish(root, &mut journal);
+            journal_healthy = journal.healthy;
+            uncertain = matches!(result, Err(MutationError::Uncertain)) || !journal_healthy;
+            if !journal_healthy {
+                return Err(tool_text(
+                    true,
+                    "Patch audit outcome uncertain; verify before retrying",
+                ));
+            }
             match result {
-                Ok(summary)=>{
-                    let seconds=(started.elapsed().as_secs_f64()*10.0).round()/10.0;
-                    Ok(json!({"content":[{"type":"text","text":format!("Exit code: 0\nWall time: {seconds} seconds\nOutput:\n{summary}")}]}))
+                Ok(summary) => {
+                    let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                    Ok(
+                        json!({"content":[{"type":"text","text":format!("Exit code: 0\nWall time: {seconds} seconds\nOutput:\n{summary}")}]}),
+                    )
                 }
-                Err(e)=>Err(tool_text(true,&super::cos_patch::Error::Mutation(e).render())),
+                Err(e) => Err(tool_text(
+                    true,
+                    &super::cos_patch::Error::Mutation(e).render(),
+                )),
             }
         })();
-        if !record(if uncertain{AuditPhase::Uncertain}else if result.is_ok(){AuditPhase::Success}else{AuditPhase::Failure}) || !journal_healthy {
-            *guard=None;return tool_text(true,"Patch audit outcome uncertain; verify before retrying");
+        if !record(if uncertain {
+            AuditPhase::Uncertain
+        } else if result.is_ok() {
+            AuditPhase::Success
+        } else {
+            AuditPhase::Failure
+        }) || !journal_healthy
+        {
+            *guard = None;
+            return tool_text(
+                true,
+                "Patch audit outcome uncertain; verify before retrying",
+            );
         }
-        result.unwrap_or_else(|e|e)
+        result.unwrap_or_else(|e| e)
     }
 
     #[cfg(target_os = "linux")]
@@ -296,70 +416,177 @@ impl MutationAudit {
         unix_seconds: u64,
         policy: (mcp_gateway::security::policy::ExecutionMode, Option<usize>),
     ) -> Value {
-        self.call_inner(tool,args,root,principal,unix_seconds,policy,None)
+        self.call_inner(tool, args, root, principal, unix_seconds, policy, None)
     }
 
-    #[cfg(target_os="linux")]
-    pub(crate) fn save_image(&self,args:Option<&Value>,root:&MutationRoot,principal:&str,now:u64,
-        fence:CaptureFence<'_>,expires:u64)->Value {
-        if self.read_only{return tool_text(true,"Export denied");}
-        let Ok(mut guard)=self.sink.lock() else{return tool_text(true,"Audit unavailable");};
-        let Some(sink)=guard.as_ref() else{return tool_text(true,"Audit unavailable");};
-        let record=|phase|sink.record_runtime_mode(principal,"save_image","standard",phase,now).is_ok();
-        if !record(AuditPhase::Intent){*guard=None;return tool_text(true,"Audit intent unavailable");}
-        let mut journal=MutationJournal{sink,principal,action:AuditAction::WriteFile,unix_seconds:now,
-            mode:ExecutionMode::Standard,attempted:false,healthy:true,proof:None};
-        let result=(||{
-            let export=super::image_export::Export::prepare(args,root,fence.2)?;
-            if unix_seconds()>=expires || !self.capture_fenced(sink,root,principal,now,fence,Some((export.path,false))){
-                return Err(MutationError::Rejected("Durable pre-turn capture unavailable; export denied"));
+    #[cfg(target_os = "linux")]
+    pub(crate) fn save_image(
+        &self,
+        args: Option<&Value>,
+        root: &MutationRoot,
+        principal: &str,
+        now: u64,
+        fence: CaptureFence<'_>,
+        expires: u64,
+    ) -> Value {
+        if self.read_only {
+            return tool_text(true, "Export denied");
+        }
+        let Ok(mut guard) = self.sink.lock() else {
+            return tool_text(true, "Audit unavailable");
+        };
+        let Some(sink) = guard.as_ref() else {
+            return tool_text(true, "Audit unavailable");
+        };
+        let record = |phase| {
+            sink.record_runtime_mode(principal, "save_image", "standard", phase, now)
+                .is_ok()
+        };
+        if !record(AuditPhase::Intent) {
+            *guard = None;
+            return tool_text(true, "Audit intent unavailable");
+        }
+        let mut journal = MutationJournal {
+            sink,
+            principal,
+            action: AuditAction::WriteFile,
+            unix_seconds: now,
+            mode: ExecutionMode::Standard,
+            attempted: false,
+            healthy: true,
+            proof: None,
+        };
+        let result = (|| {
+            let export = super::image_export::Export::prepare(args, root, fence.2)?;
+            if unix_seconds() >= expires
+                || !self.capture_fenced(
+                    sink,
+                    root,
+                    principal,
+                    now,
+                    fence,
+                    Some((export.path, false)),
+                )
+            {
+                return Err(MutationError::Rejected(
+                    "Durable pre-turn capture unavailable; export denied",
+                ));
             }
-            if unix_seconds()>=expires{return Err(MutationError::Rejected("Provider evidence expired"));}
-            export.publish(root,&mut |proof,_,_|journal.prepare(Some(proof)))
+            if unix_seconds() >= expires {
+                return Err(MutationError::Rejected("Provider evidence expired"));
+            }
+            export.publish(root, &mut |proof, _, _| journal.prepare(Some(proof)))
         })();
-        let result=journal.finish(result);
-        let phase=match &result{Ok(_)=>AuditPhase::Success,Err(MutationError::Uncertain)=>AuditPhase::Uncertain,
-            Err(_)=>AuditPhase::Failure};
-        if !journal.healthy||!record(phase){*guard=None;return tool_text(true,"Export outcome uncertain; inspect before retrying");}
-        match result{Ok(v)=>tool_text(false,&v.to_string()),Err(e)=>mutation_error(e)}
+        let result = journal.finish(result);
+        let phase = match &result {
+            Ok(_) => AuditPhase::Success,
+            Err(MutationError::Uncertain) => AuditPhase::Uncertain,
+            Err(_) => AuditPhase::Failure,
+        };
+        if !journal.healthy || !record(phase) {
+            *guard = None;
+            return tool_text(true, "Export outcome uncertain; inspect before retrying");
+        }
+        match result {
+            Ok(v) => tool_text(false, &v.to_string()),
+            Err(e) => mutation_error(e),
+        }
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn call_fenced(
-        &self, tool: Tool, args: Option<&Value>, root: &MutationRoot, principal: &str,
-        now: u64, fence: CaptureFence<'_>,
+        &self,
+        tool: Tool,
+        args: Option<&Value>,
+        root: &MutationRoot,
+        principal: &str,
+        now: u64,
+        fence: CaptureFence<'_>,
     ) -> Value {
-        self.call_inner(tool,args,root,principal,now,
-            (mcp_gateway::security::policy::ExecutionMode::Standard,None),Some(fence))
+        self.call_inner(
+            tool,
+            args,
+            root,
+            principal,
+            now,
+            (mcp_gateway::security::policy::ExecutionMode::Standard, None),
+            Some(fence),
+        )
     }
 
     #[cfg(target_os = "linux")]
-    fn capture_fenced(&self, sink: &AuditSink, root: &MutationRoot, principal: &str, now: u64,
-        (owner, request, allowed): CaptureFence<'_>, path: Option<(&str,bool)>) -> bool {
-        let record = |phase| sink.record_runtime_mode(principal,"provider_turn_capture","standard",phase,now).is_ok();
-        if !record(AuditPhase::Intent) { return false; }
-        let captured = super::timeshift::project::capture_verified(&self.credentials,root,owner,now,request,path,allowed).is_ok();
-        record(if captured { AuditPhase::Success } else { AuditPhase::Failure }) && captured
+    fn capture_fenced(
+        &self,
+        sink: &AuditSink,
+        root: &MutationRoot,
+        principal: &str,
+        now: u64,
+        (owner, request, allowed): CaptureFence<'_>,
+        path: Option<(&str, bool)>,
+    ) -> bool {
+        let record = |phase| {
+            sink.record_runtime_mode(principal, "provider_turn_capture", "standard", phase, now)
+                .is_ok()
+        };
+        if !record(AuditPhase::Intent) {
+            return false;
+        }
+        let captured = super::timeshift::project::capture_verified(
+            &self.credentials,
+            root,
+            owner,
+            now,
+            request,
+            path,
+            allowed,
+        )
+        .is_ok();
+        record(if captured {
+            AuditPhase::Success
+        } else {
+            AuditPhase::Failure
+        }) && captured
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn capture_command_turn(&self, root: &MutationRoot, principal: &str,
-        now: u64, fence: CaptureFence<'_>) -> bool {
-        !self.read_only && self.sink.lock().is_ok_and(|guard| guard.as_ref().is_some_and(|sink|
-            sink.check_binding().is_ok() && self.capture_fenced(sink,root,principal,now,fence,None)))
+    pub(crate) fn capture_command_turn(
+        &self,
+        root: &MutationRoot,
+        principal: &str,
+        now: u64,
+        fence: CaptureFence<'_>,
+    ) -> bool {
+        !self.read_only
+            && self.sink.lock().is_ok_and(|guard| {
+                guard.as_ref().is_some_and(|sink| {
+                    sink.check_binding().is_ok()
+                        && self.capture_fenced(sink, root, principal, now, fence, None)
+                })
+            })
     }
 
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
-    fn call_inner(&self, tool: Tool, args: Option<&Value>, root: &MutationRoot, principal: &str,
-        unix_seconds: u64, policy: (mcp_gateway::security::policy::ExecutionMode,Option<usize>),
-        fence: Option<CaptureFence<'_>>) -> Value {
+    fn call_inner(
+        &self,
+        tool: Tool,
+        args: Option<&Value>,
+        root: &MutationRoot,
+        principal: &str,
+        unix_seconds: u64,
+        policy: (mcp_gateway::security::policy::ExecutionMode, Option<usize>),
+        fence: Option<CaptureFence<'_>>,
+    ) -> Value {
         let (mode, checkpoint_limit) = policy;
         let Some(args) = args.and_then(Value::as_object) else {
             return tool_text(true, "Expected mutation arguments");
         };
-        let Some(path) = args.get("path").and_then(Value::as_str) else {
-            return tool_text(true, "Missing string argument: path");
+        let inventory =
+            tool == Tool::Rewind && args.get("action").and_then(Value::as_str) == Some("inventory");
+        let path = match args.get("path") {
+            None if inventory => ".",
+            Some(Value::String(path)) if !inventory || !path.is_empty() => path,
+            _ => return tool_text(true, "Expected a nonempty string argument: path"),
         };
 
         let absolute = root.path().join(path);
@@ -386,7 +613,15 @@ impl MutationAudit {
         }
 
         if let Some(fence) = fence
-            && !self.capture_fenced(sink,root,principal,unix_seconds,fence,Some((path,tool == Tool::CreateDirectory))) {
+            && !self.capture_fenced(
+                sink,
+                root,
+                principal,
+                unix_seconds,
+                fence,
+                Some((path, tool == Tool::CreateDirectory)),
+            )
+        {
             return tool_text(true, PROVIDER_CAPTURE_FAILED);
         }
         if tool.is_rewind() && checkpoint_limit.is_none() {
@@ -420,12 +655,16 @@ impl MutationAudit {
                         .get("checkpoint")
                         .and_then(Value::as_str)
                         .ok_or(MutationError::Rejected("Checkpoint ID required"))?;
-                    if args.len() != 3 || args.get("confirm") != Some(&Value::Bool(true)) {
+                    let archive = args.get("archive").map(Value::as_bool);
+                    if args.len() != 3 + usize::from(archive.is_some())
+                        || archive == Some(None)
+                        || args.get("confirm") != Some(&Value::Bool(true))
+                    {
                         return Err(MutationError::Rejected(
                             "Explicit checkpoint clear confirmation required",
                         ));
                     }
-                    store.clear(root, path, id)
+                    store.clear(root, path, id, archive.flatten().unwrap_or(false), sink)
                 }
             })();
             let phase = match &result {
@@ -478,8 +717,10 @@ impl MutationAudit {
             proof: None,
         };
         let result = (|| {
-            let store = if checkpoint_limit.is_some() && tool != Tool::CreateDirectory
-                && !(tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true))) {
+            let store = if checkpoint_limit.is_some()
+                && tool != Tool::CreateDirectory
+                && !(tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true)))
+            {
                 Some(super::timeshift::Store::open(
                     &self.credentials,
                     principal,
@@ -585,11 +826,14 @@ impl MutationAudit {
 
         match result {
             Ok(sha256) => {
-                let response = if tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true)) {
-                    json!({"sha256":sha256,"dry_run":true})
-                } else { json!({"sha256":sha256}) };
+                let response =
+                    if tool == Tool::EditFile && args.get("dry_run") == Some(&Value::Bool(true)) {
+                        json!({"sha256":sha256,"dry_run":true})
+                    } else {
+                        json!({"sha256":sha256})
+                    };
                 tool_text(false, &response.to_string())
-            },
+            }
             Err(MutationError::Rejected(reason)) => tool_text(true, reason),
             Err(MutationError::Uncertain) => tool_text(
                 true,
@@ -681,7 +925,11 @@ impl super::timeshift::project::BatchAudit for MutationJournal<'_> {
         let result = self.finish(result);
         self.attempted = false;
         self.proof = None;
-        if self.healthy { result } else { Err(MutationError::Uncertain) }
+        if self.healthy {
+            result
+        } else {
+            Err(MutationError::Uncertain)
+        }
     }
 }
 
@@ -745,7 +993,10 @@ mod tests {
             journal.finish(Ok(())).unwrap();
             let inspected = AuditSink::inspect(&path, true).unwrap();
             let records = inspected["records"].as_array().unwrap();
-            for (record, phase) in records[records.len()-2..].iter().zip(["intent", "success"]) {
+            for (record, phase) in records[records.len() - 2..]
+                .iter()
+                .zip(["intent", "success"])
+            {
                 assert_eq!(record["effective_mode"], label);
                 assert_eq!(record["yolo"], yolo);
                 assert_eq!(record["phase"], phase);

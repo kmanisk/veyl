@@ -60,6 +60,7 @@ struct Envelope {
 
 pub(super) struct Store {
     directory: OwnedFd,
+    namespace: OwnedFd,
     owner: String,
     key: [u8; 32],
     limit: usize,
@@ -193,6 +194,7 @@ impl Store {
             };
             Ok(Self {
                 directory,
+                namespace,
                 owner: owner.to_owned(),
                 key,
                 limit,
@@ -203,15 +205,19 @@ impl Store {
     }
 
     fn ids(&self) -> io::Result<Vec<String>> {
+        Self::ids_in(&self.directory, self.project)
+    }
+
+    fn ids_in(directory: &OwnedFd, project: bool) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
-        for item in Dir::read_from(&self.directory)? {
+        for item in Dir::read_from(directory)? {
             let item = item?;
             let name = item.file_name().to_str().map_err(|_| fail())?;
             if matches!(name, "." | ".." | "key") {
                 continue;
             }
-            if self.project && name == "batches" {
-                let fd = fs::openat2(&self.directory, name,
+            if project && matches!(name, "batches" | "reconstructions") {
+                let fd = fs::openat2(directory, name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS)?;
                 private_dir(&fd)?;
@@ -229,11 +235,39 @@ impl Store {
         Ok(ids)
     }
 
+    // Keep archives beside the active directory. A previous reader can
+    // continue using active history without treating this directory as a record.
+    fn archive_directory(&self, create: bool) -> io::Result<Option<OwnedFd>> {
+        let name = format!("archive-{}", checksum(&self.owner));
+        if create {
+            return child_dir(&self.namespace, &name).map(Some);
+        }
+        match fs::openat2(
+            &self.namespace, name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => { private_dir(&fd)?; Ok(Some(fd)) }
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn load(&self, id: &str) -> io::Result<Checkpoint> {
+        match self.load_in(&self.directory, id) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let archive = self.archive_directory(false)?.ok_or(error)?;
+                self.load_in(&archive, id)
+            }
+            result => result,
+        }
+    }
+
+    fn load_in(&self, directory: &OwnedFd, id: &str) -> io::Result<Checkpoint> {
         if !valid_id(id) {
             return Err(fail());
         }
-        let bytes = read_private(&self.directory, &format!("{id}.json"), MAX_RECORD)?;
+        let bytes = read_private(directory, &format!("{id}.json"), MAX_RECORD)?;
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| fail())?;
         let mac = crate::jobs::store::hmac(&self.key, envelope.payload.as_bytes());
         if mac
@@ -262,7 +296,7 @@ impl Store {
     ) -> Result<(), MutationError> {
         if self.ids().map_err(denied)?.len() >= self.limit {
             return Err(Rejected(
-                "TimeShift retention full; clear an owned checkpoint before editing",
+                "TimeShift active retention full; use rewind inventory and archive or clear an owned checkpoint",
             ));
         }
         let before = original
@@ -347,24 +381,65 @@ impl Store {
         path: &str,
         args: &serde_json::Map<String, Value>,
     ) -> Result<Value, MutationError> {
-        let target = root.target(path)?;
+        let action = args.get("action").and_then(Value::as_str);
+        let inventory = action == Some("inventory");
+        let scope = if inventory {
+            if args.keys().any(|key| key != "action" && key != "path") {
+                return Err(Rejected("Unexpected inventory argument"));
+            }
+            Some(root.inventory_scope(path)?)
+        } else {
+            None
+        };
         let absolute = root.path().join(path);
-        match args.get("action").and_then(Value::as_str) {
-            Some("list" | "status") if args.len() == 2 => {
+        match action {
+            Some("list" | "status" | "inventory") if inventory || args.len() == 2 => {
+                let file = if inventory { None } else { Some(root.target(path)?) };
+                if let Some(target) = &file {
+                    target.metadata()?;
+                }
+                let filter = scope.as_ref().map(|scope| root.path().join(scope.relative()));
                 let ids = self.ids().map_err(denied)?;
+                let archive = self.archive_directory(false).map_err(denied)?;
+                let archived = archive.as_ref()
+                    .map(|dir| Self::ids_in(dir, false)).transpose().map_err(denied)?.unwrap_or_default();
                 let mut records = Vec::new();
-                for id in &ids {
-                    let r = self.load(id).map_err(denied)?;
-                    if r.path == absolute {
-                        records.push(json!({"checkpoint":r.id,"unix_seconds":r.at,"before_sha256":r.before.as_deref().map(checksum),"after_sha256":r.after_sha256,"created_file":r.before.is_none()}));
+                for (directory, ids, is_archived) in [
+                    (Some(&self.directory), ids.as_slice(), false),
+                    (archive.as_ref(), archived.as_slice(), true),
+                ] {
+                    if inventory && is_archived {
+                        continue;
+                    }
+                    let Some(directory) = directory else { continue };
+                    for id in ids {
+                        let r = self.load_in(directory, id).map_err(denied)?;
+                        if filter.as_ref().map_or_else(
+                            || r.path == absolute,
+                            |prefix| r.path.starts_with(prefix),
+                        ) {
+                            let mut value = json!({"checkpoint":r.id,"unix_seconds":r.at,
+                                "before_sha256":r.before.as_deref().map(checksum),"after_sha256":r.after_sha256,
+                                "created_file":r.before.is_none(),"archived":is_archived});
+                            if inventory {
+                                value["path"] = json!(r.path);
+                            }
+                            records.push(value);
+                        }
                     }
                 }
+                if let Some(scope) = scope {
+                    scope.check(root)?;
+                }
+                if let Some(target) = &file {
+                    target.check_directory()?;
+                }
                 records.sort_by_key(|r| std::cmp::Reverse(r["unix_seconds"].as_u64().unwrap_or(0)));
-                Ok(
-                    json!({"checkpoints":records,"retained":ids.len(),"limit":self.limit,"coverage":"native UTF-8 file mutations"}),
-                )
+                Ok(json!({"checkpoints":records,"retained":ids.len(),"limit":self.limit,
+                    "archived":archived.len(),"archive_limit":MAX_LIMIT,"coverage":"native UTF-8 file mutations"}))
             }
             Some("preview") if args.len() == 3 => {
+                let target = root.target(path)?;
                 let id = args
                     .get("checkpoint")
                     .and_then(Value::as_str)
@@ -396,6 +471,18 @@ impl Store {
                         }
                     }
                 }
+                if guard.is_none()
+                    && r.before.is_some()
+                    && let Some(archive) = self.archive_directory(false).map_err(denied)?
+                {
+                    for id in Self::ids_in(&archive, false).map_err(denied)? {
+                        let candidate = self.load_in(&archive, &id).map_err(denied)?;
+                        if candidate.path == absolute && Self::matches(&candidate, &target, &stat, &current) {
+                            guard = Some(candidate.id);
+                            break;
+                        }
+                    }
+                }
                 let diff = r
                     .before
                     .as_deref()
@@ -415,15 +502,52 @@ impl Store {
         root: &MutationRoot,
         path: &str,
         id: &str,
+        archive: bool,
+        sink: &mcp_gateway::security::audit::AuditSink,
     ) -> Result<Value, MutationError> {
         let _target = root.target(path)?;
-        let r = self.load(id).map_err(denied)?;
-        if r.path != root.path().join(path) {
+        let (record, archived) = match self.load_in(&self.directory, id) {
+            Ok(record) => (record, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let directory = self.archive_directory(false).map_err(denied)?.ok_or_else(|| denied(error))?;
+                let record = self.load_in(&directory, id).map_err(denied)?;
+                (record, Some(directory))
+            }
+            Err(error) => return Err(denied(error)),
+        };
+        if record.path != root.path().join(path) {
             return Err(Rejected("Checkpoint outside requested path"));
         }
-        fs::unlinkat(&self.directory, format!("{id}.json"), AtFlags::empty())
-            .map_err(|e| denied(e.into()))?;
-        fs::fsync(&self.directory).map_err(|_| MutationError::Uncertain)?;
+        let name = format!("{id}.json");
+        if archive {
+            let directory = match archived {
+                Some(directory) => directory,
+                None => {
+                    let pending = sink.pending_stages().map_err(denied)?;
+                    if pending.iter().any(|(owner, proof)| owner == &self.owner && proof.name == record.stage.name) {
+                        return Err(Rejected("Resolve the interrupted mutation before archiving its checkpoint"));
+                    }
+                    let directory = self.archive_directory(true).map_err(denied)?
+                        .ok_or(Rejected("TimeShift archive unavailable"))?;
+                    if Self::ids_in(&directory, false).map_err(denied)?.len() >= MAX_LIMIT {
+                        return Err(Rejected("TimeShift archive full; inspect or explicitly clear an archived checkpoint"));
+                    }
+                    fs::renameat_with(&self.directory, name.as_str(), &directory, name.as_str(), fs::RenameFlags::NOREPLACE)
+                        .map_err(|error| denied(error.into()))?;
+                    #[cfg(feature = "test-hooks")]
+                    if std::env::var_os("VEYL_TEST_TIMESHIFT_ARCHIVE").as_deref() == Some(OsStr::new("after_rename")) {
+                        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+                    }
+                    directory
+                }
+            };
+            fs::fsync(&directory).and_then(|()| fs::fsync(&self.directory))
+                .map_err(|_| MutationError::Uncertain)?;
+            return Ok(json!({"archived":id}));
+        }
+        let directory = archived.as_ref().unwrap_or(&self.directory);
+        fs::unlinkat(directory, name.as_str(), AtFlags::empty()).map_err(|e| denied(e.into()))?;
+        fs::fsync(directory).map_err(|_| MutationError::Uncertain)?;
         Ok(json!({"cleared":id}))
     }
 

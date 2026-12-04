@@ -548,7 +548,7 @@ impl Jobs {
         } else {
             number(
                 "timeout_seconds",
-                if task { 120 } else { 30 },
+                if task { super::TASK_TIMEOUT_DEFAULT.min(policy.job_runtime_limit_seconds) } else { 30 },
                 1,
                 if task || policy.full { policy.job_runtime_limit_seconds } else { SHORT_RUNTIME_MAX },
             )?
@@ -556,7 +556,7 @@ impl Jobs {
         let wait = if policy.full && timeout == 0 && !task {
             2
         } else if task && policy.oauth_family {
-            number("wait_seconds",2,0,2)?
+            number("wait_seconds", super::OAUTH_WAIT_MAX, 0, super::OAUTH_WAIT_MAX)?
         } else if task {
             number("wait_seconds", 15, 0, 60)?.min(20)
         } else if policy.oauth_family { timeout.saturating_add(2).min(2) } else {
@@ -626,7 +626,7 @@ impl Jobs {
             max_output_bytes: if task || policy.full {
                 number(
                     "max_output_bytes",
-                    (MAX_OUTPUT as u64).min(policy.job_output_limit_bytes as u64),
+                    super::TASK_OUTPUT_DEFAULT.min(policy.job_output_limit_bytes as u64),
                     1,
                     policy.job_output_limit_bytes as u64,
                 )? as usize
@@ -650,7 +650,7 @@ impl Jobs {
             } else if task {
                 number(
                     "memory_bytes",
-                    super::config::default_memory().min(policy.job_memory_bytes_limit),
+                    super::TASK_MEMORY_DEFAULT.min(policy.job_memory_bytes_limit),
                     16 * 1024 * 1024,
                     policy.job_memory_bytes_limit,
                 )?

@@ -28,21 +28,27 @@ For an existing issuer, follow the
 
 ## Connect with one code
 
-1. From the workspace you want to share, run `veyl up`. Veyl reuses your
-   saved workspace and HTTPS endpoint on later starts. You can select a
-   workspace on first run with `--root PATH`. Select an independent Funnel
-   port using `--tailscale --public-port 443|8443|10000` (choose one number).
-   If omitted on fresh setup, Veyl selects a free authorized port. It never
-   shares another service's listener in this independent flow.
-2. In ChatGPT, add a custom MCP plugin using the `PUBLIC_MCP_URL` printed
-   by Veyl, for example `https://<host>:10000/mcp` (standard HTTPS port 443
-   has no port suffix). Select OAuth, then start the connection. Advanced
-   OAuth settings are not part of the intended workflow.
-3. The Veyl authorization page opened by ChatGPT displays a code. Run
-   `veyl connect` in another terminal and paste the code at the prompt.
-   `veyl connect CODE` also works. The prompt keeps it out of shell history.
-4. The page returns to ChatGPT automatically. The connection can now
-   discover and call its authorized tools.
+1. Run `veyl status` and copy the public HTTPS URL ending in `/mcp`
+   from the Tunnel line. Run `veyl up` only if Veyl is stopped.
+2. In ChatGPT on the web, open Plugins in the intended ChatGPT workspace.
+   For a new app, select **Add custom MCP server**, enter the URL and
+   select OAuth. For an existing app, open its connection details and
+   use the connection it already has. Start **Connect** or **Scan Tools**
+   when the page prompts for authorization.
+3. Leave the Veyl consent page open. Run `veyl connect` in a local
+   terminal and paste the code at its prompt. Review the displayed
+   callback and access. Native YOLO requires typed local approval.
+4. Wait for the browser to return to ChatGPT and for tool discovery to
+   finish. Complete the Create or Install step shown in ChatGPT. Start a
+   fresh chat in the same workspace and select `@Veyl`.
+
+`Connection approved` confirms local consent. The client must also
+exchange the browser authorization code for tokens. Check `veyl clients
+list` locally. A connected OAuth registration has an active family.
+If the browser reached ChatGPT and the registration still shows
+`active_families=0`, record the time and the error shown in that app's
+connection or scan view. Keep the existing registration for diagnosis.
+Do not paste a connection code, callback URL or token into chat.
 
 A code expires after five minutes and can be used once. Start the
 connection again if the code expires or Veyl restarts before the exchange.
@@ -61,9 +67,18 @@ and authorized tools. Native YOLO `run_command` accepts a command or argv
 and uses the same supervised runner as `exec_command`; Standard only
 accepts approved profiles. Native read-only inspection accepts explicit
 absolute paths, retaining protected-path filters. Older expiring OAuth grants
-still require reauthorization on elevation. Refresh ChatGPT's plugin catalog
-once after upgrading from an older release; direct upstream tool catalogs
-may also need refreshing when providers or grants change. Use `veyl clients list` to find the client
+still require reauthorization on elevation. A change to the default Veyl
+workspace takes effect on the next start and invalidates old access and
+refresh credentials. Use the same ChatGPT app to authorize again after
+the change. Existing TimeShift records remain owned by their original
+grant family. See [workspace and TimeShift](development/WORKSPACE_TIMESHIFT_1.0.0.md).
+
+Once the app is connected, use **Refresh** in its details after an update
+changes tool schemas, then start a fresh chat. Validate by asking
+`system_info` for the workspace and running
+`rewind {"action":"inventory"}` without a path when TimeShift is granted.
+Direct upstream tool catalogs may also need refreshing when providers
+or grants change. Use `veyl clients list` to find the client
 and `veyl clients revoke ID` to disconnect it. Older connections retain
 their existing authorization and token lifetime. The local dashboard
 remains available for optional grant inspection and legacy approval.

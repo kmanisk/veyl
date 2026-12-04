@@ -25,6 +25,7 @@ struct Input<'a> {
     path: &'a str,
     data: Option<&'a str>,
     source_path: Option<&'a str>,
+    expected_sha256: Option<&'a str>,
     #[serde(default)]
     overwrite: bool,
 }
@@ -40,6 +41,7 @@ pub(super) struct Export<'a> {
     bytes: Vec<u8>,
     overwrite: bool,
     metadata: Metadata,
+    digest: String,
 }
 fn path_valid(path: &str) -> bool {
     !path.is_empty()
@@ -72,6 +74,14 @@ impl<'a> Export<'a> {
             return Err(Rejected(INVALID));
         }
         let a = Input::deserialize(raw).map_err(|_| Rejected(INVALID))?;
+        if a.expected_sha256.is_some_and(|s| {
+            s.len() != 64
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(Rejected("Invalid expected image SHA-256"));
+        }
         let format = extension(a.path).ok_or(Rejected(INVALID))?;
         if !path_valid(a.path) || !allowed(a.path) {
             return Err(Rejected("Export path denied"));
@@ -108,6 +118,10 @@ impl<'a> Export<'a> {
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
             return Err(Rejected(INVALID));
         }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if a.expected_sha256.is_some_and(|expected| expected != digest) {
+            return Err(Rejected("Image SHA-256 mismatch"));
+        }
         let mut command = Command::new("/proc/self/exe");
         command
             .env_clear()
@@ -132,6 +146,7 @@ impl<'a> Export<'a> {
             bytes,
             overwrite: a.overwrite,
             metadata,
+            digest,
         })
     }
     pub(super) fn publish(
@@ -142,7 +157,7 @@ impl<'a> Export<'a> {
         super::write::publish_image(root, self.path, &self.bytes, self.overwrite, stage)?;
         Ok(
             json!({"path":self.path,"format":self.metadata.format,"width":self.metadata.width,"height":self.metadata.height,
-            "bytes":self.bytes.len(),"sha256":format!("{:x}",Sha256::digest(&self.bytes))}),
+            "bytes":self.bytes.len(),"sha256":self.digest}),
         )
     }
 }
@@ -227,16 +242,32 @@ fn png(data: &[u8]) -> Result<(u32, u32), &'static str> {
     let ihdr = data.get(16..29).ok_or(INVALID)?;
     let width = u32::from_be_bytes(ihdr[..4].try_into().map_err(|_| INVALID)?);
     let height = u32::from_be_bytes(ihdr[4..8].try_into().map_err(|_| INVALID)?);
-    if !dimensions(width, height) || ihdr[8] != 8 || ihdr[10..] != [0, 0, 0] {
+    if !dimensions(width, height) || ihdr[10..] != [0, 0, 0] {
         return Err(INVALID);
     }
-    let channels = match ihdr[9] {
-        2 => 3,
-        6 => 4,
+    let depth = usize::from(ihdr[8]);
+    let color = ihdr[9];
+    let channels = match (color, depth) {
+        (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
+        (2, 8 | 16) => 3,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
         _ => return Err(INVALID),
     };
-    let stride = width as usize * channels + 1;
-    let expected = stride * height as usize;
+    // Dimensions and legal sample sizes above bound every calculation.
+    let width_usize = usize::try_from(width).map_err(|_| INVALID)?;
+    let stride = width_usize
+        .checked_mul(channels * depth)
+        .ok_or(INVALID)?
+        .div_ceil(8)
+        + 1;
+    let expected = stride
+        .checked_mul(usize::try_from(height).map_err(|_| INVALID)?)
+        .ok_or(INVALID)?;
+    if u64::try_from(expected).map_err(|_| INVALID)? > MAX_DECODED + u64::from(height) {
+        return Err(INVALID);
+    }
+    let mut palette_entries = 0usize;
     let mut compressed = Vec::with_capacity(data.len());
     let mut seen = 0u8;
     let mut in_idat = false;
@@ -246,6 +277,9 @@ fn png(data: &[u8]) -> Result<(u32, u32), &'static str> {
         let payload = data.get(i + 8..i + 8 + n).ok_or(INVALID)?;
         let kind = &header[4..];
         if kind == b"IDAT" {
+            if color == 3 && palette_entries == 0 {
+                return Err(INVALID);
+            }
             in_idat = true;
             compressed.extend_from_slice(payload);
         } else if kind == b"IEND" {
@@ -257,21 +291,40 @@ fn png(data: &[u8]) -> Result<(u32, u32), &'static str> {
             if in_idat {
                 return Err(INVALID);
             }
-            let bit =
-                match kind {
-                    b"sRGB" if n == 1 && payload[0] <= 3 => 1,
-                    b"gAMA" if n == 4 && payload != [0, 0, 0, 0] => 2,
-                    b"pHYs" if n == 9 && payload[8] <= 1 => 4,
-                    b"cHRM"
-                        if n == 32
-                            && payload.as_chunks::<4>().0.iter().all(|x| {
-                                u32::from_be_bytes([x[0], x[1], x[2], x[3]]) <= 100000
-                            }) =>
-                    {
-                        8
-                    }
-                    _ => return Err(INVALID),
-                };
+            let bit = match kind {
+                b"PLTE"
+                    if color == 3 && n > 0 && n.is_multiple_of(3) && n / 3 <= (1usize << depth) =>
+                {
+                    palette_entries = n / 3;
+                    16
+                }
+                b"tRNS" if color == 3 && palette_entries > 0 && n > 0 && n <= palette_entries => 32,
+                b"tRNS"
+                    if matches!(color, 0 | 2)
+                        && n == channels * 2
+                        && payload.as_chunks::<2>().0.iter().all(|s| {
+                            let sample = usize::from(u16::from_be_bytes(*s));
+                            sample < (1usize << depth)
+                        }) =>
+                {
+                    32
+                }
+                b"sRGB" if palette_entries == 0 && n == 1 && payload[0] <= 3 => 1,
+                b"gAMA" if palette_entries == 0 && n == 4 && payload != [0, 0, 0, 0] => 2,
+                b"pHYs" if n == 9 && payload[8] <= 1 => 4,
+                b"cHRM"
+                    if palette_entries == 0
+                        && n == 32
+                        && payload
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]) <= 100000) =>
+                {
+                    8
+                }
+                _ => return Err(INVALID),
+            };
             if seen & bit != 0 {
                 return Err(INVALID);
             }
@@ -282,12 +335,15 @@ fn png(data: &[u8]) -> Result<(u32, u32), &'static str> {
     if compressed.len() < 6 {
         return Err(INVALID);
     }
-    let decoded = inflate_complete(&compressed, expected)?.ok_or(INVALID)?;
+    let mut decoded = inflate_complete(&compressed, expected)?.ok_or(INVALID)?;
     if decoded.len() != expected
         || decoded.chunks_exact(stride).any(|row| row[0] > 4)
         || compressed[compressed.len() - 4..] != adler32(&decoded).to_be_bytes()
     {
         return Err(INVALID);
+    }
+    if color == 3 {
+        validate_indices(&mut decoded, stride, width_usize, depth, palette_entries)?;
     }
     drop(decoded);
     // fdeflate accepts a complete stream followed by unused bytes. A strict
@@ -298,6 +354,67 @@ fn png(data: &[u8]) -> Result<(u32, u32), &'static str> {
     }
     Ok((width, height))
 }
+// Indexed PNG has a one-byte filter pixel regardless of packed sample depth.
+// Unfilter in-place with one previous-row slice; reject invalid palette indices
+// even if a downstream decoder would substitute a default color.
+fn validate_indices(
+    data: &mut [u8],
+    stride: usize,
+    width: usize,
+    depth: usize,
+    entries: usize,
+) -> Result<(), &'static str> {
+    let mut remaining = data;
+    let mut previous: &[u8] = &[];
+    while !remaining.is_empty() {
+        let (row, rest) = remaining.split_at_mut_checked(stride).ok_or(INVALID)?;
+        let (filter, pixels) = row.split_first_mut().ok_or(INVALID)?;
+        let mut left = 0u8;
+        let mut upper_left = 0u8;
+        for (i, byte) in pixels.iter_mut().enumerate() {
+            let up = previous.get(i).copied().unwrap_or(0);
+            let delta = match *filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => paeth(left, up, upper_left),
+                _ => return Err(INVALID),
+            };
+            *byte = byte.wrapping_add(delta);
+            left = *byte;
+            upper_left = up;
+        }
+        let samples = 8 / depth;
+        let mask = (1usize << depth) - 1;
+        for index in 0..width {
+            let byte = usize::from(*pixels.get(index / samples).ok_or(INVALID)?);
+            let shift = 8 - depth * (index % samples + 1);
+            if ((byte >> shift) & mask) >= entries {
+                return Err(INVALID);
+            }
+        }
+        previous = pixels;
+        remaining = rest;
+    }
+    Ok(())
+}
+
+fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
+    let a = i32::from(left);
+    let b = i32::from(up);
+    let c = i32::from(upper_left);
+    let p = a + b - c;
+    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        upper_left
+    }
+}
+
 fn validate(data: &[u8]) -> Result<Metadata, &'static str> {
     if data.is_empty() || data.len() > MAX_BYTES {
         return Err(INVALID);

@@ -642,7 +642,12 @@ pub(crate) fn git_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
         return Err(unsupported());
     };
     let params: &[&str] = match operation.to_str() {
-        Some("info") => &["rev-parse", "--is-inside-work-tree", "--abbrev-ref", "HEAD"],
+        Some("info") => &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        Some("root") => &["rev-parse", "--is-inside-work-tree"],
+        Some("head-ref") => &["symbolic-ref", "--quiet", "HEAD"],
+        Some("diff-unborn") => &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--"],
+        Some("tracked") => &["ls-files", "--cached", "--deduplicate", "-z"],
+        Some("ignored") => &["check-ignore", "--no-index", "--stdin", "-z"],
         Some("status") => &[
             "status",
             "--porcelain=v1",

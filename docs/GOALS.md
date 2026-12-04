@@ -260,8 +260,14 @@ Veyl invokes the configured executable in the goal workspace using the
 existing native job supervisor. It sends one UTF-8 JSON request split across
 argv elements. Concatenate the elements in order with no separators. The
 `veyl-goal-turn-v1` object includes the objective, iteration, criteria,
-roadmap, active task, last handoff and prior attempt. Context is limited to
-8 KB. Never put credentials in goal fields or argv. The adapter writes one
+roadmap, active task, last handoff and prior attempt. The Phase 6 candidate
+also supplies decisions, findings, blockers, evidence and require_review as
+additive v1 fields. Adapters should tolerate these fields and preserve the
+existing response contract. The complete encoded context remains limited to
+8 KB. An oversized handoff durably pauses the goal before dispatch; review
+and condense the stored context before an explicit retry. Never put secrets
+in goal fields: the confirmed runner receives these fields through argv and
+may send them to a model provider. The adapter writes one
 JSON object to stdout and returns 0. Send diagnostic logs to stderr. The
 optional fields below use the same shapes as the MCP goal tools.
 

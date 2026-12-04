@@ -1,8 +1,35 @@
 # CoS feature-work resident-memory budget
 
+## 1.0.0 live MCP corrective candidate
+
+Thirty CPU-6 paired starts compared the exact corrective release with the
+installed release identity. Idle RSS was 11,894 → 12,310 KiB and idle PSS
+was 9,814 → 10,233.5 KiB. The paired median RSS rose 392 KiB, with a 95%
+interval of 236–514 KiB. The RSS increase stayed within the Phase 6
+incremental tripwire and the 25 MiB absolute target. It contributes to
+the existing gap from the older soft target. Executable mappings rose by
+466 KiB in paired RSS; the heap and anonymous medians stayed flat. Both
+builds recorded zero idle CPU ticks across the 30 settling trials.
+
+The 4 KiB read geometric ratio was 1.0020, with a 90% interval of
+0.9645–1.0409, inside the original equivalence bounds. The installed
+release is the reference only for that matched correction measurement.
+The historical M8 performance workloads still use their own 0.9.6
+reference. See [live MCP closure](LIVE_1.0.0_CLOSURE.md) for their
+separate outcome and the raw artifact paths.
+
 **Owner decision — 2026-12-02.** Feature sets first; optimize later if necessary and only when the owner requests the optimization pass. This supersedes the disabled-feature idle-RSS nonincrease gate in the 2026-12-01 Phase 2 report, not the recorded measurements or any security/functional gate.
 
 ## Targets and review tripwire
+
+**Owner decision — 2026-12-03 (Phase 6):** Continue feature development despite
+per-milestone idle RSS increases of approximately 2–3 MiB; defer footprint
+optimization to a later owner-directed stage. The measured 6B.3 paired median
+increase of 2,378 KiB is explicitly accepted for continued development. For
+Phase 6, interpret the incremental review tripwire below as 3 MiB (3,072 KiB),
+not 1.5 MiB. Retain the existing 25 MiB absolute review threshold, soft
+relative target, raw evidence and all correctness/security/allocator/read
+acceptance gates. This is not production promotion approval.
 
 **Owner disposition — 2026-12-02:** Proceed with the remaining correctness and
 integration repairs toward Phase 4; perform optimization in Phase 5. The

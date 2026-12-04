@@ -46,6 +46,7 @@ pub(crate) enum Error {
     Capacity,
     CommandBusy,
     Finished,
+    Revoked,
 }
 impl Error {
     pub(crate) fn code(self) -> &'static str {
@@ -60,6 +61,7 @@ impl Error {
             Self::Capacity => "PROVIDER_SESSION_CAPACITY",
             Self::CommandBusy => "PROVIDER_COMMAND_ACTIVE",
             Self::Finished => "SESSION_FINISHED",
+            Self::Revoked => "SESSION_REVOKED",
         }
     }
 }
@@ -104,6 +106,8 @@ struct Record {
     usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     human_requests: Vec<human::Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -271,6 +275,7 @@ impl Record {
             completion: None,
             usage: None,
             human_requests: Vec::new(),
+            revoked_at: None,
         }
     }
     fn identity(&self, proof: &VerifiedTurn) -> Result<(), Error> {
@@ -280,6 +285,9 @@ impl Record {
         }
         if self.provider != c.provider || self.key_id != proof.key_id() {
             return Err(Error::ProviderMismatch);
+        }
+        if self.revoked_at.is_some() {
+            return Err(Error::Revoked);
         }
         Ok(())
     }
@@ -506,6 +514,7 @@ impl Storage {
                     || r.plan.as_ref().is_some_and(|p| !p.valid())
                     || r.completion.as_ref().is_some_and(|c| c.summary.is_empty() || c.summary.len() > 1000 || c.finished_at == 0 || r.pending.is_some())
                     || r.usage.as_ref().is_some_and(|u| u.tool_calls > r.request_number || u.recorded_results > u.tool_calls)
+                    || r.revoked_at.is_some_and(|at| at == 0 || r.pending.is_some())
                     || r.retired_transports.len() > MAX_SESSIONS
                     || r.history.last().is_none_or(|event| {
                         event.request != r.request_number || event.turn != r.turn_number
@@ -716,7 +725,7 @@ fn agents_report(registry: &Registry, index: usize) -> Value {
     let r = &registry.sessions[index];
     let sessions: Vec<_> = registry.sessions.iter().filter(|s| s.client == r.client && s.authorization == r.authorization)
         .map(|s| json!({"session_id":hex(&s.owner),"current":s.owner==r.owner,
-            "state":if s.completion.is_some() {"finished"} else if s.pending.is_some() {"handoff_pending"} else {"active"},
+            "state":if s.revoked_at.is_some() {"revoked"} else if s.completion.is_some() {"finished"} else if s.pending.is_some() {"handoff_pending"} else {"active"},
             "turn_number":s.turn_number,"request_number":s.request_number})).collect();
     json!({"delegation_enabled":false,"sessions":sessions})
 }
@@ -803,7 +812,10 @@ pub(crate) fn begin(
                 registry.sessions.len() - 1
             };
             let r = &mut registry.sessions[index];
-            r.identity(proof).map_err(|_| Error::Unverified)?;
+            r.identity(proof).map_err(|error| match error {
+                Error::Revoked => Error::Revoked,
+                _ => Error::Unverified,
+            })?;
             if r.conversation != c.conversation {
                 return Err(Error::Unverified);
             }
@@ -901,6 +913,112 @@ pub(crate) fn recover_human_requests(config:&Path,now:u64)->Result<(),Error>{
     Ok(())
 }
 
+// Local-only revocation; the registry lock linearizes it against signed
+// admission and outcome publication. Keep the record (and all old transport
+// and conversation identities) as a tombstone, never recycle the session.
+pub(crate) fn session_operator_cli(args: &[String]) -> Result<(), String> {
+    use mcp_gateway::security::audit::{AuditPhase, AuditSink};
+    const USAGE: &str = "Usage: veyl provider-sessions list --config ABSOLUTE_PATH | revoke --client CLIENT_SHA256 --session SESSION_ID --generation N --confirm --config ABSOLUTE_PATH";
+    let (action, rest) = args.split_first().ok_or(USAGE)?;
+    if matches!(action.as_str(), "--help" | "help") && rest.is_empty() {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut values = std::collections::BTreeMap::new();
+    let mut confirm = false;
+    let mut args = rest.iter();
+    while let Some(key) = args.next() {
+        if key == "--confirm" {
+            if confirm {
+                return Err(USAGE.into());
+            }
+            confirm = true;
+            continue;
+        }
+        if !matches!(key.as_str(), "--config" | "--client" | "--session" | "--generation")
+            || values.insert(key.as_str(), args.next().ok_or(USAGE)?.as_str()).is_some()
+        {
+            return Err(USAGE.into());
+        }
+    }
+    let listing = action == "list" && values.len() == 1 && !confirm;
+    let revoking = action == "revoke" && values.len() == 4 && confirm;
+    if !listing && !revoking {
+        return Err(USAGE.into());
+    }
+    let config = Path::new(values.get("--config").ok_or(USAGE)?);
+    let uid = rustix::process::geteuid().as_raw();
+    if uid == 0 || rustix::process::getuid().as_raw() != uid {
+        return Err("Local unprivileged operator required".into());
+    }
+    let floor = if revoking {
+        Some(crate::update_cli::PersistentStateFence::lock()?)
+    } else {
+        None
+    };
+    let guard = crate::http::operator::PolicyFile::try_admit(config)
+        .map_err(|_| "Private authorization storage unavailable")?;
+    let settings = guard.snapshot()?;
+    let storage = Storage::open(guard.path()).map_err(|e| e.code())?;
+    let mut registry = storage.load().map_err(|e| e.code())?;
+    let view = |record: &Record| json!({
+        "client":hex(&record.client), "session_id":hex(&record.owner),
+        "provider_id":hex(&record.provider), "generation":record.generation,
+        "revoked_at":record.revoked_at,
+        "state":if record.revoked_at.is_some() {"revoked"} else if record.completion.is_some() {"finished"} else if record.pending.is_some() {"handoff_pending"} else {"active"},
+    });
+    if listing {
+        let sessions: Vec<_> = registry.sessions.iter().map(view).collect();
+        println!("{}", json!({"sessions":sessions}));
+        return Ok(());
+    }
+    let client = mcp_gateway::core::credential::decode_sha256(values.get("--client").ok_or(USAGE)?)?;
+    let session = mcp_gateway::core::credential::decode_sha256(values.get("--session").ok_or(USAGE)?)?;
+    let generation = values.get("--generation").ok_or(USAGE)?.parse::<u64>()
+        .map_err(|_| "Invalid provider session generation")?;
+    let index = registry.sessions.iter().position(|r| r.client == client && r.owner == session)
+        .ok_or(Error::AccessDenied.code())?;
+    let record = &mut registry.sessions[index];
+    if record.generation != generation {
+        return Err("Provider session generation changed; inspect before revoking".into());
+    }
+    let floor = floor.ok_or(USAGE)?;
+    if record.revoked_at.is_some() {
+        // An explicitly reaffirmed preview tombstone also requires the fence.
+        floor.publish_revocation()?;
+        // Idempotent state inspection, not a second registry mutation or audit claim.
+        println!("{}", view(record));
+        return Ok(());
+    }
+    let now = crate::http::unix_seconds();
+    if now == 0 {
+        return Err("Clock unavailable".into());
+    }
+    let audit = settings.audit_log.as_ref().ok_or("Provider session audit required")?;
+    let sink = AuditSink::open_with_limits(audit, settings.audit_limits)
+        .map_err(|_| "Provider session audit unavailable")?;
+    let operation = format!("provider_session_revoke/{}", hex(&session));
+    let audit = |phase| sink.record_runtime_mode("local_operator", &operation, "standard", phase, now);
+    audit(AuditPhase::Intent).map_err(|_| "Provider session revocation intent unavailable")?;
+    // Commit the compatibility fence before publishing bytes that a previous
+    // reader cannot parse. A crash here may leave a conservative fence.
+    if let Err(error) = floor.publish_revocation() {
+        let _ = audit(AuditPhase::Uncertain);
+        return Err(format!("Provider session revocation not applied: {error}"));
+    }
+    #[cfg(feature = "test-hooks")]
+    crash_session_at("revocation_after_floor");
+    record.pending = None;
+    record.revoked_at = Some(now);
+    if storage.save(&registry, false, true, false).is_err() {
+        let _ = audit(AuditPhase::Uncertain);
+        return Err("Provider session revocation publication uncertain; inspect local state".into());
+    }
+    audit(AuditPhase::Success).map_err(|_| "Provider session revoked; audit outcome unavailable")?;
+    println!("{}", view(&registry.sessions[index]));
+    Ok(())
+}
+
 /// Local operator channel: no MCP route, no bearer authorization, no execution.
 pub(crate) fn operator_cli(args:&[String])->Result<(),String>{
     const USAGE:&str="usage: veyl human-requests list --config ABSOLUTE_PATH | resolve --client CLIENT_SHA256 --session SESSION_ID --id REQUEST_ID --decision approved|denied|cancelled --confirm --config ABSOLUTE_PATH";
@@ -941,6 +1059,7 @@ pub(crate) fn operator_cli(args:&[String])->Result<(),String>{
     let id=values.get("--id").ok_or(USAGE)?;
     let decision=human::RequestState::operator(values.get("--decision").ok_or(USAGE)?).map_err(|e|e.code())?;
     let record=registry.sessions.iter_mut().find(|r|hex(&r.client)==*client && hex(&r.owner)==*session).ok_or("SESSION_ACCESS_DENIED")?;
+    if record.revoked_at.is_some() { return Err(Error::Revoked.code().into()); }
     let request=record.human_requests.iter_mut().find(|r|r.id==*id).ok_or("SESSION_ACCESS_DENIED")?;
     request.resolve(decision,now,uid).map_err(|e|e.code())?;
     storage.save(&registry,false,false,true).map_err(|e|e.code())?;

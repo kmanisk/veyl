@@ -93,6 +93,57 @@ impl MutationRoot {
         &self.path
     }
 
+    pub(super) fn inventory_scope(&self, path: &str) -> Result<InventoryScope, MutationError> {
+        let requested = Path::new(path);
+        let relative = if path == "." || self.path.to_str() == Some(path) {
+            Path::new("")
+        } else {
+            if path.is_empty() || path.split('/').any(|part| matches!(part, "." | "..")) {
+                return Err(INVENTORY_SCOPE_ERROR);
+            }
+            let relative = if requested.is_absolute() {
+                requested.strip_prefix(&self.path).map_err(|_| INVENTORY_SCOPE_ERROR)?
+            } else {
+                requested
+            };
+            if relative.as_os_str().is_empty() {
+                return Err(INVENTORY_SCOPE_ERROR);
+            }
+            relative
+        };
+        let selected = self.open_inventory_path(&self.directory, relative)?;
+        let stat = fs::fstat(&selected).map_err(|_| INVENTORY_SCOPE_ERROR)?;
+        let directory = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => true,
+            FileType::RegularFile if stat.st_nlink == 1 && !path.ends_with('/') => false,
+            _ => return Err(INVENTORY_SCOPE_ERROR),
+        };
+        let scope = InventoryScope { requested: relative.to_owned(), selected, directory };
+        scope.check(self)?;
+        Ok(scope)
+    }
+
+    fn open_inventory_path(
+        &self,
+        root: &OwnedFd,
+        relative: &Path,
+    ) -> Result<OwnedFd, MutationError> {
+        let handle = fs::openat2(
+            root,
+            if relative.as_os_str().is_empty() { Path::new(".") } else { relative },
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH
+                | ResolveFlags::NO_XDEV
+                | ResolveFlags::NO_SYMLINKS
+                | ResolveFlags::NO_MAGICLINKS,
+        ).map_err(|_| INVENTORY_SCOPE_ERROR)?;
+        if self.is_protected(&fs::fstat(&handle).map_err(|_| INVENTORY_SCOPE_ERROR)?) {
+            return Err(INVENTORY_SCOPE_ERROR);
+        }
+        Ok(handle)
+    }
+
     pub(super) fn create_directory(&self, path: &str) -> Result<(), MutationError> {
         if path.is_empty()
             || path.starts_with('/')
@@ -286,6 +337,36 @@ impl MutationRoot {
         };
         target.check_directory()?;
         Ok(target)
+    }
+}
+
+const INVENTORY_SCOPE_ERROR: MutationError =
+    Rejected("TimeShift inventory requires an existing path inside the approved workspace");
+
+pub(super) struct InventoryScope {
+    requested: PathBuf,
+    selected: OwnedFd,
+    directory: bool,
+}
+
+impl InventoryScope {
+    pub(super) fn relative(&self) -> &Path {
+        if self.directory { &self.requested } else { Path::new("") }
+    }
+
+    pub(super) fn check(&self, root: &MutationRoot) -> Result<(), MutationError> {
+        let current = open_absolute_dir(root.path()).map_err(|_| INVENTORY_SCOPE_ERROR)?;
+        let identity = |fd| checked_directory_identity(fd).map_err(|_| INVENTORY_SCOPE_ERROR);
+        if identity(&current)? != identity(root.directory())? {
+            return Err(INVENTORY_SCOPE_ERROR);
+        }
+        let selected = root.open_inventory_path(&current, &self.requested)?;
+        if identity(&selected)? != identity(&self.selected)?
+            || !self.directory && fs::fstat(&selected).map_err(|_| INVENTORY_SCOPE_ERROR)?.st_nlink != 1
+        {
+            return Err(INVENTORY_SCOPE_ERROR);
+        }
+        Ok(())
     }
 }
 

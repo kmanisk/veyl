@@ -24,12 +24,22 @@ struct Call {
 }
 
 fn permitted(name: &str) -> bool {
-    matches!(Tool::parse(name), Some(
-        Tool::ReadFile | Tool::FileInfo | Tool::ListDirectory
-        | Tool::GoalGet | Tool::GoalNext | Tool::GoalList
-        | Tool::JobStatus | Tool::JobLogs | Tool::ListJobs
-        | Tool::SkillsList | Tool::SkillsRead
-    ))
+    matches!(
+        Tool::parse(name),
+        Some(
+            Tool::ReadFile
+                | Tool::FileInfo
+                | Tool::ListDirectory
+                | Tool::GoalGet
+                | Tool::GoalNext
+                | Tool::GoalList
+                | Tool::JobStatus
+                | Tool::JobLogs
+                | Tool::ListJobs
+                | Tool::SkillsList
+                | Tool::SkillsRead
+        )
+    )
 }
 
 pub(super) fn execute(
@@ -48,7 +58,10 @@ pub(super) fn execute(
     if !(1..=MAX_CALLS).contains(&batch.calls.len())
         || batch.calls.iter().any(|c| !permitted(&c.name))
     {
-        return tool_text(true, "Batch requires 1..=8 supported native read-only calls");
+        return tool_text(
+            true,
+            "Batch requires 1..=8 supported native read-only calls",
+        );
     }
     let start = Instant::now();
     let total = batch.calls.len();
@@ -76,9 +89,13 @@ pub(super) fn execute(
             break;
         }
     }
-    tool_text(stop != "complete", &json!({
-        "results":rows, "requested":total, "returned":rows.len(), "stop_reason":stop
-    }).to_string())
+    tool_text(
+        stop != "complete",
+        &json!({
+            "results":rows, "requested":total, "returned":rows.len(), "stop_reason":stop
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -90,7 +107,13 @@ mod tests {
 
     #[test]
     fn invalid_child_rejects_whole_batch_before_execution() {
-        for invalid in ["batch_read", "task_run", "write_file", "upstreams_call", "unknown"] {
+        for invalid in [
+            "batch_read",
+            "task_run",
+            "write_file",
+            "upstreams_call",
+            "unknown",
+        ] {
             let args = json!({"calls":[call("read_file"),call(invalid)]});
             let value = execute(Some(&args), |_, _| panic!("invalid batch dispatched"));
             assert_eq!(value["isError"], true);
@@ -101,12 +124,18 @@ mod tests {
     fn stops_on_child_error_and_bounds_output() {
         let args = json!({"calls":[call("read_file"),call("file_info")]});
         let mut count = 0;
-        let value = execute(Some(&args), |_, _| { count += 1; Some(tool_text(true,"denied")) });
+        let value = execute(Some(&args), |_, _| {
+            count += 1;
+            Some(tool_text(true, "denied"))
+        });
         assert_eq!(value["isError"], true);
         assert_eq!(count, 1);
-        let value = execute(Some(&args), |_, _| Some(tool_text(false, &"x".repeat(MAX_OUTPUT))));
+        let value = execute(Some(&args), |_, _| {
+            Some(tool_text(false, &"x".repeat(MAX_OUTPUT)))
+        });
         assert_eq!(value["isError"], true);
-        let result: Value = serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        let result: Value =
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(result["stop_reason"], "output_budget");
         assert_eq!(result["returned"], 0);
     }

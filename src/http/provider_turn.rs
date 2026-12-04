@@ -173,35 +173,63 @@ pub(super) fn supported(tool: Tool, client: &Client) -> bool {
                 | Tool::ProjectCheckpoint
                 | Tool::CosExecCommand
                 | Tool::CosWriteStdin
-                | Tool::CosUpdatePlan | Tool::CosSessionFinish | Tool::CosUsage | Tool::CosAgents | Tool::CosCodeMode | Tool::CosAskUser | Tool::CosUserRequestStatus | Tool::CosSaveImage
+                | Tool::CosUpdatePlan
+                | Tool::CosSessionFinish
+                | Tool::CosUsage
+                | Tool::CosAgents
+                | Tool::CosCodeMode
+                | Tool::CosAskUser
+                | Tool::CosUserRequestStatus
+                | Tool::CosSaveImage
+                | Tool::ViewImage
         )
 }
 
 fn account(client: &Client, args: Option<&Value>) -> Result<Option<u64>, Value> {
-    if !client.tools.contains(&Tool::CosUsage) { return Ok(None); }
-    args.map(provider_sessions::json_bytes).transpose().map(|n| Some(n.unwrap_or(0))).map_err(session_error)
+    if !client.tools.contains(&Tool::CosUsage) {
+        return Ok(None);
+    }
+    args.map(provider_sessions::json_bytes)
+        .transpose()
+        .map(|n| Some(n.unwrap_or(0)))
+        .map_err(session_error)
 }
 
 /// Signed reads from command- or usage-enabled clients advance the durable turn.
 /// Unsigned reads remain compatible with the existing read-only surface.
 pub(super) fn observe_signed_read(
-    state: &State, settings: &Configuration, client: &Client,
-    verified: &VerifiedTurn, transport: &str, args: Option<&Value>,
+    state: &State,
+    settings: &Configuration,
+    client: &Client,
+    verified: &VerifiedTurn,
+    transport: &str,
+    args: Option<&Value>,
 ) -> Result<Option<provider_sessions::Lease>, Value> {
-    let _gate = state.cos_commands.admission().map_err(crate::jobs::cos_exec::error)?;
+    let _gate = state
+        .cos_commands
+        .admission()
+        .map_err(crate::jobs::cos_exec::error)?;
     let now = super::unix_seconds();
     if verified.claims().expires_at <= now {
         return Err(session_error(provider_sessions::Error::Unverified));
     }
     let bytes = account(client, args)?;
-    let lease = provider_sessions::begin(state.policy.path(), verified, None, now, bytes, |owner| {
-        let owner = crate::jobs::cos_exec::Owner {
-            client: client.id.clone(), transport: transport.to_owned(),
-            turn: Some(verified.turn_digest_for(owner)), fence_owner: Some(owner), revision: settings.digest,
-        };
-        if state.cos_commands.quiesce(&client.root, &owner, true) { Ok(()) }
-        else { Err(provider_sessions::Error::CommandBusy) }
-    }).map_err(session_error)?;
+    let lease =
+        provider_sessions::begin(state.policy.path(), verified, None, now, bytes, |owner| {
+            let owner = crate::jobs::cos_exec::Owner {
+                client: client.id.clone(),
+                transport: transport.to_owned(),
+                turn: Some(verified.turn_digest_for(owner)),
+                fence_owner: Some(owner),
+                revision: settings.digest,
+            };
+            if state.cos_commands.quiesce(&client.root, &owner, true) {
+                Ok(())
+            } else {
+                Err(provider_sessions::Error::CommandBusy)
+            }
+        })
+        .map_err(session_error)?;
     if bytes.is_some() {
         Ok(Some(lease))
     } else {
@@ -210,11 +238,22 @@ pub(super) fn observe_signed_read(
     }
 }
 
-pub(super) fn finish_read(lease: Option<provider_sessions::Lease>, result: Option<Value>) -> Option<Value> {
+pub(super) fn finish_read(
+    lease: Option<provider_sessions::Lease>,
+    result: Option<Value>,
+) -> Option<Value> {
     if let Some(lease) = lease
-        && lease.finish(result.as_ref().is_some_and(|v| v["isError"] == false), result.as_ref()).is_err()
+        && lease
+            .finish(
+                result.as_ref().is_some_and(|v| v["isError"] == false),
+                result.as_ref(),
+            )
+            .is_err()
     {
-        return Some(tool_text(true, r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session outcome publication failed; inspect before retrying"}"#));
+        return Some(tool_text(
+            true,
+            r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session outcome publication failed; inspect before retrying"}"#,
+        ));
     }
     result
 }
@@ -272,60 +311,132 @@ pub(super) fn dispatch(
         None
     };
     let _command_gate = match state.cos_commands.admission() {
-        Ok(guard)=>guard,
-        Err(code)=>return crate::jobs::cos_exec::error(code),
+        Ok(guard) => guard,
+        Err(code) => return crate::jobs::cos_exec::error(code),
     };
     let now = super::unix_seconds();
-    if verified.claims().expires_at <= now { return deny(); }
+    if verified.claims().expires_at <= now {
+        return deny();
+    }
     let command_owner = |owner| crate::jobs::cos_exec::Owner {
-        client:client.id.clone(),transport:transport.to_owned(),
-        turn:Some(verified.turn_digest_for(owner)),fence_owner:Some(owner),revision:settings.digest,
+        client: client.id.clone(),
+        transport: transport.to_owned(),
+        turn: Some(verified.turn_digest_for(owner)),
+        fence_owner: Some(owner),
+        revision: settings.digest,
     };
     // The durable registry lock spans admission, checkpoint capture, mutation,
     // and outcome publication. It also serializes continuation rebinds against
     // any old frontend request, including a disconnected HTTP caller.
-    let keep_turn = matches!(tool, Tool::CosWriteStdin | Tool::CosUpdatePlan | Tool::CosUsage | Tool::CosAgents | Tool::CosAskUser | Tool::CosUserRequestStatus) ||
-        tool==Tool::ProjectCheckpoint && args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("list");
-    let bytes = match account(client,args) {
+    let keep_turn = matches!(
+        tool,
+        Tool::CosWriteStdin
+            | Tool::CosUpdatePlan
+            | Tool::CosUsage
+            | Tool::CosAgents
+            | Tool::CosAskUser
+            | Tool::CosUserRequestStatus
+    ) || tool == Tool::ProjectCheckpoint
+        && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("list");
+    let bytes = match account(client, args) {
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
-    let record = |phase| state.mutations.record_runtime_mode(&client.id, tool.name(), "standard", phase);
-    if tool.is_cos_session() && !record(super::AuditPhase::Intent) {
+    let record = |phase| {
+        state
+            .mutations
+            .record_runtime_mode(&client.id, tool.name(), "standard", phase)
+    };
+    let audit_operation = tool.is_cos_session() || tool == Tool::ViewImage;
+    if audit_operation && !record(super::AuditPhase::Intent) {
         return tool_text(true, "Audit intent unavailable");
     }
-    let mut lease = match provider_sessions::begin(state.policy.path(), verified, control, now, bytes, |owner| {
-        if state.cos_commands.quiesce(root.path(),&command_owner(owner),keep_turn) {
-            Ok(())
-        } else { Err(provider_sessions::Error::CommandBusy) }
-    }) {
+    let mut lease = match provider_sessions::begin(
+        state.policy.path(),
+        verified,
+        control,
+        now,
+        bytes,
+        |owner| {
+            if state
+                .cos_commands
+                .quiesce(root.path(), &command_owner(owner), keep_turn)
+            {
+                Ok(())
+            } else {
+                Err(provider_sessions::Error::CommandBusy)
+            }
+        },
+    ) {
         Ok(lease) => lease,
         Err(error) => {
-            if tool.is_cos_session() { let _ = record(super::AuditPhase::Failure); }
+            if audit_operation {
+                let _ = record(super::AuditPhase::Failure);
+            }
             return session_error(error);
         }
     };
     if let Some(reply) = lease.take_reply() {
         if tool.is_cos_session() && !record(super::AuditPhase::Success) {
-            return tool_text(true, r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session control published; audit outcome unavailable"}"#);
+            return tool_text(
+                true,
+                r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session control published; audit outcome unavailable"}"#,
+            );
         }
         return tool_text(false, &reply.to_string());
     }
     let owner = format!("provider-turn-v1-{}", hex(&lease.owner()));
     let request = format!("auto:{}", hex(&verified.turn_digest_for(lease.owner())));
     let result = (|| {
+        if tool == Tool::ViewImage {
+            return provider_artifact(args, &root, &allowed, cancellation, verified.claims().expires_at);
+        }
         if tool == Tool::CosSaveImage {
-            if !permits(Tool::WriteFile) || !permits(Tool::CosUsage) { return deny(); }
-            return state.mutations.save_image(args,&root,&client.id,now,(&owner,&request,&allowed),
-                verified.claims().expires_at);
+            if !permits(Tool::WriteFile) || !permits(Tool::CosUsage) {
+                return deny();
+            }
+            return state.mutations.save_image(
+                args,
+                &root,
+                &client.id,
+                now,
+                (&owner, &request, &allowed),
+                verified.claims().expires_at,
+            );
         }
         if tool == Tool::CosCodeMode {
-            return super::code_mode::dispatch(state,settings,client,&root,args,&owner,&request,&allowed,
-                verified.claims().expires_at,verified.claims().request_number,cancellation);
+            return super::code_mode::dispatch(
+                state,
+                settings,
+                client,
+                &root,
+                args,
+                &owner,
+                &request,
+                &allowed,
+                verified.claims().expires_at,
+                verified.claims().request_number,
+                cancellation,
+            );
         }
-        if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
-            return super::cos_command(state,settings,client,tool,args,command_owner(lease.owner()),
-                command_request,Some((&root,&owner,&request,&allowed,verified.claims().expires_at)),cancellation);
+        if matches!(tool, Tool::CosExecCommand | Tool::CosWriteStdin) {
+            return super::cos_command(
+                state,
+                settings,
+                client,
+                tool,
+                args,
+                command_owner(lease.owner()),
+                command_request,
+                Some((
+                    &root,
+                    &owner,
+                    &request,
+                    &allowed,
+                    verified.claims().expires_at,
+                )),
+                cancellation,
+            );
         }
         if tool == Tool::ProjectCheckpoint {
             let Some(action) = args.and_then(|a| a.get("action")).and_then(Value::as_str) else {
@@ -338,6 +449,9 @@ pub(super) fn dispatch(
                     | "recover_delete"
                     | "recover_batch_delete"
                     | "prune_dirs"
+                    | "reconstruct_subtree"
+                    | "recover_reconstruction"
+                    | "undo_reconstruction"
             );
             if mutation
                 && (!permits_grant(Tool::RewindRestore, client, state, settings, audited, now)
@@ -350,11 +464,15 @@ pub(super) fn dispatch(
                         | "preview"
                         | "preview_tree"
                         | "batch_status"
+                        | "reconstruct_status"
                         | "restore"
                         | "restore_tree"
                         | "recover_delete"
                         | "recover_batch_delete"
                         | "prune_dirs"
+                        | "reconstruct_subtree"
+                        | "recover_reconstruction"
+                        | "undo_reconstruction"
                         | "clear"
                 )
             {
@@ -369,10 +487,20 @@ pub(super) fn dispatch(
                 Some((&owner, &request, mutation)),
             );
         }
-        if tool==Tool::CosApplyPatch {
-            return state.mutations.cos_patch(args,&root,&client.id,now,
-                crate::tools::cos_patch::Permissions{read:permits(Tool::ReadFile),edit:permits(Tool::EditFile),write:permits(Tool::WriteFile)},
-                &allowed,Some((&owner,&request,&allowed)));
+        if tool == Tool::CosApplyPatch {
+            return state.mutations.cos_patch(
+                args,
+                &root,
+                &client.id,
+                now,
+                crate::tools::cos_patch::Permissions {
+                    read: permits(Tool::ReadFile),
+                    edit: permits(Tool::EditFile),
+                    write: permits(Tool::WriteFile),
+                },
+                &allowed,
+                Some((&owner, &request, &allowed)),
+            );
         }
         let Some(path) = args.and_then(|a| a.get("path")).and_then(Value::as_str) else {
             return deny();
@@ -389,16 +517,69 @@ pub(super) fn dispatch(
             (&owner, &request, &allowed),
         )
     })();
-    if lease.finish(result["isError"] == false || (tool==Tool::CosApplyPatch && result.get("isError").is_none()), Some(&result)).is_err() {
-        if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
-            let _=state.cos_commands.cancel(&client.id,transport,command_request);
+    if lease
+        .finish(
+            result["isError"] == false
+                || (tool == Tool::CosApplyPatch && result.get("isError").is_none()),
+            Some(&result),
+        )
+        .is_err()
+    {
+        if matches!(tool, Tool::CosExecCommand | Tool::CosWriteStdin) {
+            let _ = state
+                .cos_commands
+                .cancel(&client.id, transport, command_request);
         }
         return tool_text(
             true,
             r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session outcome publication failed; inspect before retrying"}"#,
         );
     }
+    if tool == Tool::ViewImage {
+        let phase = if result["isError"] == false {
+            super::AuditPhase::Success
+        } else {
+            super::AuditPhase::Failure
+        };
+        if !record(phase) {
+            return tool_text(true, "Provider artifact audit outcome unavailable");
+        }
+    }
     result
+}
+
+fn provider_artifact(
+    args: Option<&Value>,
+    root: &crate::tools::MutationRoot,
+    allowed: &impl Fn(&str) -> bool,
+    cancellation: Option<&crate::upstream::Cancellation>,
+    expires_at: u64,
+) -> Value {
+    let refused = || tool_text(true, "Provider artifact unavailable or denied");
+    let Some(args) = args.and_then(Value::as_object).filter(|args| args.len() == 2) else {
+        return refused();
+    };
+    let Some(path) = args.get("path").and_then(Value::as_str).filter(|path| {
+        !path.is_empty() && path.len() <= 1024 && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| !part.is_empty()
+                && !matches!(part, "." | ".." | ".git")
+                && !part.starts_with(".mcp-"))
+    }) else {
+        return refused();
+    };
+    let Some(digest) = args.get("provider_artifact_sha256").and_then(Value::as_str).filter(|digest| {
+        digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) else {
+        return refused();
+    };
+    let live = || super::unix_seconds() < expires_at && cancellation.is_none_or(|c| c.check().is_ok());
+    if !allowed(path) || !live() {
+        return refused();
+    }
+    match crate::tools::image_view::provider_artifact(root, path, digest) {
+        Ok(image) if live() => image,
+        _ => refused(),
+    }
 }
 
 fn session_error(error: provider_sessions::Error) -> Value {

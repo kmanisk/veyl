@@ -200,6 +200,7 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         let _runtime = unified::acquire_serve_lock(&home)?;
         crate::mode_cli::recover_global_mode(&recovery_path)?;
         crate::upstream::admin::recover_oauth_scope_rebind(&recovery_path)?;
+        crate::workspace_cli::recover(&home, &recovery_path)?;
     }
     let cfg_path = if let Some(explicit) = config_override {
         explicit
@@ -214,6 +215,8 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
     let _serve_lock = unified::acquire_serve_lock(&home)?;
     crate::mode_cli::recover_global_mode(&cfg_path)?;
     crate::upstream::admin::recover_oauth_scope_rebind(&cfg_path)?;
+    crate::workspace_cli::recover(&home, &cfg_path)?;
+    crate::workspace_cli::apply_pending(&home, &cfg_path)?;
     let (control, _socket_cleanup) = unified::bind_control_socket(&home)?;
 
     let policy = PolicyFile::lock(&cfg_path, false)?;

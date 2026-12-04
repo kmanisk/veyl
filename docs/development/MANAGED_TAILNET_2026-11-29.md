@@ -53,7 +53,7 @@ attestations. Full authenticated production acceptance is still separate.
 ## Preview identity and production cutover
 
 The earlier authenticated ChatGPT preview used
-`https://veyl.tail646579.ts.net/mcp`. That is prior live evidence. At
+`https://example-tailnet.ts.net/mcp`. That is prior live evidence. At
 this checkpoint the preview tailscaled process still owns
 `tailnet-preview`, while the default Veyl service uses the existing
 system Tailnet. The preview port 443 connection was unavailable in the
@@ -75,7 +75,7 @@ idle job store.
 3. Install the approved binary through the native updater with the old
    service stopped. The old policy still supports a verified rollback
    at this step. Then run
-   `veyl serve change-funnel-port --managed-tailnet veyl.tail646579.ts.net --public-port 443 --yes`.
+   `veyl serve change-funnel-port --managed-tailnet example-tailnet.ts.net --public-port 443 --yes`.
    Veyl starts only the private node for preflight and verifies the
    exact hostname. It retains the prior policy and registry, revokes
    old token families, and publishes a fresh issuer generation.
@@ -90,7 +90,7 @@ idle job store.
 A transaction marker keeps interrupted migrations closed.
 Repeat the same migration command if publication is interrupted.
 Returning to the old node uses the candidate's
-`veyl serve change-funnel-port --system-tailnet onyx.tail646579.ts.net --public-port 10000 --yes`
+`veyl serve change-funnel-port --system-tailnet example-tailnet.ts.net --public-port 10000 --yes`
 while the gateway is stopped. It creates a fresh OAuth generation in
 the old issuer and keeps the new and old registries as history. It
 requires fresh pairing for that generation. Use a verified compatible

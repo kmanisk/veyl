@@ -18,10 +18,20 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const PERSISTENT_FORMAT: &str = "veyl-linux-state-5";
 const LEGACY_PERSISTENT_FORMAT: &str = "veyl-linux-state-4";
+pub(crate) const PROVIDER_REVOCATION_FORMAT: &str = "veyl-linux-state-5-provider-revocation-1";
+pub(crate) const CHECKPOINT_COVERAGE_FORMAT: &str = "veyl-linux-state-5-checkpoint-coverage-1";
+pub(crate) const CHECKPOINT_METADATA_FORMAT: &str = "veyl-linux-state-5-checkpoint-metadata-1";
+pub(crate) const CHECKPOINT_PLAN_FORMAT: &str = "veyl-linux-state-5-checkpoint-plan-1";
+pub(crate) const CHECKPOINT_RECONSTRUCTION_FORMAT: &str =
+    "veyl-linux-state-5-checkpoint-reconstruction-1";
+pub(crate) const CHECKPOINT_UNDO_FORMAT: &str = "veyl-linux-state-5-checkpoint-undo-1";
+pub(crate) const RECURRING_SCHEDULE_FORMAT: &str = "veyl-linux-state-5-goal-recurrence-1";
+pub(crate) const GOAL_SCHEDULE_FORMAT: &str = "veyl-linux-state-5-goal-schedule-1";
 pub(crate) const OAUTH_PERSISTENT_FORMAT: &str = "veyl-oauth-persistent-connections-1";
 pub(crate) const MANAGED_TAILNET_FORMAT: &str = "veyl-managed-tailnet-1";
 const FORMAT_FILE: &str = "persistent-format";
-const FORWARD_HELP: &str = "Use the verified compatible bundle's veyl update --recover-forward BUNDLE";
+const FORWARD_HELP: &str =
+    "Use the verified compatible bundle's veyl update --recover-forward BUNDLE";
 const NAMES: [&str; 3] = ["veyl", "veyl-monitor", "mcp-gateway"];
 const REMOTE_LIMIT: usize = 32 * 1024 * 1024;
 const LOCAL_LIMIT: usize = 128 * 1024 * 1024;
@@ -554,20 +564,129 @@ fn restore_legacy_audit(
     crate::http::operator::verify_approvals(&settings)
 }
 
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum PersistentFloor {
+    Legacy,
+    Orchestration,
+    ProviderRevocation,
+    CheckpointCoverage,
+    CheckpointMetadata,
+    CheckpointPlan,
+    CheckpointReconstruction,
+    CheckpointUndo,
+    GoalSchedule,
+    RecurringSchedule,
+}
+
+impl PersistentFloor {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => LEGACY_PERSISTENT_FORMAT,
+            Self::Orchestration => PERSISTENT_FORMAT,
+            Self::ProviderRevocation => PROVIDER_REVOCATION_FORMAT,
+            Self::CheckpointCoverage => CHECKPOINT_COVERAGE_FORMAT,
+            Self::CheckpointMetadata => CHECKPOINT_METADATA_FORMAT,
+            Self::CheckpointPlan => CHECKPOINT_PLAN_FORMAT,
+            Self::CheckpointReconstruction => CHECKPOINT_RECONSTRUCTION_FORMAT,
+            Self::CheckpointUndo => CHECKPOINT_UNDO_FORMAT,
+            Self::GoalSchedule => GOAL_SCHEDULE_FORMAT,
+            Self::RecurringSchedule => RECURRING_SCHEDULE_FORMAT,
+        }
+    }
+}
+
+fn read_floor(root: &Path) -> Result<Option<PersistentFloor>, String> {
+    let Some((bytes, mode)) = read_owned(&root.join(FORMAT_FILE), 64)? else {
+        return Ok(None);
+    };
+    [
+        PersistentFloor::Legacy,
+        PersistentFloor::Orchestration,
+        PersistentFloor::ProviderRevocation,
+        PersistentFloor::CheckpointCoverage,
+        PersistentFloor::CheckpointMetadata,
+        PersistentFloor::CheckpointPlan,
+        PersistentFloor::CheckpointReconstruction,
+        PersistentFloor::CheckpointUndo,
+        PersistentFloor::GoalSchedule,
+        PersistentFloor::RecurringSchedule,
+    ]
+    .into_iter()
+    .find(|format| mode == 0o600 && format.name().as_bytes() == bytes)
+    .map(Some)
+    .ok_or_else(|| "Unrecognized persistent state format; use a compatible updater".into())
+}
+
+// Serialize new signed state formats with installation and recovery. The
+// lock is nonblocking, including when a capture already holds policy/store locks.
+pub(crate) struct PersistentStateFence {
+    home: PathBuf,
+    _lock: OwnedFd,
+}
+
+impl PersistentStateFence {
+    pub(crate) fn lock() -> Result<Self, String> {
+        let home = update_home()?;
+        let lock = update_lock(&home)?;
+        if let Some((root, _)) = rollback_root(&home, false)?
+            && read_journal(&home, &root)?.is_some()
+        {
+            return Err(
+                "Interrupted update; recover it before changing the persistent state format".into(),
+            );
+        }
+        Ok(Self { home, _lock: lock })
+    }
+
+    pub(crate) fn publish_revocation(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::ProviderRevocation)
+    }
+
+    pub(crate) fn publish_checkpoint_plan(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::CheckpointPlan)
+    }
+
+    pub(crate) fn publish_checkpoint_reconstruction(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::CheckpointReconstruction)
+    }
+
+    pub(crate) fn publish_checkpoint_undo(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::CheckpointUndo)
+    }
+
+    pub(crate) fn publish_goal_schedule(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::GoalSchedule)
+    }
+
+    pub(crate) fn publish_recurring_schedule(&self) -> Result<(), String> {
+        self.publish(PersistentFloor::RecurringSchedule)
+    }
+
+    pub(crate) fn into_lock(self) -> OwnedFd {
+        self._lock
+    }
+
+    fn publish(&self, floor: PersistentFloor) -> Result<(), String> {
+        let (root, _) = rollback_root(&self.home, true)?.ok_or("Cannot open rollback directory")?;
+        persist_floor(&root, floor)
+    }
+}
+
 fn state_floor(
     home: &Path,
-    rollback: &Path,
+    floor: Option<PersistentFloor>,
     policy: Option<&crate::http::operator::PolicyFile>,
 ) -> Result<bool, String> {
-    if let Some((format, mode)) = read_owned(&rollback.join(FORMAT_FILE), 64)? {
-        if mode != 0o600 || !matches!(format.as_slice(), b"veyl-linux-state-4" | b"veyl-linux-state-5") {
-            return Err("Unrecognized persistent state format; use a compatible updater".into());
-        }
+    if floor.is_some() {
         return Ok(true);
     }
     // Older updaters cannot inspect a managed OAuth profile for new durable
     // consent. Conservatively require a modern reader whenever it exists.
-    if home.join(".veyl-login/profile").try_exists().map_err(|_| "Cannot inspect managed OAuth profile")? {
+    if home
+        .join(".veyl-login/profile")
+        .try_exists()
+        .map_err(|_| "Cannot inspect managed OAuth profile")?
+    {
         return Ok(true);
     }
     policy.map_or(Ok(false), |policy| {
@@ -580,7 +699,10 @@ fn state_floor(
         snapshot.audit_log.as_deref().map_or(Ok(false), |path| {
             let mut head = path.as_os_str().to_os_string();
             head.push(".head");
-            if !Path::new(&head).try_exists().map_err(|_| "Cannot inspect audit checkpoint")? {
+            if !Path::new(&head)
+                .try_exists()
+                .map_err(|_| "Cannot inspect audit checkpoint")?
+            {
                 return Ok(false);
             }
             mcp_gateway::security::audit::AuditSink::has_schema_four_migration(path)
@@ -592,9 +714,12 @@ fn state_floor(
 fn supports_format(executable: &Path, probe: &str, format: &str) -> bool {
     let mut command = Command::new(executable);
     command.env_clear().arg(probe);
-    crate::linux_command::capture(&mut command, 64, Duration::from_secs(5))
-        .is_ok_and(|(status, output)| status.success()
-            && std::str::from_utf8(&output).is_ok_and(|output| output.trim() == format))
+    crate::linux_command::capture(&mut command, 64, Duration::from_secs(5)).is_ok_and(
+        |(status, output)| {
+            status.success()
+                && std::str::from_utf8(&output).is_ok_and(|output| output.trim() == format)
+        },
+    )
 }
 
 fn supports_current_state(executable: &Path) -> bool {
@@ -607,14 +732,16 @@ fn supports_current_state(executable: &Path) -> bool {
 // that a matching package version proves compatibility. Conservatively
 // require the new reader for existing goal state or job receipts, including
 // older unmarked development installs.
-fn orchestration_floor(root: &Path, policy: Option<&crate::http::operator::PolicyFile>) -> Result<bool, String> {
-    if let Some((bytes, mode)) = read_owned(&root.join(FORMAT_FILE), 64)? {
-        if mode != 0o600 || !matches!(bytes.as_slice(), b"veyl-linux-state-4" | b"veyl-linux-state-5") {
-            return Err("Unrecognized persistent state format".into());
-        }
-        if bytes == PERSISTENT_FORMAT.as_bytes() { return Ok(true); }
+fn orchestration_floor(
+    floor: Option<PersistentFloor>,
+    policy: Option<&crate::http::operator::PolicyFile>,
+) -> Result<bool, String> {
+    if floor.is_some_and(|floor| floor >= PersistentFloor::Orchestration) {
+        return Ok(true);
     }
-    let Some(policy) = policy else { return Ok(false); };
+    let Some(policy) = policy else {
+        return Ok(false);
+    };
     let config = policy.path();
     let mut name = OsString::from(".");
     name.push(config.file_name().ok_or("Missing policy filename")?);
@@ -668,15 +795,71 @@ fn has_persistent_oauth_connections(
 }
 
 fn has_managed_tailnet(policy: Option<&crate::http::operator::PolicyFile>) -> Result<bool, String> {
-    Ok(policy.map(|policy| policy.snapshot()).transpose()?
+    Ok(policy
+        .map(|policy| policy.snapshot())
+        .transpose()?
         .and_then(|settings| settings.tailnet)
         .is_some_and(|tailnet| tailnet.managed_node))
 }
 
-fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_tailnet: bool, orchestration: bool) -> bool {
-    (if orchestration { supports_format(executable, "--persistent-format", PERSISTENT_FORMAT) }
-        else { supports_current_state(executable) })
-        && (!managed_tailnet || supports_format(executable, "--managed-tailnet-format", MANAGED_TAILNET_FORMAT))
+fn supports_compatible_state(
+    executable: &Path,
+    persistent_oauth: bool,
+    managed_tailnet: bool,
+    orchestration: bool,
+    floor: Option<PersistentFloor>,
+) -> bool {
+    let required = |minimum| floor.is_some_and(|current| current >= minimum);
+    (if orchestration {
+        supports_format(executable, "--persistent-format", PERSISTENT_FORMAT)
+    } else {
+        supports_current_state(executable)
+    }) && (!required(PersistentFloor::ProviderRevocation)
+        || supports_format(
+            executable,
+            "--provider-session-revocation-format",
+            PROVIDER_REVOCATION_FORMAT,
+        ))
+        && (!required(PersistentFloor::CheckpointCoverage)
+            || supports_format(
+                executable,
+                "--checkpoint-coverage-format",
+                CHECKPOINT_COVERAGE_FORMAT,
+            ))
+        && (!required(PersistentFloor::CheckpointMetadata)
+            || supports_format(
+                executable,
+                "--checkpoint-metadata-format",
+                CHECKPOINT_METADATA_FORMAT,
+            ))
+        && (!required(PersistentFloor::CheckpointPlan)
+            || supports_format(
+                executable,
+                "--checkpoint-plan-format",
+                CHECKPOINT_PLAN_FORMAT,
+            ))
+        && (!required(PersistentFloor::CheckpointReconstruction)
+            || supports_format(
+                executable,
+                "--checkpoint-reconstruction-format",
+                CHECKPOINT_RECONSTRUCTION_FORMAT,
+            ))
+        && (!required(PersistentFloor::CheckpointUndo)
+            || supports_format(
+                executable,
+                "--checkpoint-undo-format",
+                CHECKPOINT_UNDO_FORMAT,
+            ))
+        && (!required(PersistentFloor::GoalSchedule)
+            || supports_format(executable, "--goal-schedule-format", GOAL_SCHEDULE_FORMAT))
+        && (!required(PersistentFloor::RecurringSchedule)
+            || supports_format(executable, "--recurring-schedule-format", RECURRING_SCHEDULE_FORMAT))
+        && (!managed_tailnet
+            || supports_format(
+                executable,
+                "--managed-tailnet-format",
+                MANAGED_TAILNET_FORMAT,
+            ))
         && (!persistent_oauth
             || supports_format(
                 executable,
@@ -685,20 +868,19 @@ fn supports_compatible_state(executable: &Path, persistent_oauth: bool, managed_
             ))
 }
 
-fn persist_floor(root: &Path, orchestration: bool) -> Result<(), String> {
-    let format = if orchestration { PERSISTENT_FORMAT } else { LEGACY_PERSISTENT_FORMAT };
-    let path = root.join(FORMAT_FILE);
-    match read_owned(&path, 64)? {
-        Some((bytes, 0o600)) if bytes == format.as_bytes() => return Ok(()),
-        Some((bytes, 0o600)) if orchestration && bytes == LEGACY_PERSISTENT_FORMAT.as_bytes() => (),
-        Some(_) => return Err("Unrecognized persistent state format".into()),
-        None => (),
-    }
+fn persist_floor(root: &Path, floor: PersistentFloor) -> Result<(), String> {
     let dir = open_operator_dir(root).map_err(|_| "Cannot open format marker directory")?;
-    let name = format!(".format-{}", crate::http::operator::revision().map_err(|_| "Cannot allocate format marker")?);
+    if read_floor(root)?.is_some_and(|current| current >= floor) {
+        // Sync again on retry in case the earlier writer stopped after rename.
+        return at::fsync(&dir).map_err(|_| "Cannot sync format marker".into());
+    }
+    let name = format!(
+        ".format-{}",
+        crate::http::operator::revision().map_err(|_| "Cannot allocate format marker")?
+    );
     let temp = std::ffi::OsStr::new(&name);
     let result = (|| {
-        write_at(&dir, temp, format.as_bytes(), 0o600)?;
+        write_at(&dir, temp, floor.name().as_bytes(), 0o600)?;
         at::renameat(&dir, temp, &dir, std::ffi::OsStr::new(FORMAT_FILE))
             .map_err(|_| "Cannot publish format marker")?;
         at::fsync(&dir).map_err(|_| "Cannot sync format marker".into())
@@ -720,22 +902,37 @@ fn check_rollback(
     journal: &Journal,
     backups: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), String> {
-    let incompatible = || format!("Rollback refused after persistent state changed. {FORWARD_HELP}");
+    let incompatible =
+        || format!("Rollback refused after persistent state changed. {FORWARD_HELP}");
     let digest = read_owned(&journal.backup_dir.join("policy.sha256"), 64)?;
     if let Some((expected, mode)) = &digest
-        && (*mode != 0o600 || policy.map(policy_digest).transpose()?.as_deref().map(str::as_bytes)
-            != Some(expected.as_slice()))
+        && (*mode != 0o600
+            || policy
+                .map(policy_digest)
+                .transpose()?
+                .as_deref()
+                .map(str::as_bytes)
+                != Some(expected.as_slice()))
     {
         return Err(incompatible());
     }
     let persistent_oauth = has_persistent_oauth_connections(policy)?;
     let managed_tailnet = has_managed_tailnet(policy)?;
-    let orchestration = orchestration_floor(root, policy)?;
-    if state_floor(home, root, policy)? || persistent_oauth || managed_tailnet || orchestration {
+    let floor = read_floor(root)?;
+    let orchestration = orchestration_floor(floor, policy)?;
+    if state_floor(home, floor, policy)? || persistent_oauth || managed_tailnet || orchestration {
         let mut verified = false;
         for path in backups {
-            if !supports_compatible_state(&path, persistent_oauth, managed_tailnet, orchestration) {
-                return Err(format!("Rollback executable cannot read the current persistent state. {FORWARD_HELP}"));
+            if !supports_compatible_state(
+                &path,
+                persistent_oauth,
+                managed_tailnet,
+                orchestration,
+                floor,
+            ) {
+                return Err(format!(
+                    "Rollback executable cannot read the current persistent state. {FORWARD_HELP}"
+                ));
             }
             verified = true;
         }
@@ -747,8 +944,12 @@ fn check_rollback(
 }
 
 // Keep the journal schema readable by the previous executable during rollback.
- // New transactions pin the exact service family in a private backup sidecar.
-fn verify_update_service_kind(home: &Path, config: Option<&Path>, journal: &Journal) -> Result<(), String> {
+// New transactions pin the exact service family in a private backup sidecar.
+fn verify_update_service_kind(
+    home: &Path,
+    config: Option<&Path>,
+    journal: &Journal,
+) -> Result<(), String> {
     if !journal.service_active {
         return Ok(());
     }
@@ -912,9 +1113,8 @@ fn write_journal(fd: &OwnedFd, j: &Journal) -> Result<(), String> {
 fn update_boundary(_phase: &str) {
     #[cfg(feature = "test-hooks")]
     if std::env::var("VEYL_TEST_UPDATE_CRASH").as_deref() == Ok(_phase) {
-        let _ = rustix::process::kill_process(
-            rustix::process::getpid(), rustix::process::Signal::KILL,
-        );
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
     }
 }
 
@@ -1176,7 +1376,13 @@ fn recover(home: &Path) -> Result<(), String> {
     write_journal(&fd, &j)?;
     update_boundary("manual_rolling_back");
     if j.service_active {
-        crate::service_cli::update_stop(home, config.as_deref(), j.service_executable.as_deref().ok_or("Missing service executable")?)?;
+        crate::service_cli::update_stop(
+            home,
+            config.as_deref(),
+            j.service_executable
+                .as_deref()
+                .ok_or("Missing service executable")?,
+        )?;
     }
     restore_legacy_audit(policy.as_ref(), &j)?;
     for dir in &j.dirs {
@@ -1217,7 +1423,9 @@ fn recover(home: &Path) -> Result<(), String> {
     drop(policy);
     if j.service_active {
         crate::service_cli::update_start(
-            home, config.as_deref(), j.service_executable
+            home,
+            config.as_deref(),
+            j.service_executable
                 .as_deref()
                 .ok_or("Missing service executable")?,
         )?;
@@ -1240,15 +1448,17 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         .filter(|journal| journal.phase != "staging")
         .ok_or("No interrupted replacement. Use update --from-dir for a stopped installation")?;
     let config = config_path(home)?;
-    let policy = config.as_ref().map(|path|
-        crate::http::operator::PolicyFile::lock(path, true)
-    ).transpose()?;
+    let policy = config
+        .as_ref()
+        .map(|path| crate::http::operator::PolicyFile::lock(path, true))
+        .transpose()?;
     if let Some(policy) = &policy {
         require_idle(policy)?;
     }
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
-    let orchestration = orchestration_floor(&root, policy.as_ref())?;
+    let floor = read_floor(&root)?;
+    let orchestration = orchestration_floor(floor, policy.as_ref())?;
     let mut stages = Vec::new();
     for dir in &journal.dirs {
         checked_dir(dir)?;
@@ -1256,41 +1466,78 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
         clean_private_dir(dir, std::ffi::OsStr::new(&name))?;
         let mut stage = PrivateStage::create(dir.join(name))?;
         let binary = stage.write("veyl", binary, 0o755)?;
-        if !supports_compatible_state(&binary, persistent_oauth, managed_tailnet, orchestration) {
-            return Err("Forward recovery executable cannot read the current persistent state".into());
+        if !supports_compatible_state(
+            &binary,
+            persistent_oauth,
+            managed_tailnet,
+            orchestration,
+            floor,
+        ) {
+            return Err(
+                "Forward recovery executable cannot read the current persistent state".into(),
+            );
         }
         stage.alias("mcp-gateway")?;
         stage.alias("veyl-monitor")?;
         stages.push(stage);
     }
-    let executables: Vec<_> = journal.dirs.iter().flat_map(|dir|
-        [dir.join("veyl"), dir.join("mcp-gateway")]
-    ).collect();
+    let executables: Vec<_> = journal
+        .dirs
+        .iter()
+        .flat_map(|dir| [dir.join("veyl"), dir.join("mcp-gateway")])
+        .collect();
     verify_update_service_kind(home, config.as_deref(), &journal)?;
     let service = crate::service_cli::recovery_target(home, config.as_deref(), &executables)?;
-    if (journal.service_active && service.as_ref().map(|(path, _)| path) != journal.service_executable.as_ref())
+    if (journal.service_active
+        && service.as_ref().map(|(path, _)| path) != journal.service_executable.as_ref())
         || (!journal.service_active && service.as_ref().is_some_and(|(_, active)| *active))
     {
         return Err("Managed service changed since update; forward recovery refused".into());
     }
-    let audit = policy.as_ref().map(|policy| {
-        let settings = policy.snapshot()?;
-        settings.audit_log.as_deref().map(|path| {
-            mcp_gateway::security::audit::AuditSink::open_with_limits(path, settings.audit_limits)
-                .map_err(|_| "Forward recovery needs a healthy audit ledger".to_owned())
-        }).transpose()
-    }).transpose()?.flatten();
-    let record = |phase| audit.as_ref().map_or(Ok(()), |audit| {
-        audit.record_runtime_mode("local_operator", "update_forward_recovery", "standard", phase,
-                                  crate::http::unix_seconds())
-            .map_err(|_| "Cannot audit forward recovery")
-    });
+    let audit = policy
+        .as_ref()
+        .map(|policy| {
+            let settings = policy.snapshot()?;
+            settings
+                .audit_log
+                .as_deref()
+                .map(|path| {
+                    mcp_gateway::security::audit::AuditSink::open_with_limits(
+                        path,
+                        settings.audit_limits,
+                    )
+                    .map_err(|_| "Forward recovery needs a healthy audit ledger".to_owned())
+                })
+                .transpose()
+        })
+        .transpose()?
+        .flatten();
+    let record = |phase| {
+        audit.as_ref().map_or(Ok(()), |audit| {
+            audit
+                .record_runtime_mode(
+                    "local_operator",
+                    "update_forward_recovery",
+                    "standard",
+                    phase,
+                    crate::http::unix_seconds(),
+                )
+                .map_err(|_| "Cannot audit forward recovery")
+        })
+    };
     record(mcp_gateway::security::audit::AuditPhase::Intent)?;
     journal.phase = "replacing".into();
     write_journal(&fd, &journal)?;
     update_boundary("forward_replacing");
     if journal.service_active {
-        crate::service_cli::update_stop(home, config.as_deref(), journal.service_executable.as_deref().ok_or("Missing service executable")?)?;
+        crate::service_cli::update_stop(
+            home,
+            config.as_deref(),
+            journal
+                .service_executable
+                .as_deref()
+                .ok_or("Missing service executable")?,
+        )?;
     }
     // Ordinary update destination checks apply to any files left by the
     // interrupted replacement, including compatibility symlink ownership.
@@ -1307,10 +1554,25 @@ fn recover_forward(home: &Path, payloads: &[Vec<u8>]) -> Result<(), String> {
     }
     drop(policy);
     if journal.service_active {
-        crate::service_cli::update_start(home, config.as_deref(), journal.service_executable.as_deref()
-                                       .ok_or("Missing service executable")?)?;
+        crate::service_cli::update_start(
+            home,
+            config.as_deref(),
+            journal
+                .service_executable
+                .as_deref()
+                .ok_or("Missing service executable")?,
+        )?;
     }
-    persist_floor(&root, supports_format(&journal.dirs[0].join("veyl"), "--persistent-format", PERSISTENT_FORMAT))?;
+    let floor = if supports_format(
+        &journal.dirs[0].join("veyl"),
+        "--persistent-format",
+        PERSISTENT_FORMAT,
+    ) {
+        PersistentFloor::Orchestration
+    } else {
+        PersistentFloor::Legacy
+    };
+    persist_floor(&root, floor)?;
     record(mcp_gateway::security::audit::AuditPhase::Success)?;
     clean_staging(&journal, &root, false)?;
     update_boundary("forward_before_clear");
@@ -1484,14 +1746,33 @@ fn install(
     let persistent_oauth = has_persistent_oauth_connections(policy.as_ref())?;
     let managed_tailnet = has_managed_tailnet(policy.as_ref())?;
     let staged_modern = supports_current_state(&changes[0].staged);
-    let orchestration = orchestration_floor(&rollback_root, policy.as_ref())?;
-    let staged_orchestration = supports_format(&changes[0].staged, "--persistent-format", PERSISTENT_FORMAT);
+    let floor = read_floor(&rollback_root)?;
+    let orchestration = orchestration_floor(floor, policy.as_ref())?;
+    let staged_orchestration =
+        supports_format(&changes[0].staged, "--persistent-format", PERSISTENT_FORMAT);
     // All three invocation names may be independent legacy binaries.
     // Do not certify a mixed bundle based solely on its primary ELF.
-    let staged_compatible = staged_modern && changes.iter().take(NAMES.len())
-        .filter(|change| !unified || change.dest.file_name().is_some_and(|name| name == "veyl"))
-        .all(|change| supports_compatible_state(&change.staged, persistent_oauth, managed_tailnet, orchestration || staged_orchestration));
-    if (state_floor(home, &rollback_root, policy.as_ref())? || persistent_oauth || managed_tailnet || orchestration || staged_orchestration) && !staged_compatible {
+    let staged_compatible = staged_modern
+        && changes
+            .iter()
+            .take(NAMES.len())
+            .filter(|change| !unified || change.dest.file_name().is_some_and(|name| name == "veyl"))
+            .all(|change| {
+                supports_compatible_state(
+                    &change.staged,
+                    persistent_oauth,
+                    managed_tailnet,
+                    orchestration || staged_orchestration,
+                    floor,
+                )
+            });
+    if (state_floor(home, floor, policy.as_ref())?
+        || persistent_oauth
+        || managed_tailnet
+        || orchestration
+        || staged_orchestration)
+        && !staged_compatible
+    {
         return Err("Staged executable cannot read the current persistent state".into());
     }
     // Recheck staged data and the original files after draining admitted calls.
@@ -1525,7 +1806,9 @@ fn install(
     }
     // No new admitted jobs can start while the exclusive policy lock is held.
     let service_now = crate::service_cli::update_target(home, config.as_deref(), &executables)?;
-    if service_now != service || crate::service_cli::update_unit(home, config.as_deref()) != service_kind {
+    if service_now != service
+        || crate::service_cli::update_unit(home, config.as_deref()) != service_kind
+    {
         return Err("Service state changed during staging; retry when idle".into());
     }
     let restart = service
@@ -1587,9 +1870,14 @@ fn install(
             })?;
         }
         verify_update_service_kind(home, config.as_deref(), &journal)?;
-        check_rollback(home, &rollback_root, rollback_policy.as_ref(), &journal,
-            changes.iter().filter_map(|change| change.backup.clone()))
-            .map_err(|reason| format!("{error}; {reason}"))?;
+        check_rollback(
+            home,
+            &rollback_root,
+            rollback_policy.as_ref(),
+            &journal,
+            changes.iter().filter_map(|change| change.backup.clone()),
+        )
+        .map_err(|reason| format!("{error}; {reason}"))?;
         if let Some(exe) = restart {
             crate::service_cli::update_stop(home, config.as_deref(), exe)
                 .map_err(|e| format!("{error}; cannot stop service for rollback: {e}"))?;
@@ -1618,7 +1906,12 @@ fn install(
         return Err(format!("{error}; previous binaries restored"));
     }
     if staged_modern {
-        persist_floor(&rollback_root, staged_orchestration)?;
+        let floor = if staged_orchestration {
+            PersistentFloor::Orchestration
+        } else {
+            PersistentFloor::Legacy
+        };
+        persist_floor(&rollback_root, floor)?;
     }
     update_boundary("installed_before_clear");
     clear_journal(&root_fd)?;
@@ -1626,6 +1919,13 @@ fn install(
         "Veyl {version} installed. Reopen existing TUI instances. Permissions and configuration unchanged."
     );
     Ok(())
+}
+
+fn update_home() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| "HOME must be absolute".into())
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
@@ -1642,10 +1942,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
         [a] if a == "--check" || a == "--reinstall" || a == "--recover" => None,
         _ => return Err(HELP.into()),
     };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("HOME must be absolute")?;
+    let home = update_home()?;
     if args == ["--recover"] {
         return recover(&home);
     }

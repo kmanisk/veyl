@@ -1,13 +1,107 @@
 # Gate 3d status
 
-**Phase 5 PARTIAL — OPEN (2026-12-03).**
-The exact 0.9.6 release is published, independently replayed and deployed.
-The original OAuth connection, plain read and both edit forms work. Phase
-5 is open pending live JSON delivery and revised schema discovery through
-the refreshed ChatGPT catalog.
-See [0.9.6 qualification](RELEASE_0.9.6_QUALIFICATION.md) for the
-release hashes, production recovery location, acceptance receipts and
-remaining limitations.
+## Veyl 1.0.0 — accepted release
+
+Linux x86-64, December 4, 2026. The qualified hook-free executable
+SHA-256 is `ee685e275a6bb305be7312debd9b96ffb90df2774197d62f2b03aad5d86f4556`.
+416 Rust test executions, 97 integration suites (593 passes, 10 expected
+skips), 37 locked V7/M8 cases, Clippy, allocator ceilings, workspace
+transactions, update/rollback and direct ChatGPT OAuth acceptance passed.
+All six pooled latency confidence bounds passed. Independent repeatability
+controls and the new post-idle p95 bound remain inconclusive; the operator
+accepted this exact artifact for local deployment and subsequently public
+release. The earlier incomplete OAuth exchange could not be attributed to
+a proven server defect. Reconnection and refresh passed on the same binary.
+Historical checkpoints below describe their own earlier candidates.
+Private evidence and rollback archives are retained outside this repository.
+
+
+## Default workspace / TimeShift candidate
+
+Source implementation complete; guarded local verification and AGY acceptance pending. See [WORKSPACE_TIMESHIFT_1.0.0.md](WORKSPACE_TIMESHIFT_1.0.0.md). Existing production 1.0.0 is unchanged.
+
+## Veyl 1.0.0 live MCP corrective candidate
+
+**PARTIAL.** Exact candidate live MCP and functional acceptance passed.
+The historical post-idle p50 performance bound remains open after a
+30-pair replay and a 120-pair run. Keep installation and publication on hold.
+
+See [live MCP closure](LIVE_1.0.0_CLOSURE.md) for the exact isolated release,
+qualification evidence and remaining approval gates. The installed 1.0.0
+service continues running the prior release-review executable
+`13f9c44dc7f378be08d570f5a7ba2bd675884879e9d5f96dc30ea8044647184f`.
+The Phase 5 lock and preceding Linux release-review evidence remain valid
+for their respective sources.
+
+## Preceding Linux release-review checkpoint
+
+**Phase 5 COMPLETE — LOCKED (2026-12-03; owner accepted).**
+**Veyl 1.0.0 Linux release review — native integration PASS (2026-12-04).**
+Production 0.9.6 remains unchanged. AGY independently qualified the 407-file
+source seal, release/hooks Rust (208/208 each), Clippy, V7 (8/8), M8 (29/29),
+allocator ceilings and 30-pair performance workloads. The exact audited
+release and hooks ELFs are 13f9c44dc7f378be08d570f5a7ba2bd675884879e9d5f96dc30ea8044647184f
+and 2d1e2d7c2bbd95a8ad57e493aca4383e704495cd981ed10c590c20c0fb483ad2.
+Four integration fixtures were corrected to distinguish release-version
+downgrade refusal from persistent-state reader refusal. Runtime source and
+dependency manifests are unchanged. ChatGPT replayed all seven affected
+suite runs against 1.0.0 and all seven against historical 0.9.6 controls:
+14/14 suites, 44 passing executions, 8 intentional hook-only skips.
+Native complete matrix replay passed 97/97 suites (593 passes, 10 intentional skips, zero failures). No deployment or publication; exact release build reconciliation and operator approval remain separate gates.
+See the release-review candidate receipt for exact evidence and environment
+limitations. Browser automation and Wayland portal/desktop control are
+deliberately deferred. Existing optional local observation remains.
+Remote MCP access to approved host-resident projects is not an external-host
+SSH project backend. Full BridgeDev retirement is a separate acceptance gate.
+
+## Historical checkpoint records (superseded)
+
+Published and running 0.9.6 (`debc3e397c2e73bc9f26cbf6dcaa22951e686a1d`).
+The refreshed original ChatGPT connector exposes the JSON read format and
+both edit forms. Independent live replay verified exact 29-byte UTF-8
+JSON, guarded single and ordered batch edits, existing OAuth, service
+identity, audit integrity, and zero unexpected restarts. The prior sealed
+qualification evidence remains intact. The new closure receipt is sealed
+separately. See [0.9.6 qualification](RELEASE_0.9.6_QUALIFICATION.md).
+Phase 5 closure applies to the accepted Linux x86-64 contract; no claim of
+full BridgeDev or CoS parity. Historical startup timeout and soft older-
+baseline RSS target remain documented limitations.
+
+**Phase 6 OPEN — 6C.1 targeted PASS (2026-12-03).**
+Candidate: `~/.local/share/veyl-development/candidates/phase6c1-opaque-restore/`.
+6B.3 qualified recovery candidate preserved. Owner accepted +2,378 KiB
+paired RSS and deferred optimization; see COS_RSS_BUDGET.md. 6C.1 fixes
+unsafe absence inference under previously opaque subtrees. All 35 targeted
+release cases, Clippy and matched read equivalence pass. Receipt SHA-256
+`ba969bfb27a43b7dfd5ef7f50c1c45753d56f07a83078c22f11c229a1437b8a9`.
+Next: 6C.2 individually ignored paths and bounded absence evidence; full
+new hooks/allocator qualification and real-provider acceptance remain open.
+Production and the Phase 5 lock are unchanged.
+
+The exact 0.9.6 release is published and deployed. The refreshed original
+connector passed exact JSON UTF-8 reads and guarded single/batch edits.
+The prior qualification and separate closure seals are retained. The
+historical startup timeout and soft RSS target remain documented limitations.
+
+**Phase 6 OPEN — 6D.3b integrated targeted PASS.** The integrated undo fence passed 61 release and 13 hook-mode cases; the original AGY seal remains retained. Expanded strict PNG export passed 27/27. Bounded due dispatch and schedule-reader compatibility passed 30 executed cases (11 hook-only skips). See [review](PHASE6C3E_INDEPENDENT_REVIEW.md), [PNG](PHASE6D1B_PNG_FORMATS.md) and [schedule](PHASE6E2_SCHEDULE_DISPATCH.md). Native window observation and explicitly confirmed local screenshot capture passed on a real private Sway session; 24/24 targeted cases after browser-fixture cleanup correction, with an additional real-browser stability replay. See [window/capture](PHASE6D3B_WINDOW_CAPTURE.md). Remote grants, browser actions, recurring schedules, exact combined full qualification and authenticated real-provider acceptance remain open. No promotion.
+
+**Historical AGY 6C.3e qualification (2026-12-04).**
+Checkpoints 6C.3c (signed reconstruction plan), 6C.3d (atomic descriptor-relative
+subtree reconstruction via NOREPLACE), and 6C.3e (guarded undo, explicit recovery,
+clear finalization, SIGKILL crash recovery, and `timeshift.rs` `"reconstructions"`
+exemption) are verified on release `d8077af2675625402b25a4f997ea8f79fc3f4cbbfa94f952d08cdee324e8c26f`
+and hooks `1b8f2bde0a2743771923e97a520cab865f72b066a4e6aa88d4b22948140e1a00`.
+Release/dev/hooks Clippy (`-D warnings`), Rust tests (`204/204` release and hooks),
+38 locked + 15 M8 + 2 V7 pins, V7 (`8/8`), M8 (`29/29`), release matrix (`46/46`,
+`225` passed, `5` intentional skips), hooks matrix (`34/34`, `296` passed, `0` skips),
+supplemental matrix (`6/6`, `33` passed, `4` intentional skips), allocator ceilings
+(`2112/5675/10815/3308` B), and 30-pair CPU6 footprint + TOST (`[0.90, 1.10]`
+vs published `0.9.6` and `6B.3`) all PASS (`rss_diff +1238 KiB` vs `0.9.6`,
+within the approved Phase 6 ~2-3 MiB budget). Because Codex CLI hit its OpenAI
+usage limit during 6C.3d/6C.3e, AGY authored 6C.3d/6C.3e directly; independent
+BridgeDev / post-reset Codex acceptance and live provider verification remain
+mandatory before promotion. See [candidate record](PHASE6_ORCHESTRATION.md).
+Next: Phase 6D (Image I/O scope review, Browser B1-B3, Desktop D1-D2). Production unchanged.
 
 **Historical Phase 5 connector follow-up (2026-12-03).** The exact
 staged 0.9.5 follow-up passed guarded build, runtime and rollback
@@ -23,7 +117,12 @@ MCP connection working. Policy unchanged, audit verified, zero unexpected
 restarts. Previous intermittent 0.9.4 timeout not reproduced; root cause
 unconfirmed. No readiness or security guard changes. See
 [release checkpoint](RELEASE_0.9.5_STAGING.md) for evidence and remaining
-package/publication/reconciliation gates.
+package/publication/reconciliation gates. **Subsequent closure:** 0.9.5
+published to GitHub and crates.io; exact release commit
+`782a3c2e95cb991cc1145e2229941cf791e10812`. Downloaded release ELF and
+registry crate verified, rendered README checked, canonical main synchronized
+with original local changes preserved. `veyl update --check` matches 0.9.5.
+Recovery and evidence retained under the release artifact directory.
 
 **Phase 5D operational requalification PASS — 2026-12-03.** The private
 Linux x86-64 bundle is ready for owner testing and approval. All seven
@@ -541,7 +640,7 @@ Pinned CoS v2.1.57 (7b1bfad61cb6c8a7ca173fc4af1ce9be221530ec); [source mapping a
 ## 0.9.2-beta — post-reboot acceptance & stale foreground crash recovery repair
 
 - **Repaired candidate:** `../release-092-r2/veyl`, SHA-256 `69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd` (test-hooks ELF in `../evidence-092-r2/veyl-test-hooks`). Fixes the operator-confirmed `SIGKILL` stale foreground route recovery defect without weakening route ownership checks: `recover_state` in `src/tailnet/managed.rs` runs only in `Node::start(&home, false)` under the exclusive `tailnet` directory flock after confirming no live socket or `tailscaled` PID, verifies `_serve` / `_serve/<current-profile>` decodes to ONLY `{"Foreground": {...}}` containing exact Veyl-owned dedicated Funnel routes (`TCP` HTTPS `443|8443|10000`, `Web` single `/` `http://127.0.0.1:<port>` pinned to `tailnet.hostname` when `managed_node=true`, `AllowFunnel` true, zero top-level `TCP`/`Web`/`AllowFunnel`/`Services`), and atomically replaces only those stale `_serve*` values with `"e30="` (`0600` temp + `fsync` + `renameat` + `fsync(dir)`). `adopt_preview`, `tailnet login` (`create=true`), `child()`, and any persistent/foreign/ambiguous route continue failing closed.
-- **Physical reboot acceptance (prior approved `46516d02...` production service):** Boot ID changed `e03987cb-b75a-4d82-81ce-7df76912f023` -> `f82a2e9b-a71e-433d-815c-aa7580572b3f`. With `Linger=yes`, `veyl.service` started at `6.653s` monotonic (`00:47:10 IST`) before login (`PID 1055`, `NRestarts=0`), managed `tailscaled` (`PID 1168`, `nF8TVXtv5e11CNTRL`, `veyl.tail646579.ts.net.`) came online in `8.019s`, all 3 public IPv4 relays (`176.58.90.{63,145,46}`) converged in `5.778s - 9.471s`, BridgeDev (`PID 1020`, `nsfYAqLgJb11CNTRL`, `:443` `/` intact) remained unaffected, audit verified (`7620` records), TimeShift (`11` files), goals (`2`), jobs (`70` completed, `8` canceled), ChatGPT client (`642c367e...`), `native_yolo` binding, and isolated post-reboot `grant_type=refresh_token` survived cleanly.
+- **Physical reboot acceptance (prior approved `46516d02...` production service):** Boot ID changed `e03987cb-b75a-4d82-81ce-7df76912f023` -> `f82a2e9b-a71e-433d-815c-aa7580572b3f`. With `Linger=yes`, `veyl.service` started at `6.653s` monotonic (`00:47:10 IST`) before login (`PID 1055`, `NRestarts=0`), managed `tailscaled` (`PID 1168`, `nF8TVXtv5e11CNTRL`, `example-tailnet.ts.net.`) came online in `8.019s`, all 3 public IPv4 relays (`176.58.90.{63,145,46}`) converged in `5.778s - 9.471s`, BridgeDev (`PID 1020`, `nsfYAqLgJb11CNTRL`, `:443` `/` intact) remained unaffected, audit verified (`7620` records), TimeShift (`11` files), goals (`2`), jobs (`70` completed, `8` canceled), ChatGPT client (`642c367e...`), `native_yolo` binding, and isolated post-reboot `grant_type=refresh_token` survived cleanly.
 - **Repaired candidate independent verification:** Clippy (`-D warnings`) 0 warnings; Rust tests `158/158` PASS in both default and `--features test-hooks`; `managed_tailnet.py` `6/6` exact-ELF + `6/6` test-hooks (`test_sigkill_recovers_persisted_foreground` & negative controls PASS); `28/28` locked pins + `68/68` foundational locked M1/M2/Pass2 checks PASS; `oauth_discovery_wire` (`4/4`), `independent_ports` (`2/2`), `dedicated_issuer_migration` (`2/2`), `shared_oauth` (`16/16`), `unified_lifecycle_e2e` (`6/6`), `oauth_funnel` (`4/5`, `1` tmpfs skip), `persistent_mode_switch` (`10/10`), `oauth_native` (`17/17`), `oauth_bounded_workspace` (`1/1`), `oauth_scoped_parity` (`1/1`), `oauth_scope_reauthorize` (`1/1`), `oauth_real_workspace` (`1/1`), `installed_upstreams` (`1/1`), `client_lifecycle` (`1/1`), `registry_cli` (`2/2`), `chatgpt_oauth_locales` (`1/1`), `http_header_hardening` (`2/2`), `direct_remote_boundary` (`2/2`), `timeshift` (`9/9`), `durable_goals` (`3/3`), `process_sessions` (`10/10`), `global_authorization` (`35/35`), `systemd_lifecycle.sh` & `unified_service.sh` PASS. Production (`46516d02...`), `main`, GitHub, and crates.io remain untouched awaiting exact-SHA sign-off on `69240a9e...`. See `../evidence-092-r2/ACCEPTANCE_REPORT_092_R2.md`.
 - **Next-version requirements (0.9.3 — not mixed into 0.9.2-beta):** Clear YOLO authorization wording explaining persistent Linux user-level access, file modification, command execution, and security boundaries (no implication of root privileges); explicit initial onboarding choices for persistent YOLO and systemd startup.
 
@@ -557,7 +656,7 @@ Candidate `../release-managed/veyl`, SHA-256 `5ca278348730b291022b45fa924ac832ad
 
 ## 2026-11-29 — Pre-handler transport diagnostics, :443 tombstone cleanup & ChatGPT connectivity root cause
 
-- **Root cause proved (within local/IPv4 observability):** Live `veyl.service` (`0dbc3b3f8e1aee680e1dca20a119ab1d4ccf1a4fb84bf83e70f3437532d42ec1`, PID `208391`) on `https://onyx.tail646579.ts.net:10000/mcp` passes TLS 1.3 (`TLS_AES_128_GCM_SHA256`), SAN/chain verification, ALPN (`h2` & `http/1.1`), HTTP/1.0, HTTP/1.1, multiplexed HTTP/2 (`0.498 s`), `HEAD`/`GET`/`OPTIONS`/`POST`, and `Expect: 100-continue` across all three public Tailscale Funnel IPv4 relays (`176.58.90.46`, `176.58.90.63`, `176.58.90.145`), emitting `VEYL_OAUTH_HTTP` trace IDs `7..21` (`0 ms` handler time). In contrast, the identical hostname works with ChatGPT on port `443` (BridgeDev currently on `:443`, and Veyl's Nov 28 OAuth session `17602cc7...` on `:443`), while both non-standard ports `:8443` and `:10000` fail ChatGPT's cloud `oauth_config` after `~30.45 s` (`HTTP 500 {"detail":"Request timeout"}`) with zero OAuth trace entries reaching Veyl. Local OS has no IPv6 default route (`IPv6: no, unavailable in OS`), so external `AAAA` (`2a00:dd80:3e::47e`, `2a00:dd80:3e::b3a`, `2a00:dd80:3e::e2c`) reachability on `:10000` was not independently probed from this host, though `:443` shares those exact `AAAA` records. External evidence and OpenAI's custom MCP connector specification indicate OpenAI's cloud discovery service requires standard HTTPS port `443`.
+- **Root cause proved (within local/IPv4 observability):** Live `veyl.service` (`0dbc3b3f8e1aee680e1dca20a119ab1d4ccf1a4fb84bf83e70f3437532d42ec1`, PID `208391`) on `https://example-tailnet.ts.net:10000/mcp` passes TLS 1.3 (`TLS_AES_128_GCM_SHA256`), SAN/chain verification, ALPN (`h2` & `http/1.1`), HTTP/1.0, HTTP/1.1, multiplexed HTTP/2 (`0.498 s`), `HEAD`/`GET`/`OPTIONS`/`POST`, and `Expect: 100-continue` across all three public Tailscale Funnel IPv4 relays (`176.58.90.46`, `176.58.90.63`, `176.58.90.145`), emitting `VEYL_OAUTH_HTTP` trace IDs `7..21` (`0 ms` handler time). In contrast, the identical hostname works with ChatGPT on port `443` (BridgeDev currently on `:443`, and Veyl's Nov 28 OAuth session `17602cc7...` on `:443`), while both non-standard ports `:8443` and `:10000` fail ChatGPT's cloud `oauth_config` after `~30.45 s` (`HTTP 500 {"detail":"Request timeout"}`) with zero OAuth trace entries reaching Veyl. Local OS has no IPv6 default route (`IPv6: no, unavailable in OS`), so external `AAAA` (`2a00:dd80:3e::47e`, `2a00:dd80:3e::b3a`, `2a00:dd80:3e::e2c`) reachability on `:10000` was not independently probed from this host, though `:443` shares those exact `AAAA` records. External evidence and OpenAI's custom MCP connector specification indicate OpenAI's cloud discovery service requires standard HTTPS port `443`.
 - **Candidate changes (`../release-chatgpt-443/veyl`, SHA-256 `bf71791abefdf8e0ce53522723db4391c5045eb402a3960ef7a7996941c55a1a`):**
   - `src/http_common/oauth_http/diagnostics.rs` & `src/http/mod.rs`: Added separate bounded opt-in `TransportDiagnostics` (`VEYL_OAUTH_HTTP_TRACE=1`, capped at 128 events, static strings only: `VEYL_OAUTH_TRANSPORT event=<...> id=<...> detail=<...>`) logging `tcp_accept`, `busy_drop`, `non_oauth_route`, and Hyper `http_error` (`timeout`, `incomplete`, `body_aborted`, `parse_or_io`) without altering the 128-slot `VEYL_OAUTH_HTTP` budget, plus a concise stderr compatibility notice when binding non-443 Tailscale Funnel ports (`8443`/`10000`).
   - `src/tailnet/oauth_provider.rs` & `src/serve_cmd.rs`: Added `clear_retired_veyl_443_tombstones` invoked only by `veyl serve change-funnel-port --public-port 443 --yes`; safely clears leftover disabled Veyl `:443` placeholders (`/veyl/*`, `/veyl-oauth/*`) via `If-Match` CAS when `/` and all foreign handlers are absent, while refusing fail-closed if BridgeDev `/` or any foreign `:443` handler is present.
@@ -572,7 +671,7 @@ Candidate `../release-oauth-discovery/veyl`, SHA-256 `0dbc3b3f8e1aee680e1dca20a1
 
 ## 2026-11-29 — Independent selectable public port candidate
 
-Supersedes the unaccepted shared Unix-socket experiment; no new proxy, privilege or service dependencies. Fresh independent setup auto-selects authorized free 443/8443/10000, or pins `--public-port PORT`. Offline `veyl serve change-funnel-port --public-port PORT --yes` uses a unique retained policy/issuer generation, revokes old tokens, retains jobs/goals/static grants, refuses conflicts, active jobs and direct runtime overrides; existing explicit legacy shared behavior retained only for backward compatibility. Exact release `../release-independent/veyl`, SHA-256 `c14f6275694eeb410e2dd3d3bdf6c25af77f33d004d8b2bf345744f8bfb91867`. Guarded release and 26/26 exact ELF focused tests PASS, process `mx1u3hpa-leze66` exit 0: independent 2/2 (repeated 8443↔10000 and exclusive 443↔10000, conflicts, stale token rejection, crash cleanup, override denial), legacy migration 2/2, shared 16/16, unified 6/6. Existing production PID 162281 on 8443; BridgeDev PID 974 on 443; port 10000 unoccupied in last LocalAPI snapshot. Intended new URL `https://onyx.tail646579.ts.net:10000/mcp`. Full locked suite, independent acceptance, live ChatGPT automatic discovery and actual reboot not verified. Await exact artifact approval for controlled local cutover; no production mutation. Prior 8443 ChatGPT discovery failure not proven to be port-specific.
+Supersedes the unaccepted shared Unix-socket experiment; no new proxy, privilege or service dependencies. Fresh independent setup auto-selects authorized free 443/8443/10000, or pins `--public-port PORT`. Offline `veyl serve change-funnel-port --public-port PORT --yes` uses a unique retained policy/issuer generation, revokes old tokens, retains jobs/goals/static grants, refuses conflicts, active jobs and direct runtime overrides; existing explicit legacy shared behavior retained only for backward compatibility. Exact release `../release-independent/veyl`, SHA-256 `c14f6275694eeb410e2dd3d3bdf6c25af77f33d004d8b2bf345744f8bfb91867`. Guarded release and 26/26 exact ELF focused tests PASS, process `mx1u3hpa-leze66` exit 0: independent 2/2 (repeated 8443↔10000 and exclusive 443↔10000, conflicts, stale token rejection, crash cleanup, override denial), legacy migration 2/2, shared 16/16, unified 6/6. Existing production PID 162281 on 8443; BridgeDev PID 974 on 443; port 10000 unoccupied in last LocalAPI snapshot. Intended new URL `https://example-tailnet.ts.net:10000/mcp`. Full locked suite, independent acceptance, live ChatGPT automatic discovery and actual reboot not verified. Await exact artifact approval for controlled local cutover; no production mutation. Prior 8443 ChatGPT discovery failure not proven to be port-specific.
 
 ## 2026-11-29 — Dedicated foreground ingress successor
 
@@ -795,7 +894,7 @@ Candidate ELF: ../release-0.8.1-beta-connect-r5/veyl, SHA-256 346e705e9c29d2bc08
 - **Production deployment & live HTTPS verification**:
   - Rollback backups saved (`pre-0.8.1-beta-connect-r3-backup/` under `~/.local/share/veyl-development/artifacts/` and updater rollback bundle `/home/onyx/.veyl-update-backups/8939763cc8d1a10d26ef66f74fb7eed3`).
   - Verified and revoked only the obsolete zero-family test ChatGPT OAuth registration (`18ad4ae021654f6ef65f81c116a2e5da77cd1e8a94b2462c990db4b4d0d987df`); upgraded cleanly via `veyl update --from-dir`; restarted `veyl.service` (`MainPID 375990`, `--shared-route-guard` `PID 375995`, `ExecStopPost` intact).
-  - Live public HTTPS `:443` probe confirmed `https://onyx.tail646579.ts.net/veyl-oauth/mcp` (`401` + `WWW-Authenticate`), PRM/AS discovery (`200`), `<h1>Connect Veyl</h1>` + `ui_locales=en-US` single-code page (`200`), `?status=` (`204`), `?continue=` (`409`), duplicate `ui_locales` rejection (`400`), immediate probe revocation leaving `oauth_registrations: []`, BridgeDev `/` (`AllowFunnel[443]=true`) & `/veyl/mcp` (`Veyl public MCP disabled`) intact, `29` jobs, static `chatgpt`/`codex`/`agy` (`yolo`), and `veyl audit verify` (`VALID`, `2964` records). Canonical `main` push, GitHub release, and `crates.io` publication remain held until operator ChatGPT verification completes.
+  - Live public HTTPS `:443` probe confirmed `https://example-tailnet.ts.net/veyl-oauth/mcp` (`401` + `WWW-Authenticate`), PRM/AS discovery (`200`), `<h1>Connect Veyl</h1>` + `ui_locales=en-US` single-code page (`200`), `?status=` (`204`), `?continue=` (`409`), duplicate `ui_locales` rejection (`400`), immediate probe revocation leaving `oauth_registrations: []`, BridgeDev `/` (`AllowFunnel[443]=true`) & `/veyl/mcp` (`Veyl public MCP disabled`) intact, `29` jobs, static `chatgpt`/`codex`/`agy` (`yolo`), and `veyl audit verify` (`VALID`, `2964` records). Canonical `main` push, GitHub release, and `crates.io` publication remain held until operator ChatGPT verification completes.
 
 ## 2026-11-28 — One-code ChatGPT onboarding candidate
 
@@ -839,7 +938,7 @@ The real ChatGPT client completed discovery and DCR on shared HTTPS :443, but it
   - Versioned `0.8.1-beta` ELF (`f8ba13a8cecb9c41...`): guarded Clippy (`0` warnings), guarded `cargo test -- --test-threads=1` (`PASS`), `tests/shared_oauth.py` (`12/12`), `tests/unified_lifecycle_e2e.py` (`6/6`), `tests/oauth_funnel.py` (`4` pass/`1` skipped bounded tmpfs), and `tests/unified_service.sh` (`UNIFIED_SYSTEMD_SERVICE_PASS`).
 - **Live production cutover & real-ingress verification**:
   - Private rollback backup saved (`0700`/`0600`) under `~/.local/share/veyl-development/artifacts/pre-0.8.1-beta-backup/`. Old `0.8.0-beta` unit (without `ExecStopPost`) stopped and uninstalled while preserving state, then `veyl up --funnel-port 443 --migrate-empty-oauth-issuer --service --no-ui` activated `veyl.service` with `ExecStart`, `ExecStopPost` (`veyl serve recover-shared-oauth`), and child `--shared-route-guard`.
-  - Real public HTTPS `:443` verification succeeded: `POST https://onyx.tail646579.ts.net/veyl-oauth/mcp` (`HTTP/2 401`, `www-authenticate: Bearer resource_metadata="https://onyx.tail646579.ts.net/.well-known/oauth-protected-resource/veyl-oauth/mcp", scope="mcp"`), RFC 9728 PRM (`200`), RFC 8414 AS (`200`), DCR registration (`201`), PKCE S256 `/veyl-oauth/oauth/authorize` consent prompt (`200`, not auto-approved, probe client immediately revoked so `oauth_registrations: []`), legacy `/veyl/mcp` (`200` `"Veyl public MCP disabled"`), and BridgeDev `/` (`404` proxy to `127.0.0.1:3000`, `AllowFunnel[443]=true` intact).
+  - Real public HTTPS `:443` verification succeeded: `POST https://example-tailnet.ts.net/veyl-oauth/mcp` (`HTTP/2 401`, `www-authenticate: Bearer resource_metadata="https://example-tailnet.ts.net/.well-known/oauth-protected-resource/veyl-oauth/mcp", scope="mcp"`), RFC 9728 PRM (`200`), RFC 8414 AS (`200`), DCR registration (`201`), PKCE S256 `/veyl-oauth/oauth/authorize` consent prompt (`200`, not auto-approved, probe client immediately revoked so `oauth_registrations: []`), legacy `/veyl/mcp` (`200` `"Veyl public MCP disabled"`), and BridgeDev `/` (`404` proxy to `127.0.0.1:3000`, `AllowFunnel[443]=true` intact).
   - Live `SIGKILL` recovery (`systemctl --user kill --kill-who=main --signal=SIGKILL veyl.service`) cleanly restarted `veyl.service` (`PID 292635` -> `292843`) with `--shared-route-guard`, live HTTPS discovery restored, `29` job dirs, `clients.pre-shared-oauth.json`, static `chatgpt`/`codex`/`agy` (`yolo`), and `veyl audit verify` (`VALID`, `2948` records) intact.
 - **Held remote actions**: Per operator instruction, canonical `main` sync/commit/push, `v0.8.1-beta` tag/GitHub release, and `crates.io` publication are held pending explicit authorization.
 
@@ -3830,7 +3929,7 @@ Implemented, tested, and published by AGY under direct authorization.
 - Zero compiler warnings, clippy clean, cargo fmt clean.
 - Installed to `/home/onyx/.local/bin/mcp-gateway` and symlink `veyl`.
 - Production policy migrated to policy_version: 3 and verified valid.
-- Local dashboard (http://127.0.0.1:7332/dashboard) and private Tailscale dashboard (https://onyx.tail646579.ts.net:9443/dashboard) operational with pairing workflow.
+- Local dashboard (http://127.0.0.1:7332/dashboard) and private Tailscale dashboard (https://example-tailnet.ts.net:9443/dashboard) operational with pairing workflow.
 - Terminal monitor utility (`veyl monitor` and `veyl-monitor`) verified with live health and clients views.
 - Tailscale Funnel on port 443 path `/veyl/mcp/...` live and verified with active ChatGPT session, tools/list discovery (25 tools), and execution.
 
@@ -3869,4 +3968,27 @@ Independently implemented and verified on `0.3.0-beta` candidate from base `329b
   - All 18 Python/Brave CDP/shell suites (`test_dashboard_preview.py`, `onboarding_browser.py`, `marketplace_install.py` `4/4` including real `rea` 6.10.1 & `rust-anything` 4.1.0 + Brave CDP UI checks, `systemd_lifecycle.sh`, `updater_lifecycle.sh`, plus `linux_features.py`, `process_sessions.py`, `product_features.py`, `runtime_bundles.py`, etc.) PASS.
   - Offline RustSec audit: `0` vulnerabilities / `0` informational across `47` advisories and `86` package versions.
 
+## Preserved local historical notes (pre-0.9.5; superseded)
 
+## 0.9.2-beta — R2 deployed and published (2026-11-30)
+
+Accepted release commit `14e9faafc92ee9a4c7b9353d7ec9e717a02d4bbb`; executable SHA-256 `69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd`. All six installed paths match; live production OAuth YOLO connection verified without re-pairing, audit valid at 7704 records, 78 terminal jobs preserved, BridgeDev unaffected. GitHub main and `v0.9.2-beta` tag verified; GitHub uploaded asset digest matches; `cargo publish --locked` passed packaged-source build and crates.io confirmed publication. Independently downloaded registry crate SHA-256 `6a9ace50607283e9d571f02ae594cce0c9c362edf097417472ef82ab93cb4dd5`.
+
+Release: https://github.com/kmanisk/veyl/releases/tag/v0.9.2-beta ; crate: https://crates.io/crates/veyl/0.9.2-beta . Verified artifact and receipts retained under `~/.local/share/veyl-development/artifacts/14e9faafc92ee9a4c7b9353d7ec9e717a02d4bbb/`. Rollback bundle `~/.veyl-update-backups/ae888829dc59ce882d0dd43b5190794d`. Physical reboot passed on predecessor binary, not separately on R2; R2 crash recovery and production update verified. One host-dependent advanced Funnel fixture remains skipped; full historical suite limitations documented. Earlier approval-pending sections below are historical. Next milestone: CoS source analysis with REA and Rust Anything; 0.9.3 onboarding requirements remain queued.
+
+## 2026-11-29 — Live ChatGPT discovery regression (8443)
+
+Automatic OAuth discovery failed in ChatGPT despite correct public metadata and anonymous MCP challenge. Forced external IPv4 Funnel relay checks all pass (3/3), independent public fetch succeeds. Nonstandard HTTPS port compatibility is the leading hypothesis, independently reported by other MCP projects; actual ChatGPT 443 confirmation still pending. See `~/.local/share/veyl-development/candidates/dedicated-ingress-091/evidence/CHATGPT_DISCOVERY_2026-11-29.md`. Standard 443 ingress must be implemented/tested without restoring the known cold-boot shared TCP vulnerability or disturbing BridgeDev. No manual advanced OAuth setup required in product acceptance; no production changes made during diagnosis. Stable baseline remains blocked.
+
+
+## 2026-11-29 — Local production recovery and pre-orchestration cleanup
+
+- Operator requested latest tested build and service recovery. Dedicated ingress candidate `~/.local/share/veyl-development/candidates/dedicated-ingress-091/release-final/veyl`, SHA-256 `2001fded9d0ab46e62984c8354169e2540c5aeef5c43cdb4c6f9c1562b214979`, verified with all 255 source entries. Offline migration to 8443 succeeded (mx1rhwa5-kdb2rs), retired old OAuth token families, retained policy/registration history and job/goal records. Native updater initially rejected failed systemd state; reset only Veyl failure state, then native update passed (mx1rimlx-imbkf9). Rollback bundle `~/.veyl-update-backups/9e77ff03a3c39f4c2629ceabe1c522e6`; do not replay retired shared issuer credentials.
+- Live Veyl PID 162281 active/enabled, zero restarts, default YOLO retained, admin 127.0.0.1:7332, dedicated foreground Funnel 8443; BridgeDev PID 974 unchanged. All six installed binary paths match exact candidate; HTTPS protected-resource discovery passed from host, unauthenticated MCP HTTP 401, audit verified 6664 records (mx1rjk6u-moesud). Real TUI LIVE, dashboard HTTP 200, historical acceptance goal revision 8 completed (mx1rk6lo-aqp0c5). Fresh ChatGPT pairing and physical reboot acceptance still pending; actual original boot error unavailable. No version bump, main promotion or publication.
+- Four merged clean local branches deleted after preserving detached historical worktrees; two missing worktree records pruned (mx1rdv2c-0nr0mv). Four dirty candidate branches and main documentation preserved. Shared target cleaned under guarded build lock (mx1rl5o6-gi4wyd; 2726 files, Cargo reported 967.0 MiB removed; target recreated empty). Both published crate archives retained and checksum-verified at `~/.local/share/veyl-development/artifacts/pre-orchestration-cache-20261129/`. Both gateways remained running. Do not base new orchestration changes on old main without integrating the verified stability source; preserve exact candidate evidence and historical locked lab.
+
+
+## 2026-11-29 — Installed 0.9.1-beta functional and BridgeDev comparison checkpoint
+
+- Live binary SHA-256 `d803266de9158960f82dd56afbd338ccf782039a8cddc08f02f11ff75b909d24`, source `c1565b4`; 80 fresh exact-installed-ELF integration tests passed, 2 historical migration skips, 0 failures. Two matched isolated loopback trials (180 + 1800 successful measured calls): native file read and directory list faster, Git status slower; mixed mean 2.929 vs 2.368 ms in larger run. Main-process CPU 320 vs 1810 ms, post-workload RSS 9.02 vs 138.92 MiB. Live process RSS 9.38 vs 287.62 MiB. See [benchmark and feature verification report](VEYL_BRIDGEDEV_BENCHMARK_2026-11-29.md) for methodology, exact receipts, raw evidence and limitations.
+- Functional/performance milestone reached, deployment certification PARTIAL: live ChatGPT Veyl connector returned internal failures after earlier successful native calls; actual service remained active without restart. Full historical independent matrix, current public reconnect, real model-provider and root-controller acceptance remain open. Preserve BridgeDev; no source/runtime changes, publication or grants modified by this verification (documentation and disposable fixtures only).

@@ -12,13 +12,13 @@ use mcp_gateway::{
         policy::{Action, ExecutionMode},
     },
 };
+use sha2::{Digest, Sha256};
 use std::{
     io::{Read, stdin},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use sha2::{Digest, Sha256};
 
 pub(super) struct Native {
     pub server: Server,
@@ -50,7 +50,11 @@ pub(super) struct Scope {
     interactive: bool,
 }
 
-fn unified_oauth_tools(settings: &Configuration, scope: Scope, yolo: bool) -> (std::collections::HashSet<Tool>, Vec<Action>) {
+fn unified_oauth_tools(
+    settings: &Configuration,
+    scope: Scope,
+    yolo: bool,
+) -> (std::collections::HashSet<Tool>, Vec<Action>) {
     use std::collections::HashSet;
     let jobs = settings.jobs.is_some();
     let skills = settings.skills.is_some();
@@ -118,7 +122,12 @@ fn unified_oauth_tools(settings: &Configuration, scope: Scope, yolo: bool) -> (s
         }
         set
     };
-    if yolo && settings.oauth.as_ref().is_some_and(|o| o.yolo_timeshift_retention_count.is_some()) {
+    if yolo
+        && settings
+            .oauth
+            .as_ref()
+            .is_some_and(|o| o.yolo_timeshift_retention_count.is_some())
+    {
         tools.extend([Tool::Rewind, Tool::RewindRestore, Tool::RewindClear]);
     }
     if !yolo && !skills {
@@ -140,26 +149,88 @@ fn eligible_client(client: &Client, now: u64, scope: Scope) -> bool {
         && now < client.expires_at
         && client.extra_roots.is_empty()
         && client.job_extra_roots.is_empty()
-        && (!(scope.commands || scope.interactive) || scope.jobs && client.job_runtime_limit_seconds<=300
-            && client.job_cpu_percent_limit<=100 && client.job_memory_bytes_limit<=268435456
-            && client.job_output_limit_bytes<=65536)
-        && client.actions.iter().all(|a| matches!(a, Action::ListTools | Action::ReadFile | Action::GoalRead | Action::GoalWrite)
-            || scope.edit && matches!(a, Action::WriteFile | Action::ApplyPatch)
-            || scope.tools && *a == Action::SearchFiles
-            || scope.jobs && matches!(a,Action::RunShortJob|Action::StartJob|Action::JobStatus|Action::JobLogs|Action::CancelJob|Action::ListJobs)
-            || scope.interactive && matches!(a,Action::ProcessStart|Action::ProcessInput|Action::ProcessResize|Action::ShellStatus|Action::ShellReset)
-            || scope.upstreams && matches!(a,Action::ListUpstreams|Action::CallUpstream))
-        && client.tools.iter().all(|t| *t == Tool::ReadFile || t.is_goal()
-            || scope.edit && matches!(t, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile)
-            || scope.tools && matches!(t, Tool::CreateDirectory | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo | Tool::SearchFiles)
-            || scope.jobs && matches!(t,Tool::RunCommand|Tool::JobStart|Tool::JobStatus|Tool::JobLogs|Tool::JobCancel|Tool::ListJobs|Tool::JobWait)
-            || scope.commands && matches!(t,Tool::ExecCommand|Tool::TaskRun)
-            || scope.interactive && matches!(t,Tool::ProcessStart|Tool::ProcessInput|Tool::ProcessResize|Tool::ShellStatus|Tool::ShellReset)
-            || scope.upstreams && matches!(t,Tool::UpstreamsList|Tool::UpstreamsCall))
+        && (!(scope.commands || scope.interactive)
+            || scope.jobs
+                && client.job_runtime_limit_seconds <= 300
+                && client.job_cpu_percent_limit <= 100
+                && client.job_memory_bytes_limit <= 268435456
+                && client.job_output_limit_bytes <= 65536)
+        && client.actions.iter().all(|a| {
+            matches!(
+                a,
+                Action::ListTools | Action::ReadFile | Action::GoalRead | Action::GoalWrite
+            ) || scope.edit && matches!(a, Action::WriteFile | Action::ApplyPatch)
+                || scope.tools && *a == Action::SearchFiles
+                || scope.jobs
+                    && matches!(
+                        a,
+                        Action::RunShortJob
+                            | Action::StartJob
+                            | Action::JobStatus
+                            | Action::JobLogs
+                            | Action::CancelJob
+                            | Action::ListJobs
+                    )
+                || scope.interactive
+                    && matches!(
+                        a,
+                        Action::ProcessStart
+                            | Action::ProcessInput
+                            | Action::ProcessResize
+                            | Action::ShellStatus
+                            | Action::ShellReset
+                    )
+                || scope.upstreams && matches!(a, Action::ListUpstreams | Action::CallUpstream)
+        })
+        && client.tools.iter().all(|t| {
+            *t == Tool::ReadFile
+                || t.is_goal()
+                || scope.edit && matches!(t, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile)
+                || scope.tools
+                    && matches!(
+                        t,
+                        Tool::CreateDirectory
+                            | Tool::ListDirectory
+                            | Tool::DirectoryTree
+                            | Tool::FileInfo
+                            | Tool::SearchFiles
+                    )
+                || scope.jobs
+                    && matches!(
+                        t,
+                        Tool::RunCommand
+                            | Tool::JobStart
+                            | Tool::JobStatus
+                            | Tool::JobLogs
+                            | Tool::JobCancel
+                            | Tool::ListJobs
+                            | Tool::JobWait
+                    )
+                || scope.commands && matches!(t, Tool::ExecCommand | Tool::TaskRun)
+                || scope.interactive
+                    && matches!(
+                        t,
+                        Tool::ProcessStart
+                            | Tool::ProcessInput
+                            | Tool::ProcessResize
+                            | Tool::ShellStatus
+                            | Tool::ShellReset
+                    )
+                || scope.upstreams && matches!(t, Tool::UpstreamsList | Tool::UpstreamsCall)
+        })
 }
 
-pub(super) fn job_owner(identity:&Identity)->String{
-    let digest=Sha256::digest(serde_json::json!(["veyl-oauth-job-owner-v1",identity.local_client,identity.oauth_client,identity.family]).to_string().as_bytes());
+pub(super) fn job_owner(identity: &Identity) -> String {
+    let digest = Sha256::digest(
+        serde_json::json!([
+            "veyl-oauth-job-owner-v1",
+            identity.local_client,
+            identity.oauth_client,
+            identity.family
+        ])
+        .to_string()
+        .as_bytes(),
+    );
     format!("oauth-job-v1-{digest:x}")
 }
 
@@ -191,8 +262,14 @@ pub(crate) fn unified_state_binding(
     settings: &Configuration,
     config_path: &Path,
 ) -> Result<(String, (u64, u64)), String> {
-    let oauth = settings.oauth.as_ref().ok_or("Unified OAuth settings missing")?;
-    let workspace = settings.workspace.as_ref().ok_or("Unified OAuth workspace missing")?;
+    let oauth = settings
+        .oauth
+        .as_ref()
+        .ok_or("Unified OAuth settings missing")?;
+    let workspace = settings
+        .workspace
+        .as_ref()
+        .ok_or("Unified OAuth workspace missing")?;
     let root_meta = std::fs::symlink_metadata(workspace).map_err(|_| "Root unavailable")?;
     if !root_meta.is_dir() {
         return Err("Root unavailable".into());
@@ -204,7 +281,9 @@ pub(crate) fn unified_state_binding(
     }
     let durable_id = DurableObjectId::probe(&root_fd, &root_stat)
         .map_err(|_| "Root filesystem identity unavailable")?;
-    let config_canonical = config_path.canonicalize().map_err(|_| "Policy unavailable")?;
+    let config_canonical = config_path
+        .canonicalize()
+        .map_err(|_| "Policy unavailable")?;
     let binding = compute_unified_binding(
         &config_canonical,
         &settings.oauth_binding_digest,
@@ -221,7 +300,10 @@ impl Native {
         // transaction. Failure to read policy must not block revocation.
         let current = state.policy.read().ok();
         if current.is_none() && self.unified {
-            return simple(StatusCode::SERVICE_UNAVAILABLE, "Authorization state unavailable");
+            return simple(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Authorization state unavailable",
+            );
         }
         let selected = current.as_ref().and_then(|(_, settings)| {
             self.client_index(settings, unix_seconds())
@@ -235,10 +317,14 @@ impl Native {
             .and_then(|(_, settings)| settings.jobs.as_ref())
             .map_or((None, false), |(_, profiles)| {
                 if self.unified {
-                    let (summary, interactive) = profiles.unified_oauth_summary(self.workspace_interactive);
+                    let (summary, interactive) =
+                        profiles.unified_oauth_summary(self.workspace_interactive);
                     (Some(summary), interactive)
                 } else {
-                    (profiles.oauth_summary(self.workspace_interactive).ok(), self.workspace_interactive)
+                    (
+                        profiles.oauth_summary(self.workspace_interactive).ok(),
+                        self.workspace_interactive,
+                    )
                 }
             });
         let providers = if let Some(client) = selected {
@@ -255,13 +341,15 @@ impl Native {
         };
         let eligible = (selected.is_some() || unified_ok)
             && state.mutations.available()
-            && (self.unified || !self.workspace_jobs
+            && (self.unified
+                || !self.workspace_jobs
                 || profiles.is_some()
                     && state
                         .jobs
                         .as_ref()
                         .is_some_and(crate::jobs::Jobs::oauth_launch_available))
-            && (self.unified || !self.workspace_interactive
+            && (self.unified
+                || !self.workspace_interactive
                 || state
                     .jobs
                     .as_ref()
@@ -383,29 +471,54 @@ impl Native {
         let generation = match current.as_ref().filter(|_| self.unified) {
             Some((policy, _)) => match policy.authorization_generation() {
                 Ok(value) => Some(value.unwrap_or_else(|| "legacy".to_owned())),
-                Err(_) => return simple(StatusCode::SERVICE_UNAVAILABLE, "Authorization generation unavailable"),
+                Err(_) => {
+                    return simple(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Authorization generation unavailable",
+                    );
+                }
             },
             None => None,
         };
         self.server.local_consent_with_generation(
-            bytes, eligible, scope, yolo_scope, default_mode, generation.as_deref(),
+            bytes,
+            eligible,
+            scope,
+            yolo_scope,
+            default_mode,
+            generation.as_deref(),
         )
     }
-    pub fn open(origin: &str, settings: &Configuration, config_path: &Path, automated: Option<serde_json::Value>, funnel:bool) -> Result<Self, String> {
+    pub fn open(
+        origin: &str,
+        settings: &Configuration,
+        config_path: &Path,
+        automated: Option<serde_json::Value>,
+        funnel: bool,
+    ) -> Result<Self, String> {
         // Public ingress is selected only by automated onboarding after
         // provider preflight, never by the raw preview CLI.
         let uri: hyper::Uri = origin.parse().map_err(|_| "Invalid preview origin")?;
-        if (if funnel {automated.is_none() || uri.host().is_none_or(|h|!h.ends_with(".ts.net")) || !matches!(uri.port_u16(),Some(8443|10000))}
-            else {uri.host().is_none_or(|host| !host.ends_with(".example"))})
-            || settings.tailnet.is_some()
+        if (if funnel {
+            automated.is_none()
+                || uri.host().is_none_or(|h| !h.ends_with(".ts.net"))
+                || !matches!(uri.port_u16(), Some(8443 | 10000))
+        } else {
+            uri.host().is_none_or(|host| !host.ends_with(".example"))
+        }) || settings.tailnet.is_some()
             || settings.admin_listen.is_none_or(|addr| addr.port() != 0)
         {
             return Err("OAuth requires the selected isolated origin, no legacy tunnel and an ephemeral admin port".into());
         }
         let legacy_operator = automated.is_none();
-        let mut config = if let Some(config) = automated { config } else {
+        let mut config = if let Some(config) = automated {
+            config
+        } else {
             let mut bytes = Vec::new();
-            stdin().take(16_385).read_to_end(&mut bytes).map_err(|_| "Cannot read preview config")?;
+            stdin()
+                .take(16_385)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "Cannot read preview config")?;
             if bytes.len() > 16_384 {
                 return Err("Preview config too large".into());
             }
@@ -413,46 +526,109 @@ impl Native {
         };
         let object = config.as_object_mut().ok_or("Invalid preview config")?;
         let state_dir = object.remove("state_dir");
-        let managed_login = object.remove("managed_login").map(|v|v.as_bool().ok_or("Invalid managed login option")).transpose()?.unwrap_or(false);
-        let workspace_edit = object.remove("workspace_edit").map(|v|v.as_bool().ok_or("Invalid workspace edit option")).transpose()?.unwrap_or(false);
-        let workspace_tools = object.remove("workspace_tools").map(|v|v.as_bool().ok_or("Invalid workspace tools option")).transpose()?.unwrap_or(false);
-        let workspace_jobs = object.remove("workspace_jobs").map(|v|v.as_bool().ok_or("Invalid workspace jobs option")).transpose()?.unwrap_or(false);
-        let workspace_commands=object.remove("workspace_commands").map(|v|v.as_bool().ok_or("Invalid workspace command option")).transpose()?.unwrap_or(false);
-        let workspace_interactive=object.remove("workspace_interactive").map(|v|v.as_bool().ok_or("Invalid workspace interactive option")).transpose()?.unwrap_or(false);
-        if managed_login && (legacy_operator || !funnel || state_dir.is_none() || !settings.managed) {
+        let managed_login = object
+            .remove("managed_login")
+            .map(|v| v.as_bool().ok_or("Invalid managed login option"))
+            .transpose()?
+            .unwrap_or(false);
+        let workspace_edit = object
+            .remove("workspace_edit")
+            .map(|v| v.as_bool().ok_or("Invalid workspace edit option"))
+            .transpose()?
+            .unwrap_or(false);
+        let workspace_tools = object
+            .remove("workspace_tools")
+            .map(|v| v.as_bool().ok_or("Invalid workspace tools option"))
+            .transpose()?
+            .unwrap_or(false);
+        let workspace_jobs = object
+            .remove("workspace_jobs")
+            .map(|v| v.as_bool().ok_or("Invalid workspace jobs option"))
+            .transpose()?
+            .unwrap_or(false);
+        let workspace_commands = object
+            .remove("workspace_commands")
+            .map(|v| v.as_bool().ok_or("Invalid workspace command option"))
+            .transpose()?
+            .unwrap_or(false);
+        let workspace_interactive = object
+            .remove("workspace_interactive")
+            .map(|v| v.as_bool().ok_or("Invalid workspace interactive option"))
+            .transpose()?
+            .unwrap_or(false);
+        if managed_login && (legacy_operator || !funnel || state_dir.is_none() || !settings.managed)
+        {
             return Err("Managed OAuth login requires explicit Funnel onboarding".into());
         }
-        if workspace_commands && !workspace_jobs {return Err("Dynamic commands require explicit workspace jobs".into());}
-        if workspace_interactive && !workspace_jobs {return Err("Interactive sessions require explicit workspace jobs".into());}
-        let workspace_upstreams=object.remove("workspace_upstreams").map(|v|v.as_bool().ok_or("Invalid workspace upstream option")).transpose()?.unwrap_or(false);
-        let funnel_advanced=object.remove("funnel_advanced").map(|v|v.as_bool().ok_or("Invalid advanced Funnel option")).transpose()?.unwrap_or(false);
-        if funnel_advanced != (funnel && (workspace_jobs || workspace_upstreams)) || funnel_advanced && legacy_operator {
-            return Err("Advanced public capabilities require explicit managed Funnel onboarding".into());
+        if workspace_commands && !workspace_jobs {
+            return Err("Dynamic commands require explicit workspace jobs".into());
+        }
+        if workspace_interactive && !workspace_jobs {
+            return Err("Interactive sessions require explicit workspace jobs".into());
+        }
+        let workspace_upstreams = object
+            .remove("workspace_upstreams")
+            .map(|v| v.as_bool().ok_or("Invalid workspace upstream option"))
+            .transpose()?
+            .unwrap_or(false);
+        let funnel_advanced = object
+            .remove("funnel_advanced")
+            .map(|v| v.as_bool().ok_or("Invalid advanced Funnel option"))
+            .transpose()?
+            .unwrap_or(false);
+        if funnel_advanced != (funnel && (workspace_jobs || workspace_upstreams))
+            || funnel_advanced && legacy_operator
+        {
+            return Err(
+                "Advanced public capabilities require explicit managed Funnel onboarding".into(),
+            );
         }
         if workspace_upstreams && (legacy_operator || state_dir.is_none() || !settings.managed) {
             return Err("Workspace upstreams require explicit durable onboarding".into());
         }
-        if workspace_upstreams==settings.upstreams.empty(){return Err("Resume with the exact configured workspace upstream option".into());}
-        if (workspace_jobs || workspace_interactive) && (legacy_operator || state_dir.is_none() || !settings.managed) {
+        if workspace_upstreams == settings.upstreams.empty() {
+            return Err("Resume with the exact configured workspace upstream option".into());
+        }
+        if (workspace_jobs || workspace_interactive)
+            && (legacy_operator || state_dir.is_none() || !settings.managed)
+        {
             return Err("Workspace jobs require explicit durable onboarding".into());
         }
-        if !managed_login && workspace_jobs != settings.jobs.is_some() {return Err("Resume with the exact configured workspace jobs option".into());}
-        if managed_login && settings.jobs.is_none() {return Err("Managed OAuth login requires private job configuration".into());}
-        if let Some((path,profiles))=&settings.jobs {
-            if path!=&config_path.parent().ok_or("Missing profile")?.join("jobs") {
+        if !managed_login && workspace_jobs != settings.jobs.is_some() {
+            return Err("Resume with the exact configured workspace jobs option".into());
+        }
+        if managed_login && settings.jobs.is_none() {
+            return Err("Managed OAuth login requires private job configuration".into());
+        }
+        if let Some((path, profiles)) = &settings.jobs {
+            if path != &config_path.parent().ok_or("Missing profile")?.join("jobs") {
                 return Err("OAuth jobs require dedicated private job state".into());
             }
             profiles.oauth_summary(workspace_interactive)?;
         }
-        if workspace_tools && !workspace_edit {return Err("Workspace tools requires explicit editing profile".into());}
+        if workspace_tools && !workspace_edit {
+            return Err("Workspace tools requires explicit editing profile".into());
+        }
         if workspace_edit && (legacy_operator || state_dir.is_none()) {
             return Err("Workspace editing requires explicit durable onboarding".into());
         }
-        let initialize = object.remove("initialize_state").map(|v| v.as_bool().ok_or("Invalid initialization option")).transpose()?.unwrap_or(false);
-        if initialize && state_dir.is_none() { return Err("State directory required for initialization".into()); }
-        let operator = config["operator_token"].as_str().and_then(super::admission::token_digest).ok_or("Invalid operator credential")?;
+        let initialize = object
+            .remove("initialize_state")
+            .map(|v| v.as_bool().ok_or("Invalid initialization option"))
+            .transpose()?
+            .unwrap_or(false);
+        if initialize && state_dir.is_none() {
+            return Err("State directory required for initialization".into());
+        }
+        let operator = config["operator_token"]
+            .as_str()
+            .and_then(super::admission::token_digest)
+            .ok_or("Invalid operator credential")?;
         if settings.clients.iter().any(|c| c.has_digest(&operator)) {
-            return Err("OAuth preview operator credential must be distinct from native client credentials".into());
+            return Err(
+                "OAuth preview operator credential must be distinct from native client credentials"
+                    .into(),
+            );
         }
         let scope = Scope {
             edit: workspace_edit,
@@ -462,40 +638,84 @@ impl Native {
             commands: workspace_commands,
             interactive: workspace_interactive,
         };
-        let client = settings.clients.iter().find(|c| Some(c.id.as_str()) == config["local_fixture_client"].as_str() && eligible_client(c, unix_seconds(), scope))
+        let client = settings
+            .clients
+            .iter()
+            .find(|c| {
+                Some(c.id.as_str()) == config["local_fixture_client"].as_str()
+                    && eligible_client(c, unix_seconds(), scope)
+            })
             .ok_or("OAuth preview requires an eligible scoped Standard client")?;
-        if workspace_commands != (client.tools.contains(&Tool::ExecCommand) && client.tools.contains(&Tool::TaskRun)){
+        if workspace_commands
+            != (client.tools.contains(&Tool::ExecCommand) && client.tools.contains(&Tool::TaskRun))
+        {
             return Err("Resume with the exact configured workspace command option".into());
         }
-        if workspace_interactive != [Tool::ProcessStart,Tool::ProcessInput,Tool::ProcessResize,Tool::ShellStatus,Tool::ShellReset].iter().all(|t|client.tools.contains(t)) {
+        if workspace_interactive
+            != [
+                Tool::ProcessStart,
+                Tool::ProcessInput,
+                Tool::ProcessResize,
+                Tool::ShellStatus,
+                Tool::ShellReset,
+            ]
+            .iter()
+            .all(|t| client.tools.contains(t))
+        {
             return Err("Resume with the exact configured workspace interactive option".into());
         }
         let bounded_workspace = funnel && (workspace_edit || workspace_jobs);
         if bounded_workspace {
-            mcp_gateway::security::linux_fs::bounded_oauth_workspace(&client.root).map_err(|e| e.to_string())?;
+            mcp_gateway::security::linux_fs::bounded_oauth_workspace(&client.root)
+                .map_err(|e| e.to_string())?;
         }
-        if workspace_upstreams {settings.upstreams.oauth_summary(&client.upstreams)?;}
+        if workspace_upstreams {
+            settings.upstreams.oauth_summary(&client.upstreams)?;
+        }
         if !legacy_operator {
-            let profile=config_path.parent().ok_or("Missing profile")?;
-            if client.root.starts_with(profile)||profile.starts_with(&client.root)
-                || settings.audit_log.as_deref()!=Some(profile.join("audit/events.jsonl").as_path())
-            {return Err("Onboarded workspace and private profile must remain separate".into());}
+            let profile = config_path.parent().ok_or("Missing profile")?;
+            if client.root.starts_with(profile)
+                || profile.starts_with(&client.root)
+                || settings.audit_log.as_deref()
+                    != Some(profile.join("audit/events.jsonl").as_path())
+            {
+                return Err("Onboarded workspace and private profile must remain separate".into());
+            }
         }
-        let durable_policy = state_dir.as_ref().map(|_|settings.digest);
+        let durable_policy = state_dir.as_ref().map(|_| settings.digest);
         let mut durable_root = None;
         let mut durable_state_dir = None;
         let server = if let Some(directory) = state_dir {
             let dir = Path::new(directory.as_str().ok_or("Invalid state directory")?);
-            let canonical = dir.canonicalize().map_err(|_| "State directory unavailable")?;
-            let overlaps = |a: &Path,b: &Path| a.starts_with(b) || b.starts_with(a);
-            if dir != canonical || settings.clients.len()!=1
-                || overlaps(dir,&client.root) || overlaps(dir,&config_path.canonicalize().map_err(|_|"Policy unavailable")?)
-                || settings.audit_log.as_ref().and_then(|p|p.parent()).is_none_or(|p|overlaps(dir,p))
-                || settings.job_state_path().is_some_and(|p|overlaps(dir,p))
-            { return Err("Durable preview requires separate private state and one scoped client".into()); }
+            let canonical = dir
+                .canonicalize()
+                .map_err(|_| "State directory unavailable")?;
+            let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+            if dir != canonical
+                || settings.clients.len() != 1
+                || overlaps(dir, &client.root)
+                || overlaps(
+                    dir,
+                    &config_path
+                        .canonicalize()
+                        .map_err(|_| "Policy unavailable")?,
+                )
+                || settings
+                    .audit_log
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .is_none_or(|p| overlaps(dir, p))
+                || settings.job_state_path().is_some_and(|p| overlaps(dir, p))
+            {
+                return Err(
+                    "Durable preview requires separate private state and one scoped client".into(),
+                );
+            }
             durable_state_dir = Some(canonical);
             let root = std::fs::symlink_metadata(&client.root).map_err(|_| "Root unavailable")?;
-            if !root.is_dir() { return Err("Root unavailable".into()); }
+            if !root.is_dir() {
+                return Err("Root unavailable".into());
+            }
             let root_fd = open_absolute_dir(&client.root).map_err(|_| "Root unavailable")?;
             let root_stat = rustix::fs::fstat(&root_fd).map_err(|_| "Root unavailable")?;
             if (root_stat.st_dev, root_stat.st_ino) != (root.dev(), root.ino()) {
@@ -503,21 +723,59 @@ impl Native {
             }
             let durable_id = DurableObjectId::probe(&root_fd, &root_stat)
                 .map_err(|_| "Root filesystem identity unavailable")?;
-            durable_root = Some((root.dev(),root.ino()));
-            let config_canonical = config_path.canonicalize().map_err(|_|"Policy unavailable")?;
+            durable_root = Some((root.dev(), root.ino()));
+            let config_canonical = config_path
+                .canonicalize()
+                .map_err(|_| "Policy unavailable")?;
             // Bind recovered credentials to this exact policy and durable filesystem object;
             // policy replacement or snapshot/filesystem substitution requires fresh authorization.
-            let binding = format!("{:x}", Sha256::digest(serde_json::json!([
-                "veyl-native-oauth-v2",settings.digest,&config_canonical,
-                client.id,client.root,&durable_id
-            ]).to_string().as_bytes()));
-            let legacy_binding = format!("{:x}", Sha256::digest(serde_json::json!([
-                "veyl-native-oauth-v1",settings.digest,config_canonical,
-                client.id,client.root,root.dev(),root.ino()
-            ]).to_string().as_bytes()));
-            oauth_http::open_durable_with_legacy(origin,config,dir,&binding,Some(&legacy_binding),initialize)?
-        } else { oauth_http::open(origin, config, None)? };
-        let server=if funnel {server.with_funnel_ingress()} else {server};
+            let binding = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::json!([
+                        "veyl-native-oauth-v2",
+                        settings.digest,
+                        &config_canonical,
+                        client.id,
+                        client.root,
+                        &durable_id
+                    ])
+                    .to_string()
+                    .as_bytes()
+                )
+            );
+            let legacy_binding = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::json!([
+                        "veyl-native-oauth-v1",
+                        settings.digest,
+                        config_canonical,
+                        client.id,
+                        client.root,
+                        root.dev(),
+                        root.ino()
+                    ])
+                    .to_string()
+                    .as_bytes()
+                )
+            );
+            oauth_http::open_durable_with_legacy(
+                origin,
+                config,
+                dir,
+                &binding,
+                Some(&legacy_binding),
+                initialize,
+            )?
+        } else {
+            oauth_http::open(origin, config, None)?
+        };
+        let server = if funnel {
+            server.with_funnel_ingress()
+        } else {
+            server
+        };
         Ok(Self {
             server,
             legacy_operator,
@@ -555,7 +813,9 @@ impl Native {
             .as_ref()
             .ok_or("Unified OAuth workspace missing")?;
         if !settings.managed || settings.jobs.is_none() || settings.audit_log.is_none() {
-            return Err("Unified OAuth requires managed policy, audit ledger, and jobs config".into());
+            return Err(
+                "Unified OAuth requires managed policy, audit ledger, and jobs config".into(),
+            );
         }
         let dir = &oauth_cfg.state_dir;
         if !dir.exists() {
@@ -568,7 +828,9 @@ impl Native {
                 return Err("Unified OAuth state directory unavailable".into());
             }
         }
-        let canonical = dir.canonicalize().map_err(|_| "State directory unavailable")?;
+        let canonical = dir
+            .canonicalize()
+            .map_err(|_| "State directory unavailable")?;
         let (binding, root_identity) = unified_state_binding(settings, config_path)?;
         let operator = mcp_gateway::core::session::random_id::<32>()
             .map_err(|_| "Secure randomness unavailable")?;
@@ -577,19 +839,17 @@ impl Native {
             "local_fixture_client": oauth_cfg.local_client,
         });
         let server = oauth_http::open_durable_with_legacy(
-            origin,
-            config_val,
-            &canonical,
-            &binding,
-            None,
-            initialize,
+            origin, config_val, &canonical, &binding, None, initialize,
         )?;
         let policy_path = config_path.to_owned();
-        let server = server.with_connection_codes().with_policy_admission(move || {
-            use mcp_gateway::core::oauth::Error;
-            let guard = super::operator::PolicyFile::try_admit(&policy_path).map_err(|_| Error::Unavailable)?;
-            Ok(Box::new(guard))
-        });
+        let server = server
+            .with_connection_codes()
+            .with_policy_admission(move || {
+                use mcp_gateway::core::oauth::Error;
+                let guard = super::operator::PolicyFile::try_admit(&policy_path)
+                    .map_err(|_| Error::Unavailable)?;
+                Ok(Box::new(guard))
+            });
         let server = match ingress {
             oauth_http::IngressKind::TailscaleFunnel => server.with_funnel_ingress(),
             oauth_http::IngressKind::CloudflareTunnel => server.with_cloudflare_ingress(),
@@ -626,11 +886,9 @@ impl Native {
         if !self.unified {
             return false;
         }
-        if self
-            .durable_policy
-            .as_ref()
-            .is_some_and(|digest| *digest.lock().expect("policy digest") != settings.oauth_binding_digest)
-        {
+        if self.durable_policy.as_ref().is_some_and(|digest| {
+            *digest.lock().expect("policy digest") != settings.oauth_binding_digest
+        }) {
             return false;
         }
         if let Some(expected) = self.durable_root {
@@ -662,10 +920,16 @@ impl Native {
         {
             return None;
         }
-        if self.bounded_workspace && mcp_gateway::security::linux_fs::bounded_oauth_workspace(&self.root).is_err() { return None; }
+        if self.bounded_workspace
+            && mcp_gateway::security::linux_fs::bounded_oauth_workspace(&self.root).is_err()
+        {
+            return None;
+        }
         if let Some(expected) = self.durable_root {
             let metadata = std::fs::symlink_metadata(&self.root).ok()?;
-            if !metadata.is_dir() || (metadata.dev(),metadata.ino()) != expected { return None; }
+            if !metadata.is_dir() || (metadata.dev(), metadata.ino()) != expected {
+                return None;
+            }
         }
         let verifier = self.verifier?;
         let scope = Scope {
@@ -676,22 +940,39 @@ impl Native {
             commands: self.workspace_commands,
             interactive: self.workspace_interactive,
         };
-        settings.clients.iter().position(|c| c.id == self.server.local_client() && c.root == self.root
-            && c.has_digest(&verifier) && eligible_client(c, now, scope)
-            && (!self.workspace_jobs || settings.jobs.as_ref().is_some_and(|(_,p)|p.oauth_summary(self.workspace_interactive).is_ok()))
-            && (!self.workspace_upstreams || settings.upstreams.oauth_summary(&c.upstreams).is_ok()))
+        settings.clients.iter().position(|c| {
+            c.id == self.server.local_client()
+                && c.root == self.root
+                && c.has_digest(&verifier)
+                && eligible_client(c, now, scope)
+                && (!self.workspace_jobs
+                    || settings
+                        .jobs
+                        .as_ref()
+                        .is_some_and(|(_, p)| p.oauth_summary(self.workspace_interactive).is_ok()))
+                && (!self.workspace_upstreams
+                    || settings.upstreams.oauth_summary(&c.upstreams).is_ok())
+        })
     }
 
-    pub fn admit(&self, settings: &Configuration, bearer: Option<&str>, now: u64) -> Option<(Option<usize>, Identity)> {
+    pub fn admit(
+        &self,
+        settings: &Configuration,
+        bearer: Option<&str>,
+        now: u64,
+    ) -> Option<(Option<usize>, Identity)> {
         let identity = self.server.authenticate(bearer)?;
         if self.unified {
-            if !self.unified_ready(settings) || identity.local_client != self.server.local_client() {
+            if !self.unified_ready(settings) || identity.local_client != self.server.local_client()
+            {
                 return None;
             }
             return Some((None, identity));
         }
         let index = self.client_index(settings, now)?;
-        if identity.local_client != settings.clients[index].id { return None; }
+        if identity.local_client != settings.clients[index].id {
+            return None;
+        }
         Some((Some(index), identity))
     }
 
@@ -711,16 +992,23 @@ impl Native {
             jobs: self.workspace_jobs,
             upstreams: self.workspace_upstreams,
             commands: self.workspace_commands,
-            interactive: self.workspace_interactive && settings.jobs.as_ref().is_some_and(
-                |(_, profiles)| profiles.has_oauth_interactive(),
-            ),
+            interactive: self.workspace_interactive
+                && settings
+                    .jobs
+                    .as_ref()
+                    .is_some_and(|(_, profiles)| profiles.has_oauth_interactive()),
         };
         let (mut tools, mut actions) = unified_oauth_tools(settings, scope, yolo);
         let approved_timeshift = if yolo {
             identity
                 .optional_scopes
                 .timeshift_retention_count
-                .zip(settings.oauth.as_ref().and_then(|o| o.yolo_timeshift_retention_count))
+                .zip(
+                    settings
+                        .oauth
+                        .as_ref()
+                        .and_then(|o| o.yolo_timeshift_retention_count),
+                )
                 .map(|(approved, configured)| approved.min(configured))
         } else {
             None
@@ -793,7 +1081,9 @@ impl Native {
     }
 
     pub async fn operator(&self, req: Request<Incoming>, state: Arc<State>) -> Reply {
-        let Some(admin) = &state.admin else { return simple(StatusCode::SERVICE_UNAVAILABLE, "Operator unavailable"); };
+        let Some(admin) = &state.admin else {
+            return simple(StatusCode::SERVICE_UNAVAILABLE, "Operator unavailable");
+        };
         // Never make revocation dependent on the native client's current
         // permission status. Approval/inspection still re-read live policy.
         if matches!(req.uri().path(), "/approve" | "/inspect")
@@ -802,15 +1092,31 @@ impl Native {
                 .is_some_and(|digest| self.server.operator_matches(&digest))
         {
             let snapshot = state.clone();
-            let eligible = self.server.admission_work(true,move || {
-                let Ok((_lock, current)) = snapshot.policy.read() else { return false; };
-                snapshot.oauth.as_ref().is_some_and(|o| o.client_index(&current,unix_seconds()).is_some())
-                    && snapshot.mutations.available()
-            }).await.unwrap_or(false);
-            if !eligible { return simple(StatusCode::SERVICE_UNAVAILABLE, "Native authorization unavailable"); }
+            let eligible = self
+                .server
+                .admission_work(true, move || {
+                    let Ok((_lock, current)) = snapshot.policy.read() else {
+                        return false;
+                    };
+                    snapshot
+                        .oauth
+                        .as_ref()
+                        .is_some_and(|o| o.client_index(&current, unix_seconds()).is_some())
+                        && snapshot.mutations.available()
+                })
+                .await
+                .unwrap_or(false);
+            if !eligible {
+                return simple(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Native authorization unavailable",
+                );
+            }
         }
-        self.server.handle(req, Some(&admin.addr.to_string()), |_| async {
-            simple(StatusCode::NOT_FOUND, "Not found")
-        }).await
+        self.server
+            .handle(req, Some(&admin.addr.to_string()), |_| async {
+                simple(StatusCode::NOT_FOUND, "Not found")
+            })
+            .await
     }
 }

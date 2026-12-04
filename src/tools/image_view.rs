@@ -16,6 +16,7 @@ use rustix::{
     process::{Resource, Rlimit},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::filesystem::{MutationRoot, same_snapshot};
 
@@ -32,19 +33,33 @@ static DECODE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn view(root: &MutationRoot, path: &str) -> Result<Value, &'static str> {
     let (file,before)=root.open_read_regular(path)?;
-    view_file(&file,&before,false)
+    view_file(&file,&before,false,None)
 }
 
 pub(super) fn original(file:&File,before:&fs::Stat)->Result<Value,&'static str> {
-    view_file(file,before,true)
+    view_file(file,before,true,None)
 }
 
-fn view_file(file:&File,before:&fs::Stat,original:bool)->Result<Value,&'static str> {
+/// Retrieve bytes bound by an authenticated provider request.
+pub(crate) fn provider_artifact(
+    root: &MutationRoot,
+    path: &str,
+    digest: &str,
+) -> Result<Value, &'static str> {
+    let (file, stat) = root.open_read_regular(path)?;
+    view_file(&file, &stat, true, Some(digest))
+}
+
+fn view_file(file:&File,before:&fs::Stat,original:bool,expected:Option<&str>)->Result<Value,&'static str> {
     // No unbounded waiting queue, no idle worker. The guard also covers input
     // and response preparation; other gateway read tools remain independent.
     let _guard = DECODE.try_lock().map_err(|_| "Image decoder busy")?;
     let size = usize::try_from(before.st_size).map_err(|_| INVALID)?;
-    let input_limit=if original {ORIGINAL_INPUT_LIMIT}else{INPUT_LIMIT};
+    let input_limit = match (original, expected) {
+        (_, Some(_)) => 512 * 1024,
+        (true, None) => ORIGINAL_INPUT_LIMIT,
+        (false, None) => INPUT_LIMIT,
+    };
     if size == 0 || size > input_limit {
         return Err(INVALID);
     }
@@ -60,9 +75,23 @@ fn view_file(file:&File,before:&fs::Stat,original:bool)->Result<Value,&'static s
     }
     fs::fcntl_add_seals(&input,fs::SealFlags::WRITE|fs::SealFlags::SHRINK|fs::SealFlags::GROW|fs::SealFlags::SEAL).map_err(|_| INVALID)?;
     input.rewind().map_err(|_| INVALID)?;
+    if let Some(expected) = expected {
+        let mut hash = Sha256::new();
+        io::copy(&mut input, &mut hash).map_err(|_| INVALID)?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err("Provider artifact SHA-256 mismatch");
+        }
+        input.rewind().map_err(|_| INVALID)?;
+    }
     let output = run_decoder(input,original).map_err(|_| INVALID)?;
     if original && output.len()!=size {return Err(INVALID);}
     let mime=if original {mime_type(image::guess_format(&output).map_err(|_| INVALID)?)?}else{"image/png"};
+    if expected.is_some()
+        && (!matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+            || mime == "image/jpeg" && !output.ends_with(&[0xff, 0xd9]))
+    {
+        return Err(INVALID);
+    }
     let encoded = STANDARD.encode(output);
     Ok(json!({"isError":false,"content":[{"type":"image","mimeType":mime,"data":encoded}]}))
 }
@@ -240,7 +269,7 @@ fn validate_original(data:&[u8])->Result<(),&'static str>{
     }
 }
 
-pub(super) fn validate_png_structure(data:&[u8])->Result<(),&'static str>{
+pub(crate) fn validate_png_structure(data:&[u8])->Result<(),&'static str>{
     let mut table=[0u32;256];
     for (i,cell) in table.iter_mut().enumerate() {
         let mut c=i as u32;

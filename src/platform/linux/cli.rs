@@ -1,7 +1,7 @@
 //! Linux CLI and native execution entry points.
 use crate::{
-    FileAccess, HELP, Protocol, http, io, jobs, local_cli, mode_cli, protected_cli,
-    service_cli, skills_cli, state_cli, transport, update_cli, upstream,
+    FileAccess, HELP, Protocol, http, io, jobs, local_cli, mode_cli, protected_cli, service_cli,
+    skills_cli, state_cli, transport, update_cli, upstream,
 };
 use std::path::PathBuf;
 
@@ -31,6 +31,38 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if args == ["--oauth-persistent-format"] {
         println!("{}", update_cli::OAUTH_PERSISTENT_FORMAT);
+        return Ok(());
+    }
+    if args == ["--recurring-schedule-format"] {
+        println!("{}", update_cli::RECURRING_SCHEDULE_FORMAT);
+        return Ok(());
+    }
+    if args == ["--goal-schedule-format"] {
+        println!("{}", update_cli::GOAL_SCHEDULE_FORMAT);
+        return Ok(());
+    }
+    if args == ["--checkpoint-undo-format"] {
+        println!("{}", update_cli::CHECKPOINT_UNDO_FORMAT);
+        return Ok(());
+    }
+    if args == ["--checkpoint-reconstruction-format"] {
+        println!("{}", update_cli::CHECKPOINT_RECONSTRUCTION_FORMAT);
+        return Ok(());
+    }
+    if args == ["--checkpoint-plan-format"] {
+        println!("{}", update_cli::CHECKPOINT_PLAN_FORMAT);
+        return Ok(());
+    }
+    if args == ["--checkpoint-metadata-format"] {
+        println!("{}", update_cli::CHECKPOINT_METADATA_FORMAT);
+        return Ok(());
+    }
+    if args == ["--checkpoint-coverage-format"] {
+        println!("{}", update_cli::CHECKPOINT_COVERAGE_FORMAT);
+        return Ok(());
+    }
+    if args == ["--provider-session-revocation-format"] {
+        println!("{}", update_cli::PROVIDER_REVOCATION_FORMAT);
         return Ok(());
     }
     if args == ["--managed-tailnet-format"] {
@@ -85,10 +117,19 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             .map_err(|_| "job resource ceilings unavailable".into());
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|arg| arg == "yolo" || arg == "standard") {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "yolo" || arg == "standard")
+    {
         // Historical yolo subcommands retain their existing parser.
-        if args[0] == "yolo" && args.get(1).is_some_and(|a|
-            matches!(a.to_str(), Some("enable" | "disable" | "reset" | "status" | "set"))) {
+        if args[0] == "yolo"
+            && args.get(1).is_some_and(|a| {
+                matches!(
+                    a.to_str(),
+                    Some("enable" | "disable" | "reset" | "status" | "set")
+                )
+            })
+        {
             return mode_cli::legacy(&args[1..]);
         }
         return mode_cli::run(&args);
@@ -111,6 +152,10 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         return mode_cli::run(&args[1..]);
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "workspace") {
+        return crate::workspace_cli::run(&args[1..]);
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "diagnostics") {
         return local_cli::diagnostics(&args[1..]);
     }
@@ -127,7 +172,10 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         return crate::tailnet::managed::run(&args[1..]);
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|arg| arg == "--managed-tailnet-child") {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--managed-tailnet-child")
+    {
         return crate::tailnet::managed::child(&args[1..]);
     }
     #[cfg(target_os = "linux")]

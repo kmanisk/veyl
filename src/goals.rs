@@ -427,6 +427,63 @@ pub(crate) fn reconcile_published_pins(config:&Path,jobs:&crate::jobs::Jobs)->Re
     if failed { Err("Some published receipt pins remain retained".into()) } else { Ok(()) }
 }
 
+fn create_goal(
+    store: &Store,
+    registry: &mut Registry,
+    owner: &Owner<'_>,
+    create: Create,
+    record: &impl Fn(&str, AuditPhase) -> bool,
+) -> Result<Value, String> {
+    if !text(&create.request_id, 128) {
+        return Err("Goal creation requires a nonempty request ID".into());
+    }
+    let key = json!(["veyl-goal-v1", owner.id, owner.workspace, create.request_id]);
+    let id = format!("{:x}", Sha256::digest(key.to_string().as_bytes()))[..32].to_owned();
+    let digest = format!("{:x}", Sha256::digest(json!(create).to_string().as_bytes()));
+    if let Some(goal) = registry.goals.get(&id) {
+        return if goal.owned_by(Some(owner)) && goal.request_digest == digest {
+            Ok(json!(goal))
+        } else {
+            Err("Request ID already used for another goal".into())
+        };
+    }
+    if registry.goals.len() >= MAX_GOALS {
+        return Err("Goal storage is full".into());
+    }
+    let now = crate::http::unix_seconds();
+    registry.goals.insert(
+        id.clone(),
+        Goal {
+            id: id.clone(),
+            owner: owner.id.to_owned(),
+            workspace: owner.workspace.to_owned(),
+            description: create.description,
+            request_digest: digest,
+            state: State::Pending,
+            revision: 1,
+            acceptance_criteria: create.acceptance_criteria,
+            roadmap: create.roadmap,
+            active_task: None,
+            progress: String::new(),
+            decisions: Vec::new(),
+            findings: Vec::new(),
+            blockers: Vec::new(),
+            evidence: Vec::new(),
+            jobs: Vec::new(),
+            checkpoints: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            handoff_from: None,
+            require_review: create.require_review,
+            review: None,
+            workers: workers::Inbox::default(),
+            execution: runner::Execution::default(),
+        },
+    );
+    publish(store, registry, &id, record)
+}
+
 pub(crate) fn execute(
     config: &Path,
     owner: Option<&Owner<'_>>,
@@ -485,58 +542,23 @@ pub(crate) fn execute(
         Tool::GoalCreate => {
             let create: Create = decode(args)?;
             let owner = owner.ok_or("Choose a client and workspace for the new goal")?;
-            if !text(&create.request_id, 128) {
-                return Err("Goal creation requires a nonempty request ID".into());
-            }
-            let key = json!(["veyl-goal-v1", owner.id, owner.workspace, create.request_id]);
-            let id = format!("{:x}", Sha256::digest(key.to_string().as_bytes()))[..32].to_owned();
-            let digest = format!("{:x}", Sha256::digest(json!(create).to_string().as_bytes()));
-            if let Some(goal) = registry.goals.get(&id) {
-                return if goal.owned_by(Some(owner)) && goal.request_digest == digest {
-                    Ok(json!(goal))
-                } else {
-                    Err("Request ID already used for another goal".into())
-                };
-            }
-            if registry.goals.len() >= MAX_GOALS {
-                return Err("Goal storage is full".into());
-            }
-            let now = crate::http::unix_seconds();
-            registry.goals.insert(
-                id.clone(),
-                Goal {
-                    id: id.clone(),
-                    owner: owner.id.to_owned(),
-                    workspace: owner.workspace.to_owned(),
-                    description: create.description,
-                    request_digest: digest,
-                    state: State::Pending,
-                    revision: 1,
-                    acceptance_criteria: create.acceptance_criteria,
-                    roadmap: create.roadmap,
-                    active_task: None,
-                    progress: String::new(),
-                    decisions: Vec::new(),
-                    findings: Vec::new(),
-                    blockers: Vec::new(),
-                    evidence: Vec::new(),
-                    jobs: Vec::new(),
-                    checkpoints: Vec::new(),
-                    created_at: now,
-                    updated_at: now,
-                    completed_at: None,
-                    handoff_from: None,
-                    require_review: create.require_review,
-                    review: None,
-                    workers: workers::Inbox::default(),
-                    execution: runner::Execution::default(),
-                },
-            );
-            return publish(&store, &registry, &id, &record);
+            return create_goal(&store, &mut registry, owner, create, &record);
         }
         _ => {}
     }
 
+    let mut args = args;
+    if tool == Tool::GoalCheckpoint
+        && let Some(handoff) = args.get_mut("handoff").and_then(Value::as_object_mut)
+    {
+        // Some connector serializers materialize omitted optional fields as
+        // null. Normalize the request only; the stored schema still uses arrays.
+        for name in ["files", "commits", "jobs"] {
+            if handoff.get(name).is_some_and(Value::is_null) {
+                handoff.remove(name);
+            }
+        }
+    }
     let (id, revision) = if tool == Tool::GoalUpdate {
         let update: Update = decode(args.clone())?;
         (update.goal_id, update.revision)
@@ -730,6 +752,9 @@ pub(crate) fn operator_call(
 
 pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::io::Read;
+    if args.first().is_some_and(|arg| arg == "schedule") {
+        return runner::schedule_cli(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "handoff") {
         return handoff::cli(&args[1..]);
     }

@@ -1068,6 +1068,52 @@ function renderUpstreamBulkGrid() {
   }
 }
 
+let defaultWorkspace = null;
+async function loadDefaultWorkspace() {
+  const card = byId("default-workspace-card");
+  card.hidden = remote || !lastStatus?.workspace || !lastStatus?.unified;
+  if (card.hidden) { defaultWorkspace = null; return; }
+  try {
+    defaultWorkspace = await request("workspace");
+    byId("default-workspace-current").textContent = "Current: " + (defaultWorkspace.workspace || "Unconfigured");
+    byId("default-workspace-pending").textContent = defaultWorkspace.pending
+      ? "Staged: " + defaultWorkspace.pending.path + " — restart Veyl locally to apply; reconnect and approve OAuth clients."
+      : "No staged workspace change.";
+    byId("default-workspace-stage").disabled = !defaultWorkspace.supported || !!defaultWorkspace.pending || defaultWorkspace.transaction_pending;
+    byId("default-workspace-cancel").hidden = !defaultWorkspace.pending;
+    byId("default-workspace-cancel").disabled = defaultWorkspace.transaction_pending;
+  } catch (error) {
+    defaultWorkspace = null;
+    byId("default-workspace-stage").disabled = true;
+    byId("default-workspace-cancel").hidden = true;
+    byId("default-workspace-result").textContent = error.message;
+  }
+}
+byId("default-workspace-refresh").addEventListener("click", loadDefaultWorkspace);
+byId("default-workspace-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const state = defaultWorkspace;
+  const path = byId("default-workspace-path").value.trim();
+  if (remote || !state?.supported || state.pending || !path.startsWith("/")) return;
+  if (!window.confirm("Stage default workspace change?\nCurrent: " + state.workspace + "\nNew: " + path + "\nApplies on the next gateway start. Existing OAuth tokens will no longer authorize access; reconnect and approve clients. Earlier private checkpoints are retained but will not transfer to new grant families. Preview and save any needed snapshots first.")) return;
+  try {
+    const result = await request("workspace", {action:"stage",path,confirm:true,
+      expected_policy_sha256:state.policy_sha256,expected_generation:state.generation});
+    byId("default-workspace-result").textContent = result.changed === false
+      ? "Workspace unchanged." : "Change staged. Restart Veyl locally when your work is idle.";
+    await loadDefaultWorkspace();
+  } catch (error) { byId("default-workspace-result").textContent = error.message; }
+});
+byId("default-workspace-cancel").addEventListener("click", async () => {
+  const id = defaultWorkspace?.pending?.id;
+  if (remote || !id || !window.confirm("Cancel the staged workspace change?")) return;
+  try {
+    await request("workspace", {action:"cancel",expected_id:id,confirm:true});
+    byId("default-workspace-result").textContent = "Staged change cancelled.";
+    await loadDefaultWorkspace();
+  } catch (error) { byId("default-workspace-result").textContent = error.message; }
+});
+
 async function refresh() {
   notice.textContent = "Loading gateway status…";
   const state = await request("status");
@@ -1100,7 +1146,7 @@ async function refresh() {
     if (state.clients.some(client => client.id === prevBulk)) bulkClient.value = prevBulk;
   }
   renderWorkspaceClients(state);
-  const tasks = [loadServers(), loadIntegrations(), loadCatalog(), loadMarketplaceState()];
+  const tasks = [loadServers(), loadIntegrations(), loadCatalog(), loadMarketplaceState(), loadDefaultWorkspace()];
   byId("job-controls").hidden = !state.jobs_configured;
   if (state.jobs_configured) {
     tasks.push(loadJobs());

@@ -112,7 +112,7 @@
           </details>
           <div id="native-grant-grid"></div>
           <p id="grant-empty" hidden>No matching tools.</p>
-          <div class="workspace-intro"><strong>TimeShift (optional)</strong><p>Grant rewind to capture pre-edit text snapshots; grant restore and clear separately. No shell or Git tracking. Rewind is excluded from bulk selection. When retention is full, checkpointed edits stop until you clear history or raise the limit.</p>
+          <div class="workspace-intro"><strong>TimeShift (optional)</strong><p>Grant rewind to capture pre-edit text snapshots; grant restore and clear separately. No shell or Git tracking. Rewind is excluded from bulk selection. Inventory defaults to the approved workspace; specify a directory to filter it. When retention is full, archive eligible checkpoints to preserve recoverable history, or adjust the retention limit.</p>
           <label>Retained checkpoints per client <input id="timeshift-retention" type="number" min="1" max="256" step="1" value="64"></label>
           <button id="timeshift-retention-save" type="button">Save retention</button>
           </div>
@@ -306,11 +306,22 @@
       <section aria-labelledby="configuration" class="panel">
         <h2 id="configuration">Connection &amp; settings</h2>
         <div class="section-card"><h3>Gateway configuration</h3><dl id="configuration-summary" class="metrics"></dl></div>
+        <div class="section-card" id="default-workspace-card" hidden>
+          <h3>Default workspace</h3>
+          <p id="default-workspace-current" class="muted"></p>
+          <p id="default-workspace-pending" role="status"></p>
+          <p class="muted">TimeShift inventory uses this approved workspace when no directory is specified. Changes take effect on the next gateway start and require OAuth reapproval. Static client roots and provider-only grants are separate. Existing checkpoint records stay private to their original grant family. Re-pairing does not transfer them; preview and save any needed snapshots before changing the workspace.</p>
+          <form id="default-workspace-form" class="workspace-form">
+            <label class="workspace-wide">New absolute directory <input id="default-workspace-path" placeholder="/home/user/Projects/my-project" autocomplete="off" spellcheck="false" required></label>
+            <div class="workspace-wide row"><button type="submit" id="default-workspace-stage">Stage workspace change</button><button type="button" id="default-workspace-cancel" hidden>Cancel staged change</button><button type="button" id="default-workspace-refresh">Refresh</button></div>
+          </form>
+          <p id="default-workspace-result" role="status" class="muted"></p>
+        </div>
         <div class="section-card"><h3>Service and endpoints</h3><dl id="integrations-summary" class="settings-list"></dl></div>
       </section>
       <section aria-labelledby="protection" class="panel">
         <h2 id="protection">Access &amp; security</h2>
-        <p class="muted">Standard commands use an offline workspace sandbox. Native YOLO commands use the gateway user’s OS permissions, including access to Veyl state.</p>
+        <p class="muted">Standard commands use an offline workspace sandbox. Native YOLO commands use the gateway user’s OS permissions, including access to Veyl state. Restricted capabilities still require separate grants: approved project roots, signed provider-image bindings and interactive job profiles. Changing the default workspace does not grant these capabilities.</p>
         <div class="protection-grid">
           <div class="section-card">
             <h3>State &amp; runtime directories</h3>

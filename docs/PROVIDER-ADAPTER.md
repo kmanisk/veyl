@@ -66,6 +66,53 @@ tool calls. Revocation is checked at admission; an old proof is not a grant.
 Local human-request approval remains operator-only. No new persistent state
 or change to checkpoint publication/recovery.
 
+## Local provider-session revocation (isolated candidate)
+
+Inspect the private session registry using the candidate executable and
+an explicit absolute configuration path:
+
+```sh
+veyl provider-sessions list --config "$HOME/.local/state/veyl/clients.json"
+veyl provider-sessions revoke --client CLIENT_SHA256 --session SESSION_ID \
+  --generation N --confirm --config "$HOME/.local/state/veyl/clients.json"
+```
+
+Use the client digest, session ID and generation returned by the list
+operation. The second command is an explicit mutation. A stale generation,
+wrong owner, unavailable audit or busy registry refuses the operation.
+Revocation is serialized with signed admission and persisted in the
+authenticated registry. Its audit intent precedes durable publication;
+an uncertain publication/outcome requires inspection, not blind retry.
+Revoked sessions retain their conversation and transport tombstones, and
+their old signed calls and resume/recovery cursors are denied. Existing
+inert human requests cannot be resolved on a revoked record. This does
+not revoke bearer credentials or ordinary unsigned tools, revoke the
+provider key, cancel already-admitted execution, or prevent a genuinely
+new authorized conversation. Use the established client/job controls
+for those broader actions.
+
+The additive `revoked_at` field is absent on legacy records. Publishing
+the first tombstone requires a durable reader-compatibility marker in
+`~/.veyl-update-backups/persistent-format`. Use the same per-user `HOME`
+for the installed gateway and updater. The operator command acquires
+the updater lock before the policy and registry locks, and refuses a
+pending update journal. Updaters and backups without revocation reader
+support cannot replace the managed executable after the marker exists.
+Before revocation, the managed installation can still use compatible
+state-5 readers under the ordinary update rules.
+
+If a crash occurs before registry publication, the earlier session is
+still valid and the compatibility marker may already be present. Inspect
+the exact session and generation before retrying. After publication, the
+tombstone survives a lost response, and repeating the same command
+returns its status without a second revocation event. An intent with no
+outcome may remain in the audit ledger. Keep the marker and tombstone.
+Recover an interrupted update with a verified compatible bundle using
+`veyl update --recover-forward BUNDLE` when rollback is refused. This
+fence governs the native updater in its managed home. It cannot prevent
+an operator from manually replacing executable or state files.
+
+
 ## Reference scope
 
 `examples/provider_adapter_fixture.rs` is a test-only Rust executable,

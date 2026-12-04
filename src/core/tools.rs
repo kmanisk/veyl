@@ -607,16 +607,25 @@ mod schema_tests {
             assert_eq!(tool.schema(), original);
         }
         assert_eq!(names.len(), Tool::ALL.len());
-        assert_eq!(
-            without_annotations,
-            BTreeSet::from([
-                "search_files",
-                "git_inspect",
-                "system_info",
-                "service_status",
-                "mcp_servers_list",
-                "mcp_servers_call",
-            ])
+        assert!(
+            without_annotations.is_empty(),
+            "missing MCP annotations: {without_annotations:?}"
         );
+        for tool in [
+            Tool::SearchFiles,
+            Tool::GitInspect,
+            Tool::SystemInfo,
+            Tool::ServiceStatus,
+            Tool::UpstreamsList,
+        ] {
+            let schema = tool.schema();
+            assert_eq!(schema["annotations"]["readOnlyHint"], true);
+            assert_eq!(schema["annotations"]["destructiveHint"], false);
+        }
+        let upstream_call = Tool::UpstreamsCall.schema();
+        assert_eq!(upstream_call["annotations"]["readOnlyHint"], false);
+        assert_eq!(upstream_call["annotations"]["destructiveHint"], true);
+        assert_eq!(upstream_call["annotations"]["openWorldHint"], true);
+        assert_eq!(upstream_call["annotations"]["idempotentHint"], false);
     }
 }

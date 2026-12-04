@@ -147,7 +147,9 @@ impl Client {
             approval_mode: None,
             extra_roots: Vec::new(),
             mutation_root,
-            job_runtime_limit_seconds: self.native_default_timeout.unwrap_or(crate::jobs::EXTENDED_RUNTIME_MAX),
+            job_runtime_limit_seconds: self
+                .native_default_timeout
+                .unwrap_or(crate::jobs::EXTENDED_RUNTIME_MAX),
             native_default_timeout: self.native_default_timeout,
             job_cpu_percent_limit: 0,
             job_memory_bytes_limit: 0,
@@ -229,12 +231,23 @@ impl Client {
             None
         };
         let upstreams = if yolo {
-            settings.upstreams.native_oauth_grants(approved_workspace_roots)
+            settings
+                .upstreams
+                .native_oauth_grants(approved_workspace_roots)
                 .map_err(|_| "OAuth upstream workspace grants unavailable")?
-        } else if actions.iter().any(|a| matches!(a, Action::ListUpstreams | Action::CallUpstream)) {
-            let raw = settings.oauth.as_ref().and_then(|oauth| oauth.allowed_server_tools.as_ref())
+        } else if actions
+            .iter()
+            .any(|a| matches!(a, Action::ListUpstreams | Action::CallUpstream))
+        {
+            let raw = settings
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.allowed_server_tools.as_ref())
                 .ok_or("Unified OAuth requires exact upstream grants")?;
-            settings.upstreams.unified_oauth_grants(raw).map_err(|_| "Unified OAuth upstream grants unavailable")?
+            settings
+                .upstreams
+                .unified_oauth_grants(raw)
+                .map_err(|_| "Unified OAuth upstream grants unavailable")?
         } else {
             crate::upstream::Grants::default()
         };
@@ -305,7 +318,13 @@ pub struct UnifiedOAuthSettings {
 
 #[cfg(target_os = "linux")]
 impl UnifiedOAuthSettings {
-    fn parse(value: &Value, policy_path: &Path, workspace: Option<&Path>, audit_log: Option<&Path>, job_state: Option<&Path>) -> Result<Self, String> {
+    fn parse(
+        value: &Value,
+        policy_path: &Path,
+        workspace: Option<&Path>,
+        audit_log: Option<&Path>,
+        job_state: Option<&Path>,
+    ) -> Result<Self, String> {
         let obj = value
             .as_object()
             .ok_or("oauth configuration must be a JSON object")?;
@@ -362,7 +381,10 @@ impl UnifiedOAuthSettings {
                 .is_some_and(|a| overlaps(&state_dir, a))
             || job_state.is_some_and(|j| overlaps(&state_dir, j))
         {
-            return Err("oauth.state_dir must remain separate from workspace, policy, audit, and jobs".into());
+            return Err(
+                "oauth.state_dir must remain separate from workspace, policy, audit, and jobs"
+                    .into(),
+            );
         }
         let local_client = match obj.get("local_client") {
             None => "veyl-oauth".to_owned(),
@@ -389,11 +411,17 @@ impl UnifiedOAuthSettings {
             return Err("OAuth tool grants require oauth.workspace_upstreams".into());
         }
         let yolo_workspace_roots = obj.get("yolo_workspace_roots").cloned();
-        let yolo_timeshift_retention_count = obj.get("yolo_timeshift_retention_count").map(|v| {
-            v.as_u64().filter(|n| (1..=256).contains(n)).map(|n| n as usize)
-                .ok_or("OAuth TimeShift retention must be in 1..=256")
-        }).transpose()?;
-        if (yolo_workspace_roots.is_some() || yolo_timeshift_retention_count.is_some()) && !enabled {
+        let yolo_timeshift_retention_count = obj
+            .get("yolo_timeshift_retention_count")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| (1..=256).contains(n))
+                    .map(|n| n as usize)
+                    .ok_or("OAuth TimeShift retention must be in 1..=256")
+            })
+            .transpose()?;
+        if (yolo_workspace_roots.is_some() || yolo_timeshift_retention_count.is_some()) && !enabled
+        {
             return Err("OAuth YOLO scope options require enabled OAuth".into());
         }
         let funnel_advanced = bool_field("funnel_advanced")?;
@@ -493,14 +521,27 @@ impl Configuration {
         if crate::protected_paths::is_mandatory(config, self, root)
             || config.parent().is_some_and(overlaps)
             || self.oauth.as_ref().is_some_and(|o| overlaps(&o.state_dir))
-            || self.runtime_settings.get("skills_dir").and_then(Value::as_str).is_some_and(|p| overlaps(Path::new(p)))
-            || [crate::protected_paths::Kind::Optional, crate::protected_paths::Kind::ReadOnly].iter().any(|kind| {
-                self.protected_paths.selected(*kind).iter().any(|rule| overlaps(&rule.path))
+            || self
+                .runtime_settings
+                .get("skills_dir")
+                .and_then(Value::as_str)
+                .is_some_and(|p| overlaps(Path::new(p)))
+            || [
+                crate::protected_paths::Kind::Optional,
+                crate::protected_paths::Kind::ReadOnly,
+            ]
+            .iter()
+            .any(|kind| {
+                self.protected_paths
+                    .selected(*kind)
+                    .iter()
+                    .any(|rule| overlaps(&rule.path))
             })
         {
             return Err("OAuth TimeShift workspace overlaps protected state".into());
         }
-        MutationRoot::open_owned(root).map_err(|_| "OAuth TimeShift requires an owned workspace directory")?;
+        MutationRoot::open_owned(root)
+            .map_err(|_| "OAuth TimeShift requires an owned workspace directory")?;
         Ok(())
     }
 
@@ -601,18 +642,20 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
         };
         #[cfg(target_os = "linux")]
         let yolo_revision = match (mode, entry.get("yolo_revision")) {
-            (Mode::ScopedYolo | Mode::BroadYolo | Mode::Full | Mode::NativeYolo, Some(value)) => Some(
-                value
-                    .as_str()
-                    .filter(|id| {
-                        id.len() == 32
-                            && id
-                                .bytes()
-                                .all(|byte| matches!(byte, b'a'..=b'f' | b'0'..=b'9'))
-                    })
-                    .ok_or("Invalid YOLO policy revision")?
-                    .to_owned(),
-            ),
+            (Mode::ScopedYolo | Mode::BroadYolo | Mode::Full | Mode::NativeYolo, Some(value)) => {
+                Some(
+                    value
+                        .as_str()
+                        .filter(|id| {
+                            id.len() == 32
+                                && id
+                                    .bytes()
+                                    .all(|byte| matches!(byte, b'a'..=b'f' | b'0'..=b'9'))
+                        })
+                        .ok_or("Invalid YOLO policy revision")?
+                        .to_owned(),
+                )
+            }
             (Mode::ScopedYolo | Mode::BroadYolo | Mode::Full | Mode::NativeYolo, None) => {
                 return Err("Privileged mode requires a policy revision".into());
             }
@@ -648,14 +691,16 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             return Err("client root must be an existing directory".into());
         }
         #[cfg(target_os = "linux")]
-        let approval_mode = yolo_revision.as_ref().map(|_| {
-            match (mode, entry["native_tool_preset"] == true) {
-                (Mode::BroadYolo, true) => "yolo_native",
-                (Mode::NativeYolo, true) => "native_yolo_preset",
-                _ => mode.label(),
-            }
-        });
-        let native_tool_preset = document["policy_version"] == 4 && entry["native_tool_preset"] == true;
+        let approval_mode =
+            yolo_revision
+                .as_ref()
+                .map(|_| match (mode, entry["native_tool_preset"] == true) {
+                    (Mode::BroadYolo, true) => "yolo_native",
+                    (Mode::NativeYolo, true) => "native_yolo_preset",
+                    _ => mode.label(),
+                });
+        let native_tool_preset =
+            document["policy_version"] == 4 && entry["native_tool_preset"] == true;
         #[cfg(target_os = "linux")]
         let native_limits = mode == Mode::NativeYolo && native_tool_preset;
         #[cfg(target_os = "linux")]
@@ -794,7 +839,11 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             job_runtime_limit_seconds: entry
                 .get("job_runtime_limit_seconds")
                 .and_then(Value::as_u64)
-                .unwrap_or(if native_limits { crate::jobs::EXTENDED_RUNTIME_MAX } else { crate::jobs::SHORT_RUNTIME_MAX }),
+                .unwrap_or(if native_limits {
+                    crate::jobs::EXTENDED_RUNTIME_MAX
+                } else {
+                    crate::jobs::SHORT_RUNTIME_MAX
+                }),
             #[cfg(target_os = "linux")]
             job_cpu_percent_limit: entry
                 .get("job_cpu_percent_limit")
@@ -804,7 +853,11 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             job_memory_bytes_limit: entry
                 .get("job_memory_bytes_limit")
                 .and_then(Value::as_u64)
-                .unwrap_or(if native_execution { 0 } else { 256 * 1024 * 1024 }),
+                .unwrap_or(if native_execution {
+                    0
+                } else {
+                    256 * 1024 * 1024
+                }),
             #[cfg(target_os = "linux")]
             job_output_limit_bytes: entry
                 .get("job_output_limit_bytes")
@@ -881,7 +934,10 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
         })
         .transpose()?;
     #[cfg(target_os = "linux")]
-    if let Some(map) = oauth_settings.as_ref().and_then(|oauth| oauth.allowed_server_tools.as_ref()) {
+    if let Some(map) = oauth_settings
+        .as_ref()
+        .and_then(|oauth| oauth.allowed_server_tools.as_ref())
+    {
         upstreams.unified_oauth_grants(map)?;
     }
     #[cfg(target_os = "linux")]
@@ -999,8 +1055,13 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
                 .validate_workspaces(path, &settings, client)?;
         }
         if let Some(oauth) = &settings.oauth
-            && (oauth.yolo_workspace_roots.is_some() || oauth.yolo_timeshift_retention_count.is_some()) {
-            let root = settings.workspace.as_ref().ok_or("OAuth workspace missing")?;
+            && (oauth.yolo_workspace_roots.is_some()
+                || oauth.yolo_timeshift_retention_count.is_some())
+        {
+            let root = settings
+                .workspace
+                .as_ref()
+                .ok_or("OAuth workspace missing")?;
             let synthetic = Client::from_unified_oauth(
                 oauth.local_client.clone(),
                 root.clone(),
@@ -1015,7 +1076,9 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
                 &settings,
             )
             .map_err(str::to_owned)?;
-            synthetic.upstreams.validate_workspaces(path, &settings, &synthetic)?;
+            synthetic
+                .upstreams
+                .validate_workspaces(path, &settings, &synthetic)?;
             if oauth.yolo_timeshift_retention_count.is_some() {
                 settings.validate_oauth_timeshift_scope(path)?;
             }

@@ -18,8 +18,8 @@ use tokio::sync::Mutex;
 
 use super::operator::{PolicyFile, verify_approvals};
 use super::{Reply, State, json_response, simple, unix_seconds};
-use mcp_gateway::core::session::random_id;
 use crate::tools::registry::Tool;
+use mcp_gateway::core::session::random_id;
 
 const COOKIE: &str = "mcp_dash_session";
 const PAIR_TTL: u64 = 300;
@@ -171,10 +171,10 @@ pub(crate) fn issue_pairing(policy: &PolicyFile) -> Result<String, String> {
     Ok(token)
 }
 
-pub(super) fn open_paired_local(config: &Path, addr: SocketAddr) -> Result<(),String> {
+pub(super) fn open_paired_local(config: &Path, addr: SocketAddr) -> Result<(), String> {
     let token = {
-        let policy=PolicyFile::lock(config,true)?;
-        let settings=policy.snapshot()?;
+        let policy = PolicyFile::lock(config, true)?;
+        let settings = policy.snapshot()?;
         verify_approvals(&settings)?;
         issue_pairing(&policy)?
     };
@@ -183,7 +183,8 @@ pub(super) fn open_paired_local(config: &Path, addr: SocketAddr) -> Result<(),St
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn().map_err(|_|"Cannot open local dashboard")?;
+        .spawn()
+        .map_err(|_| "Cannot open local dashboard")?;
     Ok(())
 }
 
@@ -370,42 +371,143 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
     if method == Method::POST && !csrf_matches {
         return forbidden();
     }
-    if path == "/api/dashboard/oauth" {
-        // Unlike the legacy dashboard compatibility origin, consent accepts
-        // only the exact local admin origin and one unambiguous session.
-        if remote || !csrf_matches || method != Method::POST
-            || request.uri().query().is_some()
-            || mcp_gateway::http_common::one(request.headers(), "origin") != Some(format!("http://{local}").as_str())
+    if path == "/api/dashboard/workspace" {
+        // Workspace authority is confined to the paired loopback operator.
+        // A remote or forwarded request must never stage an authorization change.
+        if remote || !csrf_matches || request.uri().query().is_some()
             || request.headers().get_all(header::COOKIE).iter().count() != 1
-            || request.headers().get(header::COOKIE).and_then(|v|v.to_str().ok())
-                .is_none_or(|v|v.split(';').filter(|c|c.trim().split_once('=').is_some_and(|(name,_)|name==COOKIE)).count()!=1)
-            || ["forwarded","x-forwarded-host","x-forwarded-proto","x-forwarded-for"].iter().any(|h|request.headers().contains_key(*h))
+            || ["forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"]
+                .iter().any(|h| request.headers().contains_key(*h))
         {
             return forbidden();
         }
-        if mcp_gateway::http_common::one(request.headers(),"content-type") != Some("application/json") {
+        let config = admin.config.clone();
+        if method == Method::GET {
+            return match tokio::task::spawn_blocking(move || crate::workspace_cli::show(&config)).await {
+                Ok(Ok(value)) => ok(value),
+                Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error": error}), None),
+                Err(_) => unavailable(),
+            };
+        }
+        if method != Method::POST
+            || mcp_gateway::http_common::one(request.headers(), "origin")
+                != Some(format!("http://{local}").as_str())
+            || mcp_gateway::http_common::one(request.headers(), "content-type") != Some("application/json")
+        {
+            return forbidden();
+        }
+        let key = key.map(str::to_owned);
+        let Ok(data) = body(request).await else { return bad(); };
+        if data["confirm"] != true { return forbidden(); }
+        let sessions = admin.sessions.lock().await;
+        if !key.as_deref().and_then(|key| sessions.get(key))
+            .is_some_and(|s| !s.remote && s.active_at(Instant::now()) && s.csrf == csrf)
+        {
+            return forbidden();
+        }
+        let response = match tokio::task::spawn_blocking(move || {
+            let map = data.as_object().ok_or("Expected workspace request")?;
+            match data["action"].as_str() {
+                Some("stage") if map.len() == 5 => {
+                    let root = data["path"].as_str().ok_or("Expected directory path")?;
+                    let digest = data["expected_policy_sha256"].as_str().ok_or("Missing policy digest")?;
+                    let generation = match map.get("expected_generation") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(value)) => Some(value.as_str()),
+                        _ => return Err("Missing policy generation".into()),
+                    };
+                    crate::workspace_cli::stage(&config, Path::new(root), digest, generation)
+                }
+                Some("cancel") if map.len() == 3 => {
+                    let id = data["expected_id"].as_str().ok_or("Missing staged request identity")?;
+                    crate::workspace_cli::cancel(&config, id)
+                }
+                _ => Err("Invalid workspace request".into()),
+            }
+        }).await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error": error}), None),
+            Err(_) => unavailable(),
+        };
+        drop(sessions);
+        return response;
+    }
+    if path == "/api/dashboard/oauth" {
+        // Unlike the legacy dashboard compatibility origin, consent accepts
+        // only the exact local admin origin and one unambiguous session.
+        if remote
+            || !csrf_matches
+            || method != Method::POST
+            || request.uri().query().is_some()
+            || mcp_gateway::http_common::one(request.headers(), "origin")
+                != Some(format!("http://{local}").as_str())
+            || request.headers().get_all(header::COOKIE).iter().count() != 1
+            || request
+                .headers()
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|v| {
+                    v.split(';')
+                        .filter(|c| {
+                            c.trim()
+                                .split_once('=')
+                                .is_some_and(|(name, _)| name == COOKIE)
+                        })
+                        .count()
+                        != 1
+                })
+            || [
+                "forwarded",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-forwarded-for",
+            ]
+            .iter()
+            .any(|h| request.headers().contains_key(*h))
+        {
+            return forbidden();
+        }
+        if mcp_gateway::http_common::one(request.headers(), "content-type")
+            != Some("application/json")
+        {
             return bad();
         }
         if state.oauth.is_none() {
             return missing();
         }
-        let key=key.map(str::to_owned);
-        let Ok(bytes) = super::bounded_body(request.into_body(),8192).await else { return bad(); };
-        let snapshot=state.clone();
+        let key = key.map(str::to_owned);
+        let Ok(bytes) = super::bounded_body(request.into_body(), 8192).await else {
+            return bad();
+        };
+        let snapshot = state.clone();
         // Revalidate the paired session after collecting the body. Keep it
         // live through normal transaction completion. A timed-out blocking
         // worker may already have been admitted; do not retry blindly.
-        let sessions=admin.sessions.lock().await;
-        if !key.as_deref().and_then(|key|sessions.get(key)).is_some_and(|s|!s.remote && s.active_at(Instant::now()) && s.csrf==csrf) {
+        let sessions = admin.sessions.lock().await;
+        if !key
+            .as_deref()
+            .and_then(|key| sessions.get(key))
+            .is_some_and(|s| !s.remote && s.active_at(Instant::now()) && s.csrf == csrf)
+        {
             return forbidden();
         }
-        let server=state.oauth.as_ref().expect("checked OAuth state").server.clone();
-        let response=match server.admission_work(true,move || {
-            let Some(oauth)=&snapshot.oauth else { return missing(); };
-            oauth.consent(&snapshot,&bytes)
-        }).await {
-            Ok(response)=>response,
-            Err(_)=>unavailable(),
+        let server = state
+            .oauth
+            .as_ref()
+            .expect("checked OAuth state")
+            .server
+            .clone();
+        let response = match server
+            .admission_work(true, move || {
+                let Some(oauth) = &snapshot.oauth else {
+                    return missing();
+                };
+                oauth.consent(&snapshot, &bytes)
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => unavailable(),
         };
         drop(sessions);
         return response;
@@ -449,7 +551,8 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         let config = admin.config.clone();
         let tailnet = state.tailnet.clone();
         let service_config = config.clone();
-        let service = tokio::task::spawn_blocking(move || crate::service_cli::health_for(&service_config));
+        let service =
+            tokio::task::spawn_blocking(move || crate::service_cli::health_for(&service_config));
         let routes =
             tokio::task::spawn_blocking(move || crate::tailnet::health(&config, tailnet.as_ref()));
         return match (service.await, routes.await) {
@@ -572,12 +675,15 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         };
     }
     if method == Method::POST && path == "/api/dashboard/clients/mode" {
-        if remote || mcp_gateway::http_common::one(request.headers(), "origin")
-            != Some(format!("http://{local}").as_str())
+        if remote
+            || mcp_gateway::http_common::one(request.headers(), "origin")
+                != Some(format!("http://{local}").as_str())
         {
             return forbidden();
         }
-        let Ok(body) = body(request).await else { return bad(); };
+        let Ok(body) = body(request).await else {
+            return bad();
+        };
         if body["confirm"] != true {
             return forbidden();
         }
@@ -585,7 +691,9 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         let snapshot = state.clone();
         return match tokio::task::spawn_blocking(move || {
             use crate::http::operator::Mode;
-            use crate::mode_cli::transition::{remove_disabled_static_client, revoke_static_client, set_static_mode};
+            use crate::mode_cli::transition::{
+                remove_disabled_static_client, revoke_static_client, set_static_mode,
+            };
 
             let mode = |value: &Value| match value.as_str() {
                 Some("standard") => Ok(Mode::Standard),
@@ -596,17 +704,29 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
                 Some("default") => {
                     let target = mode(&body["mode"])?;
                     let precondition = body["expected_policy_sha256"].as_str().map(|sha| {
-                        let generation = body["expected_generation"].as_str().map(ToOwned::to_owned);
+                        let generation =
+                            body["expected_generation"].as_str().map(ToOwned::to_owned);
                         (generation, sha.to_owned())
                     });
                     snapshot.apply_global_mode(target, precondition).map(|_| ())
-                },
-                Some("mode") => set_static_mode(&config, body["client"].as_str().ok_or("Missing client")?, mode(&body["mode"])?),
-                Some("revoke") => revoke_static_client(&config, body["client"].as_str().ok_or("Missing client")?),
-                Some("remove") => remove_disabled_static_client(&config, body["client"].as_str().ok_or("Missing client")?),
+                }
+                Some("mode") => set_static_mode(
+                    &config,
+                    body["client"].as_str().ok_or("Missing client")?,
+                    mode(&body["mode"])?,
+                ),
+                Some("revoke") => {
+                    revoke_static_client(&config, body["client"].as_str().ok_or("Missing client")?)
+                }
+                Some("remove") => remove_disabled_static_client(
+                    &config,
+                    body["client"].as_str().ok_or("Missing client")?,
+                ),
                 _ => Err("Invalid client action".into()),
             }
-        }).await {
+        })
+        .await
+        {
             Ok(Ok(())) => ok(json!({"updated":true})),
             Ok(Err(error)) => json_response(Status::BAD_REQUEST, json!({"error":error}), None),
             Err(_) => unavailable(),
@@ -785,19 +905,28 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
             if let Some(id) = parameter(&query, "goal_id") {
                 (Tool::GoalGet, json!({"goal_id":id}))
             } else {
-                (Tool::GoalList, json!({"cursor":parameter(&query, "cursor")}))
+                (
+                    Tool::GoalList,
+                    json!({"cursor":parameter(&query, "cursor")}),
+                )
             }
         } else if method == Method::POST
-            && mcp_gateway::http_common::one(request.headers(), "origin") == Some(format!("http://{local}").as_str())
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
         {
-            let Ok(body) = body(request).await else { return bad(); };
+            let Ok(body) = body(request).await else {
+                return bad();
+            };
             let tool = match body["action"].as_str() {
                 Some("pause") => Tool::GoalPause,
                 Some("resume") => Tool::GoalResume,
                 Some("cancel") if body["confirm"] == true => Tool::GoalCancel,
                 _ => return bad(),
             };
-            (tool, json!({"goal_id":body["goal_id"],"revision":body["revision"]}))
+            (
+                tool,
+                json!({"goal_id":body["goal_id"],"revision":body["revision"]}),
+            )
         } else {
             return forbidden();
         };
@@ -808,12 +937,16 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         let state = state.clone();
         return match tokio::task::spawn_blocking(move || {
             let (_policy, settings) = state.policy.read()?;
-            let goal = crate::goals::operator_call(state.policy.path(), &settings, None, tool, args)?;
+            let goal =
+                crate::goals::operator_call(state.policy.path(), &settings, None, tool, args)?;
             if let Some(jobs) = state.jobs.as_ref() {
                 crate::goals::stop_active_runner(jobs, tool, &goal)?;
             }
             if let Some(job_id) = job_id {
-                if !goal["jobs"].as_array().is_some_and(|jobs| jobs.iter().any(|job| job == &job_id)) {
+                if !goal["jobs"]
+                    .as_array()
+                    .is_some_and(|jobs| jobs.iter().any(|job| job == &job_id))
+                {
                     return Err(String::from("Job is unavailable for this goal"));
                 }
                 let jobs = state.jobs.as_ref().ok_or("Jobs unavailable")?;
@@ -823,7 +956,9 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
             } else {
                 Ok(goal)
             }
-        }).await {
+        })
+        .await
+        {
             Ok(Ok(value)) => ok(value),
             Ok(Err(error)) => json_response(Status::BAD_REQUEST, json!({"error":error}), None),
             Err(_) => unavailable(),
@@ -835,7 +970,11 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         };
         let cursor = parameter(&query, "cursor").unwrap_or_default().to_owned();
         return job_request(state, client, None, move |jobs, client, _, oauth| {
-            if oauth {jobs.list_admin_oauth(&cursor)} else {jobs.list_admin(client, &cursor)}
+            if oauth {
+                jobs.list_admin_oauth(&cursor)
+            } else {
+                jobs.list_admin(client, &cursor)
+            }
         })
         .await;
     }
@@ -882,7 +1021,10 @@ async fn pair(admin: &Admin, token: &str, navigate: bool, remote: bool) -> Reply
     };
     let config = admin.config.clone();
     let token = token.to_owned();
-    pair_with_ids(admin, navigate, remote, session, csrf, move || redeem(&config, &token)).await
+    pair_with_ids(admin, navigate, remote, session, csrf, move || {
+        redeem(&config, &token)
+    })
+    .await
 }
 
 async fn pair_with_ids(
@@ -925,10 +1067,7 @@ async fn status(state: &Arc<State>, admin: &Admin, csrf: String, remote: bool) -
     let mut connected = 0;
     {
         let sessions = state.sessions.lock().await;
-        for session in sessions
-            .values()
-            .filter(|s| s.is_live())
-        {
+        for session in sessions.values().filter(|s| s.is_live()) {
             connected += 1;
             if let Some((_, registration)) = &session.scope().1 {
                 if !remote {
@@ -1095,7 +1234,9 @@ async fn job_request(
     state: &Arc<State>,
     client: &str,
     job_id: Option<&str>,
-    perform: impl FnOnce(&crate::jobs::Jobs, &str, &str,bool) -> std::io::Result<Value> + Send + 'static,
+    perform: impl FnOnce(&crate::jobs::Jobs, &str, &str, bool) -> std::io::Result<Value>
+    + Send
+    + 'static,
 ) -> Reply {
     let snapshot = Arc::clone(state);
     let Some(admin) = &state.admin else {
@@ -1211,20 +1352,36 @@ mod tests {
 
     #[test]
     fn dashboard_pair_collision_preserves_existing_session() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let admin = Admin::new("127.0.0.1:0".parse().unwrap(), PathBuf::new());
             let id = "a".repeat(48);
             let created = Instant::now();
-            admin.sessions.lock().await.insert(id.clone(), AdminSession {
-                created, csrf: "original".into(), remote: false,
-            });
+            admin.sessions.lock().await.insert(
+                id.clone(),
+                AdminSession {
+                    created,
+                    csrf: "original".into(),
+                    remote: false,
+                },
+            );
             let redeemed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let observed = redeemed.clone();
-            let reply = pair_with_ids(&admin, false, true, id.clone(), "replacement".into(), move || {
-                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(true)
-            }).await;
+            let reply = pair_with_ids(
+                &admin,
+                false,
+                true,
+                id.clone(),
+                "replacement".into(),
+                move || {
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(true)
+                },
+            )
+            .await;
             assert_eq!(reply.status(), Status::SERVICE_UNAVAILABLE);
             assert!(!reply.headers().contains_key(header::SET_COOKIE));
             assert!(!redeemed.load(std::sync::atomic::Ordering::SeqCst));
@@ -1237,7 +1394,10 @@ mod tests {
             drop(sessions);
             // Positive control: the same successful redemption creates a fresh session.
             let fresh = "b".repeat(48);
-            let reply = pair_with_ids(&admin, false, true, fresh.clone(), "new".into(), || Ok(true)).await;
+            let reply = pair_with_ids(&admin, false, true, fresh.clone(), "new".into(), || {
+                Ok(true)
+            })
+            .await;
             assert_eq!(reply.status(), Status::OK);
             assert!(reply.headers().contains_key(header::SET_COOKIE));
             let sessions = admin.sessions.lock().await;

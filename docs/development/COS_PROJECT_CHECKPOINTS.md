@@ -1,5 +1,11 @@
 # CoS project checkpoint hardening — 2026-11-30
 
+## Phase 6C continuation (6C.1 through 6C.3e, 2026-12-04)
+
+Opaque subtree safety (6C.1), bounded absence evidence (6C.2), directory conflict reporting (6C.3a), signed directory metadata (6C.3b), revision-bound reconstruction planning (6C.3c), atomic descriptor-relative subtree publication with `NOREPLACE` (6C.3d), and guarded undo, explicit crash recovery, and quarantine clear finalization (6C.3e) are implemented and qualified against release `d8077af2675625402b25a4f997ea8f79fc3f4cbbfa94f952d08cdee324e8c26f` and hooks `1b8f2bde0a2743771923e97a520cab865f72b066a4e6aa88d4b22948140e1a00`. All four matched allocation ceilings (`2112 / 5675 / 10815 / 3308` B) and 30-pair CPU6 read-latency TOST (`[0.90, 1.10]`) pass. See `PHASE6_ORCHESTRATION.md` for full receipts, preserved red baselines, and independent review status.
+
+## CoS project checkpoint hardening — 2026-11-30
+
 ## SEC-04 audit attribution correction — 2026-12-02
 
 Preserved independent final verdict as docs-only e1c81d4de708d96b51417b7caf07d4583b0fcc82: loaded-worker performance and seven Phase 4 deployment deferrals accepted; all historical red assertions retained; concrete remaining SEC-04 all-records audit mode invariant. No Phase3A, no production promotion. Original old ELF remains immutable, SHA 10c3c3f5e92433405cbdd5bd6d04436535adfbff815329c7e3c1da3a829f5b91.

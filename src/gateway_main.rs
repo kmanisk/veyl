@@ -6,24 +6,27 @@ mod connector;
 #[cfg(target_os = "linux")]
 mod file_access;
 #[cfg(target_os = "linux")]
+mod goals;
+#[cfg(target_os = "linux")]
 mod http;
 #[cfg(target_os = "linux")]
 mod inspection;
 #[cfg(target_os = "linux")]
 mod jobs;
 #[cfg(target_os = "linux")]
-mod goals;
+#[path = "platform/linux/browser.rs"]
+mod linux_browser;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux/cli.rs"]
 mod linux_cli;
 #[cfg(target_os = "linux")]
 mod linux_command;
 #[cfg(target_os = "linux")]
-#[path = "platform/linux/runtime.rs"]
-mod linux_runtime;
-#[cfg(target_os = "linux")]
 #[path = "platform/linux/desktop.rs"]
 mod linux_desktop;
+#[cfg(target_os = "linux")]
+#[path = "platform/linux/runtime.rs"]
+mod linux_runtime;
 #[cfg(target_os = "linux")]
 mod local_cli;
 #[cfg(target_os = "linux")]
@@ -59,6 +62,8 @@ mod unified;
 mod update_cli;
 #[cfg(target_os = "linux")]
 mod upstream;
+#[cfg(target_os = "linux")]
+mod workspace_cli;
 
 #[cfg(target_os = "linux")]
 use file_access::FileAccess;
@@ -77,9 +82,11 @@ const HELP: &str = "Veyl — local-first MCP gateway
   veyl standard  Enable Standard for all clients
   veyl tui       Open terminal monitor
   veyl ui        Open dashboard
+  veyl workspace Show or stage the default workspace
   veyl clients   List clients
   veyl goal      Manage goals
   veyl human-requests  Inspect or decide inert human requests
+  veyl provider-sessions  Inspect or revoke signed provider sessions
   veyl update    Update Veyl
 
 Use veyl help <command> for options, or veyl help advanced.";
@@ -95,8 +102,11 @@ fn main() {
     // Before aliases or worker dispatch: unaccepted Linux architectures
     // expose only the existing inert platform bootstrap.
     if cfg!(target_os = "linux") && !mcp_gateway::platform::LINUX_BASELINE {
-        let permitted = args == ["platform"] || args == ["platform-probe"]
-            || args == ["version"] || args == ["--version"] || args == ["-V"];
+        let permitted = args == ["platform"]
+            || args == ["platform-probe"]
+            || args == ["version"]
+            || args == ["--version"]
+            || args == ["-V"];
         if permitted {
             if let Err(message) = run(args) {
                 eprintln!("veyl: {message}");
@@ -139,8 +149,7 @@ fn main() {
         matches!(
             arg.to_str(),
             Some(
-                "up"
-                    | "down"
+                "up" | "down"
                     | "status"
                     | "clients"
                     | "disconnect"
@@ -168,6 +177,7 @@ fn main() {
                     | "yolo"
                     | "standard"
                     | "goal"
+                    | "workspace"
                     | "http"
                     | "oauth"
                     | "connector"
@@ -208,28 +218,37 @@ fn text_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
 
 fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "provider-sessions") {
+        return tools::provider_sessions::session_operator_cli(&text_args(args)?[1..]);
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "human-requests") {
         return tools::provider_sessions::operator_cli(&text_args(args)?[1..]);
     }
     #[cfg(all(target_os = "linux", feature = "test-hooks"))]
     if args == ["--code-mode-worker-hang"] {
-        return jobs::code_mode_worker(true).map_err(|_| "Code Mode sandbox unavailable".to_owned());
+        return jobs::code_mode_worker(true)
+            .map_err(|_| "Code Mode sandbox unavailable".to_owned());
     }
     #[cfg(all(target_os = "linux", feature = "test-hooks"))]
     if args == ["--code-mode-evaluate-hang"] {
-        return http::code_mode::evaluate(true).map_err(|_| "Code Mode evaluation failed".to_owned());
+        return http::code_mode::evaluate(true)
+            .map_err(|_| "Code Mode evaluation failed".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--code-mode-worker"] {
-        return jobs::code_mode_worker(false).map_err(|_| "Code Mode sandbox unavailable".to_owned());
+        return jobs::code_mode_worker(false)
+            .map_err(|_| "Code Mode sandbox unavailable".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--code-mode-evaluate"] {
-        return http::code_mode::evaluate(false).map_err(|_| "Code Mode evaluation failed".to_owned());
+        return http::code_mode::evaluate(false)
+            .map_err(|_| "Code Mode evaluation failed".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-export-worker"] {
-        return jobs::image_export_worker().map_err(|_| "Image export sandbox unavailable".to_owned());
+        return jobs::image_export_worker()
+            .map_err(|_| "Image export sandbox unavailable".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-export-decode"] {
@@ -237,11 +256,13 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-view-worker"] {
-        return jobs::image_decoder_worker(false).map_err(|_| "Image sandbox unavailable".to_owned());
+        return jobs::image_decoder_worker(false)
+            .map_err(|_| "Image sandbox unavailable".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-view-original-worker"] {
-        return jobs::image_decoder_worker(true).map_err(|_| "Image sandbox unavailable".to_owned());
+        return jobs::image_decoder_worker(true)
+            .map_err(|_| "Image sandbox unavailable".to_owned());
     }
     #[cfg(target_os = "linux")]
     if args == ["--image-view-decode"] {
@@ -310,6 +331,46 @@ fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         }
         #[cfg(not(target_os = "linux"))]
         return Err("Runtime prerequisites are not supported on this platform".into());
+    }
+    if args
+        .get(..2)
+        .is_some_and(|prefix| prefix == ["platform", "--browser-tabs"])
+    {
+        #[cfg(target_os = "linux")]
+        return linux_browser::cli(&args[2..]);
+        #[cfg(not(target_os = "linux"))]
+        return Err("Browser discovery is not supported on this platform".into());
+    }
+    if args == ["platform", "--desktop-windows"] {
+        #[cfg(target_os = "linux")]
+        {
+            println!("{}", linux_desktop::windows()?);
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Desktop windows are not supported on this platform".into());
+    }
+    if args
+        .get(..2)
+        .is_some_and(|prefix| prefix == ["platform", "--desktop-screenshot"])
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = linux_desktop::screenshot(&args[2..])?;
+            io::Write::write_all(&mut io::stdout().lock(), &bytes).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Desktop capture is not supported on this platform".into());
+    }
+    if args == ["platform", "--desktop-observe"] {
+        #[cfg(target_os = "linux")]
+        {
+            println!("{}", linux_desktop::observe()?);
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("Desktop observation is not supported on this platform".into());
     }
     if args == ["platform", "--desktop"] {
         #[cfg(target_os = "linux")]

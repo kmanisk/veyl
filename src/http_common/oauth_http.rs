@@ -2029,8 +2029,7 @@ pub fn rebind_stopped_scopes(
         local,
         old_binding,
         new_binding,
-        max_timeshift,
-        retained_roots,
+        durable::ScopeRebind::Optional { max_timeshift, retained_roots },
         publish_policy,
     )
 }
@@ -2042,7 +2041,30 @@ pub fn recover_stopped_scope_rebind(
     max_timeshift: Option<usize>,
     retained_roots: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
-    durable::recover_stopped_scope_rebind(dir, local, current_binding, max_timeshift, retained_roots)
+    durable::recover_stopped_scope_rebind(
+        dir, local, current_binding,
+        durable::ScopeRebind::Optional { max_timeshift, retained_roots },
+    )
+}
+
+pub fn rebind_stopped_workspace(
+    dir: &Path,
+    local: &str,
+    old_binding: &str,
+    new_binding: &str,
+    publish_policy: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    durable::rebind_stopped_scopes(
+        dir, local, old_binding, new_binding, durable::ScopeRebind::Workspace, publish_policy,
+    )
+}
+
+pub fn recover_stopped_workspace(
+    dir: &Path,
+    local: &str,
+    current_binding: &str,
+) -> Result<(), String> {
+    durable::recover_stopped_scope_rebind(dir, local, current_binding, durable::ScopeRebind::Workspace)
 }
 
 pub fn retire_stopped_issuer(

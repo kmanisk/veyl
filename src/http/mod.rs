@@ -3,27 +3,27 @@
 
 #[cfg(target_os = "linux")]
 mod activity;
+pub(crate) mod admission;
 #[cfg(target_os = "linux")]
 mod batch;
-pub(crate) mod admission;
+#[cfg(target_os = "linux")]
+pub(crate) mod code_mode;
 #[cfg(target_os = "linux")]
 pub(crate) mod dashboard;
 #[cfg(target_os = "linux")]
 pub(crate) mod funnel;
 #[cfg(target_os = "linux")]
+pub(crate) mod oauth;
+#[cfg(target_os = "linux")]
 pub(crate) mod operator;
 #[cfg(target_os = "linux")]
-pub(crate) mod oauth;
+mod provider_turn;
 #[cfg(target_os = "linux")]
 pub(crate) mod scope;
 #[cfg(target_os = "linux")]
 mod trace;
 #[cfg(target_os = "linux")]
 mod upstream_requests;
-#[cfg(target_os = "linux")]
-mod provider_turn;
-#[cfg(target_os = "linux")]
-pub(crate) mod code_mode;
 
 #[cfg(target_os = "linux")]
 pub(crate) use oauth::compute_unified_binding;
@@ -54,8 +54,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
 
-use mcp_gateway::security::policy::{self, Action, ExecutionMode, Grant, PolicyInput};
 use mcp_gateway::http_common::{one, one_value};
+use mcp_gateway::security::policy::{self, Action, ExecutionMode, Grant, PolicyInput};
 
 use crate::file_access::FileAccess;
 #[cfg(target_os = "linux")]
@@ -128,7 +128,8 @@ async fn handle_control_stream(
         let result = tokio::task::spawn_blocking(move || {
             use operator::Mode;
             if parsed["confirm"] != true
-                || parsed["config"].as_str().map(std::path::Path::new) != Some(snapshot.policy.path())
+                || parsed["config"].as_str().map(std::path::Path::new)
+                    != Some(snapshot.policy.path())
             {
                 return Err("Global decision does not match the running policy".to_owned());
             }
@@ -143,7 +144,9 @@ async fn handle_control_stream(
             };
             let expected_sha = parsed["expected_policy_sha256"]
                 .as_str()
-                .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .filter(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
                 .ok_or_else(|| "Missing or invalid global policy digest precondition".to_owned())?
                 .to_owned();
             let mode = match parsed["mode"].as_str() {
@@ -152,24 +155,33 @@ async fn handle_control_stream(
                 _ => return Err("Invalid global mode".to_owned()),
             };
             snapshot.apply_global_mode(mode, Some((expected_generation, expected_sha)))
-        }).await;
+        })
+        .await;
         let (status, body) = match result {
             Ok(Ok(reauth)) => (200, serde_json::json!({"reauthorization_required": reauth})),
             Ok(Err(error)) => (409, serde_json::json!({"error": error})),
-            Err(_) => (503, serde_json::json!({"error": "Global decision worker unavailable"})),
+            Err(_) => (
+                503,
+                serde_json::json!({"error": "Global decision worker unavailable"}),
+            ),
         };
         format!("{}\n", serde_json::json!({"status": status, "body": body}))
     } else if parsed["action"] == "oauth_scope_reauthorize" {
         let snapshot = state.clone();
         let result = tokio::task::spawn_blocking(move || {
             if parsed["confirm"] != true
-                || parsed["config"].as_str().map(std::path::Path::new) != Some(snapshot.policy.path())
+                || parsed["config"].as_str().map(std::path::Path::new)
+                    != Some(snapshot.policy.path())
             {
-                return Err("OAuth scope reauthorization does not match the running policy".to_owned());
+                return Err(
+                    "OAuth scope reauthorization does not match the running policy".to_owned(),
+                );
             }
             let expected_sha = parsed["expected_policy_sha256"]
                 .as_str()
-                .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .filter(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
                 .ok_or_else(|| "Missing or invalid policy digest precondition".to_owned())?
                 .to_owned();
             let raw_params = parsed["params"]
@@ -193,7 +205,10 @@ async fn handle_control_stream(
                 }),
             ),
             Ok(Err(error)) => (409, serde_json::json!({"error": error})),
-            Err(_) => (503, serde_json::json!({"error": "OAuth scope worker unavailable"})),
+            Err(_) => (
+                503,
+                serde_json::json!({"error": "OAuth scope worker unavailable"}),
+            ),
         };
         format!("{}\n", serde_json::json!({"status": status, "body": body}))
     } else if let Some(oauth) = &state.oauth {
@@ -217,9 +232,8 @@ async fn handle_control_stream(
                     .await
                     .map(|collected| collected.to_bytes())
                     .unwrap_or_default();
-                let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
-                    Value::String(String::from_utf8_lossy(&body).into_owned())
-                });
+                let parsed: Value = serde_json::from_slice(&body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
                 format!(
                     "{}\n",
                     serde_json::json!({"status": status, "body": parsed})
@@ -269,7 +283,10 @@ const MAX_BODY: usize = 1_048_576;
 const MAX_SESSIONS: usize = 128;
 const MAX_CONNECTIONS: usize = 32;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-use mcp_gateway::core::{protocol::MCP_VERSION, session::{OwnedSession, random_id}};
+use mcp_gateway::core::{
+    protocol::MCP_VERSION,
+    session::{OwnedSession, random_id},
+};
 
 type Reply = Response<Full<Bytes>>;
 
@@ -328,29 +345,36 @@ impl State {
             false,
             precondition_ref,
             &|settings, mode, recovering| {
-            use mcp_gateway::core::oauth::ConnectionMode;
-            let Some(oauth) = self.oauth.as_ref().filter(|oauth| oauth.unified) else {
-                return crate::mode_cli::update_stopped_oauth(self.policy.path(), settings, mode, recovering);
-            };
-            if settings.oauth.as_ref().is_none_or(|configured| {
-                configured.state_dir.canonicalize().ok().as_ref() != oauth.durable_state_dir.as_ref()
-                    || oauth.server.local_client() != configured.local_client.as_str()
-            }) {
-                return Err("Running OAuth state differs from policy; restart required".into());
-            }
-            let target = if mode == operator::Mode::NativeYolo {
-                if !oauth.unified_ready(settings)
-                    || !self.mutations.available()
-                    || !self.jobs.as_ref().is_some_and(crate::jobs::Jobs::available)
-                {
-                    return Err("Native OAuth authorization unavailable".into());
+                use mcp_gateway::core::oauth::ConnectionMode;
+                let Some(oauth) = self.oauth.as_ref().filter(|oauth| oauth.unified) else {
+                    return crate::mode_cli::update_stopped_oauth(
+                        self.policy.path(),
+                        settings,
+                        mode,
+                        recovering,
+                    );
+                };
+                if settings.oauth.as_ref().is_none_or(|configured| {
+                    configured.state_dir.canonicalize().ok().as_ref()
+                        != oauth.durable_state_dir.as_ref()
+                        || oauth.server.local_client() != configured.local_client.as_str()
+                }) {
+                    return Err("Running OAuth state differs from policy; restart required".into());
                 }
-                ConnectionMode::Yolo
-            } else {
-                ConnectionMode::Standard
-            };
-            oauth.server.apply_global_mode(target, recovering)
-        })
+                let target = if mode == operator::Mode::NativeYolo {
+                    if !oauth.unified_ready(settings)
+                        || !self.mutations.available()
+                        || !self.jobs.as_ref().is_some_and(crate::jobs::Jobs::available)
+                    {
+                        return Err("Native OAuth authorization unavailable".into());
+                    }
+                    ConnectionMode::Yolo
+                } else {
+                    ConnectionMode::Standard
+                };
+                oauth.server.apply_global_mode(target, recovering)
+            },
+        )
     }
 
     fn reauthorize_oauth_scopes(&self, params: &[&str], expected_sha: &str) -> Result<(), String> {
@@ -476,10 +500,7 @@ pub(crate) struct UnifiedRuntimeOptions {
 }
 
 #[cfg(target_os = "linux")]
-fn is_oauth_or_tunnel_request(
-    request: &Request<Incoming>,
-    oauth: &oauth::Native,
-) -> bool {
+fn is_oauth_or_tunnel_request(request: &Request<Incoming>, oauth: &oauth::Native) -> bool {
     let path = request.uri().path();
     if path.starts_with("/oauth/") || path.starts_with("/.well-known/") {
         return true;
@@ -512,7 +533,7 @@ impl Drop for RuntimeStatusFile {
 }
 
 pub fn run(args: Vec<OsString>) -> Result<(), String> {
-    run_inner(args,None,false,None,None)
+    run_inner(args, None, false, None, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -520,14 +541,41 @@ pub(crate) fn run_unified(options: UnifiedRuntimeOptions) -> Result<(), String> 
     run_inner_unified(options)
 }
 
-pub(crate) fn run_onboarded(path: PathBuf, config: Value, open_ui: bool, funnel:Option<crate::tailnet::oauth_provider::Plan>, control: Option<std::os::unix::net::UnixListener>) -> Result<(),String> {
-    let origin=funnel.as_ref().map_or("https://veyl.example",|p|p.origin()).to_owned();
-    run_inner(vec!["--listen".into(),"127.0.0.1:0".into(),"--config".into(),path.into_os_string(),
-        "--oauth-preview-origin".into(),origin.into()],Some(config),open_ui,funnel,control)
+pub(crate) fn run_onboarded(
+    path: PathBuf,
+    config: Value,
+    open_ui: bool,
+    funnel: Option<crate::tailnet::oauth_provider::Plan>,
+    control: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), String> {
+    let origin = funnel
+        .as_ref()
+        .map_or("https://veyl.example", |p| p.origin())
+        .to_owned();
+    run_inner(
+        vec![
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--config".into(),
+            path.into_os_string(),
+            "--oauth-preview-origin".into(),
+            origin.into(),
+        ],
+        Some(config),
+        open_ui,
+        funnel,
+        control,
+    )
 }
 
-fn run_inner(args: Vec<OsString>, automated: Option<Value>, open_ui: bool, funnel:Option<crate::tailnet::oauth_provider::Plan>, control: Option<std::os::unix::net::UnixListener>) -> Result<(), String> {
-    let onboarded=automated.is_some();
+fn run_inner(
+    args: Vec<OsString>,
+    automated: Option<Value>,
+    open_ui: bool,
+    funnel: Option<crate::tailnet::oauth_provider::Plan>,
+    control: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), String> {
+    let onboarded = automated.is_some();
     let mut listen = None;
     let mut config = None;
     #[cfg(target_os = "linux")]
@@ -567,15 +615,32 @@ fn run_inner(args: Vec<OsString>, automated: Option<Value>, open_ui: bool, funne
         if addr.port() != 0 {
             return Err("OAuth native preview requires an ephemeral MCP port".into());
         }
-        Some(oauth::Native::open(origin.to_str().ok_or("Invalid preview origin")?, &config, &path, automated,funnel.is_some())?)
+        Some(oauth::Native::open(
+            origin.to_str().ok_or("Invalid preview origin")?,
+            &config,
+            &path,
+            automated,
+            funnel.is_some(),
+        )?)
     } else {
         None
     };
-    run_loop(addr, path, onboarded, open_ui, funnel, None, control,
-        #[cfg(target_os = "linux")] policy,
-        #[cfg(target_os = "linux")] config,
-        #[cfg(target_os = "linux")] oauth,
-        None)
+    run_loop(
+        addr,
+        path,
+        onboarded,
+        open_ui,
+        funnel,
+        None,
+        control,
+        #[cfg(target_os = "linux")]
+        policy,
+        #[cfg(target_os = "linux")]
+        config,
+        #[cfg(target_os = "linux")]
+        oauth,
+        None,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -587,7 +652,10 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
         Ok(pair) => pair,
         Err(err) => {
             if let UnifiedTunnelLaunch::Tailscale { socket, .. } = &options.tunnel {
-                let _ = crate::tailnet::oauth_provider::recover_shared(&options.path, socket.as_deref());
+                let _ = crate::tailnet::oauth_provider::recover_shared(
+                    &options.path,
+                    socket.as_deref(),
+                );
             }
             return Err(err);
         }
@@ -612,12 +680,25 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
         UnifiedTunnelLaunch::None => TunnelCfg::None,
         UnifiedTunnelLaunch::Tailscale { socket, port } => {
             let port = port.or_else(|| config.tailnet.as_ref().map(|t| t.mcp_https_port));
-            let managed = config.tailnet.as_ref().filter(|tailnet| tailnet.managed_node);
+            let managed = config
+                .tailnet
+                .as_ref()
+                .filter(|tailnet| tailnet.managed_node);
             let plan = if managed.is_some() {
                 crate::tailnet::oauth_provider::Plan::detect_dedicated(socket, port, true)
-            } else if config.tailnet.as_ref().is_some_and(|t|t.foreground_oauth_443) {
-                if port!=Some(443) {return Err("Configured exclusive port is 443; migrate the issuer first".into());}
-                crate::tailnet::oauth_provider::Plan::detect_dedicated(socket,port,options.systemd_unit)
+            } else if config
+                .tailnet
+                .as_ref()
+                .is_some_and(|t| t.foreground_oauth_443)
+            {
+                if port != Some(443) {
+                    return Err("Configured exclusive port is 443; migrate the issuer first".into());
+                }
+                crate::tailnet::oauth_provider::Plan::detect_dedicated(
+                    socket,
+                    port,
+                    options.systemd_unit,
+                )
             } else if options.systemd_unit {
                 crate::tailnet::oauth_provider::Plan::detect_for_service(socket, port)
             } else {
@@ -625,10 +706,15 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
             }
             .map_err(recover_on_err)?;
             if let Some(tailnet) = managed
-                && plan.origin() != crate::tailnet::oauth_provider::dedicated_origin(
-                    &tailnet.hostname, tailnet.mcp_https_port)
+                && plan.origin()
+                    != crate::tailnet::oauth_provider::dedicated_origin(
+                        &tailnet.hostname,
+                        tailnet.mcp_https_port,
+                    )
             {
-                return Err("Managed Tailscale hostname changed; explicit issuer migration required".into());
+                return Err(
+                    "Managed Tailscale hostname changed; explicit issuer migration required".into(),
+                );
             }
             TunnelCfg::Tailscale(plan)
         }
@@ -647,11 +733,18 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
                 .oauth
                 .as_ref()
                 .filter(|o| o.enabled && o.state_dir.join("oauth-state.json").exists())
-                .and_then(|o| mcp_gateway::http_common::oauth_http::persisted_origin(&o.state_dir).ok());
+                .and_then(|o| {
+                    mcp_gateway::http_common::oauth_http::persisted_origin(&o.state_dir).ok()
+                });
             (
                 None,
                 None,
-                saved.map(|origin| (origin, mcp_gateway::http_common::oauth_http::IngressKind::Direct)),
+                saved.map(|origin| {
+                    (
+                        origin,
+                        mcp_gateway::http_common::oauth_http::IngressKind::Direct,
+                    )
+                }),
             )
         }
         TunnelCfg::Tailscale(plan) => {
@@ -674,7 +767,10 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
             (
                 Some(plan),
                 None,
-                Some((origin, mcp_gateway::http_common::oauth_http::IngressKind::TailscaleFunnel)),
+                Some((
+                    origin,
+                    mcp_gateway::http_common::oauth_http::IngressKind::TailscaleFunnel,
+                )),
             )
         }
         TunnelCfg::Cloudflare(cf) => {
@@ -693,22 +789,28 @@ fn run_inner_unified(options: UnifiedRuntimeOptions) -> Result<(), String> {
             (
                 None,
                 Some(cf),
-                Some((origin, mcp_gateway::http_common::oauth_http::IngressKind::CloudflareTunnel)),
+                Some((
+                    origin,
+                    mcp_gateway::http_common::oauth_http::IngressKind::CloudflareTunnel,
+                )),
             )
         }
     };
-    let oauth = if let (Some(_), Some((origin, ingress))) = (&config.oauth, origin_and_ingress.as_ref()) {
-        Some(oauth::Native::open_unified(
-            origin,
-            &config,
-            &options.path,
-            *ingress,
-            options.initialize_oauth,
-        )
-        .map_err(recover_on_err)?)
-    } else {
-        None
-    };
+    let oauth =
+        if let (Some(_), Some((origin, ingress))) = (&config.oauth, origin_and_ingress.as_ref()) {
+            Some(
+                oauth::Native::open_unified(
+                    origin,
+                    &config,
+                    &options.path,
+                    *ingress,
+                    options.initialize_oauth,
+                )
+                .map_err(recover_on_err)?,
+            )
+        } else {
+            None
+        };
     let cf_info = cf_settings.map(|cf| {
         let dir = options
             .path
@@ -788,10 +890,14 @@ fn run_loop(
     #[cfg(target_os = "linux")]
     if !diagnostic_only {
         operator::verify_approvals(&config)?;
-        crate::jobs::cos_restart_barrier(&path).map_err(|_| "Prior ephemeral command teardown not verified")?;
+        crate::jobs::cos_restart_barrier(&path)
+            .map_err(|_| "Prior ephemeral command teardown not verified")?;
         mutations.recover(&config.clients, config.workspace.as_deref())?;
-        if config.clients.iter().any(|c| c.tools.contains(&Tool::CosAskUser) || c.tools.contains(&Tool::CosUserRequestStatus)) {
-            crate::tools::provider_sessions::recover_human_requests(&path,unix_seconds()).map_err(|e|e.code().to_owned())?;
+        if config.clients.iter().any(|c| {
+            c.tools.contains(&Tool::CosAskUser) || c.tools.contains(&Tool::CosUserRequestStatus)
+        }) {
+            crate::tools::provider_sessions::recover_human_requests(&path, unix_seconds())
+                .map_err(|e| e.code().to_owned())?;
         }
     }
     #[cfg(target_os = "linux")]
@@ -810,8 +916,10 @@ fn run_loop(
         .transpose()?;
 
     #[cfg(target_os = "linux")]
-    if let Some(jobs)=&jobs && jobs.recovered_scoped_pins
-        && crate::goals::reconcile_published_pins(&path,jobs).is_err() {
+    if let Some(jobs) = &jobs
+        && jobs.recovered_scoped_pins
+        && crate::goals::reconcile_published_pins(&path, jobs).is_err()
+    {
         // Conservative retention on unavailable or inconsistent proof. Never
         // treat a cleanup failure as authorization to replay execution.
         eprintln!("Published scoped receipt pin reconciliation incomplete");
@@ -1607,9 +1715,12 @@ async fn serve_admitted(
                 if ![AuditPhase::Intent, AuditPhase::Success]
                     .into_iter()
                     .all(|phase| {
-                        snapshot_state
-                            .mutations
-                            .record_runtime_mode(principal, "oauth_admission", mode_label, phase)
+                        snapshot_state.mutations.record_runtime_mode(
+                            principal,
+                            "oauth_admission",
+                            mode_label,
+                            phase,
+                        )
                     })
                 {
                     return Err("Audit unavailable");
@@ -1618,7 +1729,11 @@ async fn serve_admitted(
             Ok((settings, identity))
         };
         let loaded = if let Some(oauth) = &state.oauth {
-            oauth.server.admission_work(false, load).await.map_err(|_| ())
+            oauth
+                .server
+                .admission_work(false, load)
+                .await
+                .map_err(|_| ())
         } else {
             tokio::task::spawn_blocking(load).await.map_err(|_| ())
         };
@@ -1651,12 +1766,10 @@ async fn serve_admitted(
                     Err(msg) => return simple(StatusCode::SERVICE_UNAVAILABLE, msg),
                 }
             }
-            (None, Some(oauth)) => {
-                match oauth.resolve_unified_client(&settings, &identity, now) {
-                    Ok(c) => ResolvedClient::Owned(Box::new(c)),
-                    Err(msg) => return simple(StatusCode::SERVICE_UNAVAILABLE, msg),
-                }
-            }
+            (None, Some(oauth)) => match oauth.resolve_unified_client(&settings, &identity, now) {
+                Ok(c) => ResolvedClient::Owned(Box::new(c)),
+                Err(msg) => return simple(StatusCode::SERVICE_UNAVAILABLE, msg),
+            },
             _ => return simple(StatusCode::UNAUTHORIZED, "Unauthorized"),
         };
         (client, Some(identity))
@@ -1726,7 +1839,12 @@ async fn serve_admitted(
     #[cfg(target_os = "linux")]
     let client: &Client = &resolved_client;
     #[cfg(target_os = "linux")]
-    let session_scope = (marker, oauth_identity.as_ref().map(|identity| (identity.family, identity.oauth_client.clone())));
+    let session_scope = (
+        marker,
+        oauth_identity
+            .as_ref()
+            .map(|identity| (identity.family, identity.oauth_client.clone())),
+    );
     #[cfg(not(target_os = "linux"))]
     let session_scope = (marker, None);
     #[cfg(target_os = "linux")]
@@ -1759,8 +1877,7 @@ async fn serve_admitted(
     if request.method() != Method::POST {
         return simple(StatusCode::METHOD_NOT_ALLOWED, "Only POST is supported");
     }
-    if one(request.headers(), "content-type") != Some("application/json")
-    {
+    if one(request.headers(), "content-type") != Some("application/json") {
         return simple(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required");
     }
 
@@ -1780,7 +1897,9 @@ async fn serve_admitted(
         _ => return simple(StatusCode::BAD_REQUEST, "Invalid request body"),
     };
     #[cfg(target_os = "linux")]
-    if let Some(evidence) = &mut evidence { evidence.bind_body(&body); }
+    if let Some(evidence) = &mut evidence {
+        evidence.bind_body(&body);
+    }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(value @ Value::Object(_)) => value,
         _ => return simple(StatusCode::BAD_REQUEST, "Malformed JSON-RPC request"),
@@ -1821,16 +1940,25 @@ async fn serve_admitted(
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Session unavailable");
         }
         #[cfg(target_os = "linux")]
-        let binding = if client.automatic_project_checkpoints && !client.provider_turn_keys.is_empty() {
-            provider_turn::binding(client, &settings, &session_scope, &id)
-        } else { None };
-        sessions.insert(id.clone(), Session::new(client.id.clone(), session_scope, protocol));
+        let binding =
+            if client.automatic_project_checkpoints && !client.provider_turn_keys.is_empty() {
+                provider_turn::binding(client, &settings, &session_scope, &id)
+            } else {
+                None
+            };
+        sessions.insert(
+            id.clone(),
+            Session::new(client.id.clone(), session_scope, protocol),
+        );
         #[allow(unused_mut)]
         let mut response = json_response(StatusCode::OK, reply, Some(&id));
         #[cfg(target_os = "linux")]
         if let Some(binding) = binding
-            && let Ok(value) = HeaderValue::from_str(&provider_turn::challenge(&binding)) {
-            response.headers_mut().insert(provider_turn::BINDING_HEADER, value);
+            && let Ok(value) = HeaderValue::from_str(&provider_turn::challenge(&binding))
+        {
+            response
+                .headers_mut()
+                .insert(provider_turn::BINDING_HEADER, value);
         }
         return response;
     }
@@ -1856,14 +1984,20 @@ async fn serve_admitted(
         && payload.get("id").is_none()
         && payload["jsonrpc"] == "2.0"
     {
-        state.upstream_requests.cancel(&session_id, &payload["params"]["requestId"]);
+        state
+            .upstream_requests
+            .cancel(&session_id, &payload["params"]["requestId"]);
         if let Some(request) = upstream_requests::request_key(&payload["params"]["requestId"]) {
             let state = Arc::clone(&state);
             let client_id = client.id.clone();
             let transport = session_id.clone();
             drop(sessions);
-            let _ = tokio::task::spawn_blocking(move ||
-                state.cos_commands.cancel(&client_id,&transport,Some(&request))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                state
+                    .cos_commands
+                    .cancel(&client_id, &transport, Some(&request))
+            })
+            .await;
         }
         return simple(StatusCode::ACCEPTED, "");
     }
@@ -1873,16 +2007,23 @@ async fn serve_admitted(
         .actions
         .contains(&mcp_gateway::security::policy::Action::CallUpstream)
     {
-        extend.store(client.upstreams.extra_response_seconds(&settings.upstreams, &payload),
-            std::sync::atomic::Ordering::Relaxed);
+        extend.store(
+            client
+                .upstreams
+                .extra_response_seconds(&settings.upstreams, &payload),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     #[cfg(target_os = "linux")]
     if matches!(method, Some("tools/list" | "tools/call")) {
-        if payload["params"]["name"].as_str().is_some_and(|name|
-            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec"|"save_image")
-            || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
-            extend.fetch_max(35,std::sync::atomic::Ordering::Relaxed);
+        if payload["params"]["name"].as_str().is_some_and(|name| {
+            matches!(
+                name,
+                "cos_exec_command" | "cos_write_stdin" | "write_stdin" | "exec" | "save_image"
+            ) || name == "exec_command" && client.tools.contains(&Tool::CosExecCommand)
+        }) {
+            extend.fetch_max(35, std::sync::atomic::Ordering::Relaxed);
         }
         // Tool requests leave protocol phase unchanged. Release session state
         // before waiting on storage, a short command, or crash instrumentation.
@@ -1893,18 +2034,23 @@ async fn serve_admitted(
         let Ok(worker) = state.tool_workers.clone().try_acquire_owned() else {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Tool workers busy");
         };
-        let cos_request = payload["params"]["name"].as_str().is_some_and(|name|
-            matches!(name,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec"|"save_image")
-                || name=="exec_command" && client.tools.contains(&Tool::CosExecCommand)
-                    && (payload["params"]["arguments"].get("cmd").is_some()
-                        || payload["params"]["arguments"].get("cmds").is_some()
-                        || !client.tools.contains(&Tool::ExecCommand)));
-        let request = if method == Some("tools/call") && (cos_request
-            || client.actions.contains(&Action::CallUpstream)
-            && !client.upstreams.servers.is_empty()
-            && payload["params"]["name"].as_str().is_some_and(|name| {
-                matches!(Tool::parse(name), None | Some(Tool::UpstreamsCall))
-            })) {
+        let cos_request = payload["params"]["name"].as_str().is_some_and(|name| {
+            matches!(
+                name,
+                "cos_exec_command" | "cos_write_stdin" | "write_stdin" | "exec" | "save_image"
+            ) || name == "exec_command"
+                && client.tools.contains(&Tool::CosExecCommand)
+                && (payload["params"]["arguments"].get("cmd").is_some()
+                    || payload["params"]["arguments"].get("cmds").is_some()
+                    || !client.tools.contains(&Tool::ExecCommand))
+        });
+        let request = if method == Some("tools/call")
+            && (cos_request
+                || client.actions.contains(&Action::CallUpstream)
+                    && !client.upstreams.servers.is_empty()
+                    && payload["params"]["name"].as_str().is_some_and(|name| {
+                        matches!(Tool::parse(name), None | Some(Tool::UpstreamsCall))
+                    })) {
             match upstream_requests::request_key(&payload["id"])
                 .map(|id| state.upstream_requests.start(&session_id, id))
                 .transpose()
@@ -1916,10 +2062,13 @@ async fn serve_admitted(
             None
         };
         let upstream_cancellation = request.as_ref().map(upstream_requests::RequestGuard::token);
-        *call = state
-            .admin
-            .as_ref()
-            .and_then(|admin| admin.activity.start(&client.id, &payload, client.upstreams.activity_label(&payload)));
+        *call = state.admin.as_ref().and_then(|admin| {
+            admin.activity.start(
+                &client.id,
+                &payload,
+                client.upstreams.activity_label(&payload),
+            )
+        });
         let trace_key = call.as_ref().map(activity::Call::trace_key);
         let expected_client_id = client.id.clone();
         return match tokio::task::spawn_blocking(move || {
@@ -1971,21 +2120,25 @@ async fn serve_admitted(
                 return simple(StatusCode::FORBIDDEN, "Session access denied");
             }
             if worker_identity.is_some()
-                && ![AuditPhase::Intent, AuditPhase::Success].into_iter().all(|phase| {
-                    state.mutations.record_runtime_mode(
-                        &worker_client.id,
-                        "oauth_worker_admission",
-                        worker_client.mode.audit_mode().unwrap_or("standard"),
-                        phase,
-                    )
-                })
+                && ![AuditPhase::Intent, AuditPhase::Success]
+                    .into_iter()
+                    .all(|phase| {
+                        state.mutations.record_runtime_mode(
+                            &worker_client.id,
+                            "oauth_worker_admission",
+                            worker_client.mode.audit_mode().unwrap_or("standard"),
+                            phase,
+                        )
+                    })
             {
                 return simple(StatusCode::SERVICE_UNAVAILABLE, "Audit unavailable");
             }
             let verified = if worker_client.automatic_project_checkpoints {
-                provider_turn::binding(&worker_client,&current,&session_scope,&session_id)
-                    .and_then(|binding| evidence.as_ref()?.verify(binding,&worker_client,now))
-            } else { None };
+                provider_turn::binding(&worker_client, &current, &session_scope, &session_id)
+                    .and_then(|binding| evidence.as_ref()?.verify(binding, &worker_client, now))
+            } else {
+                None
+            };
             dispatch_tools(
                 &mut protocol,
                 payload,
@@ -2014,7 +2167,7 @@ async fn serve_admitted(
         client,
         &settings,
         #[cfg(target_os = "linux")]
-        (None,None),
+        (None, None),
         #[cfg(target_os = "linux")]
         None,
         #[cfg(target_os = "linux")]
@@ -2036,11 +2189,14 @@ fn dispatch_tools(
         Option<&mcp_gateway::http_common::oauth_http::Identity>,
     ),
     #[cfg(target_os = "linux")] upstream_cancellation: Option<&crate::upstream::Cancellation>,
-    #[cfg(target_os = "linux")] verified_turn: Option<&mcp_gateway::core::provider_turn::VerifiedTurn>,
+    #[cfg(target_os = "linux")] verified_turn: Option<
+        &mcp_gateway::core::provider_turn::VerifiedTurn,
+    >,
     #[cfg(target_os = "linux")] transport: &str,
 ) -> Reply {
     #[cfg(target_os = "linux")]
-    let command_request = upstream_requests::request_key(&payload["id"]).filter(|id| id.len() <= 256);
+    let command_request =
+        upstream_requests::request_key(&payload["id"]).filter(|id| id.len() <= 256);
     #[cfg(target_os = "linux")]
     let oauth_owner = oauth_identity.map(oauth::job_owner);
     #[cfg(target_os = "linux")]
@@ -2048,10 +2204,16 @@ fn dispatch_tools(
     #[cfg(target_os = "linux")]
     let trace = trace_key.filter(|(id, _)| {
         // A continuation brief and its signed cursors are not diagnostic data.
-        if client.automatic_project_checkpoints && payload["params"]["name"] == "project_checkpoint"
-            || payload["params"]["name"].as_str().is_some_and(|n|
-                matches!(n,"cos_exec_command"|"cos_write_stdin"|"write_stdin"|"exec"|"save_image") || Tool::parse(n).is_some_and(Tool::is_cos_session)
-                || n=="exec_command" && client.tools.contains(&Tool::CosExecCommand)) {
+        if payload["params"]["arguments"].get("provider_artifact_sha256").is_some()
+            || client.automatic_project_checkpoints && payload["params"]["name"] == "project_checkpoint"
+            || payload["params"]["name"].as_str().is_some_and(|n| {
+                matches!(
+                    n,
+                    "cos_exec_command" | "cos_write_stdin" | "write_stdin" | "exec" | "save_image"
+                ) || Tool::parse(n).is_some_and(Tool::is_cos_session)
+                    || n == "exec_command" && client.tools.contains(&Tool::CosExecCommand)
+            })
+        {
             return false;
         }
         state.admin.as_ref().is_some_and(|admin| {
@@ -2118,6 +2280,27 @@ fn dispatch_tools(
                 .map(|tool| {
                     let mut schema = tool.schema();
                     #[cfg(target_os = "linux")]
+                    if tool == Tool::ProjectContext && client.explicit_extra_roots
+                        && !client.extra_roots.is_empty()
+                    {
+                        schema["inputSchema"]["properties"]["discover_projects"] = serde_json::json!({
+                            "type": "boolean", "const": true,
+                            "description": "List this client's explicitly approved project roots. Supply this argument alone."
+                        });
+                    }
+                    #[cfg(target_os = "linux")]
+                    if tool == Tool::ViewImage && oauth_identity.is_none()
+                        && client.automatic_project_checkpoints
+                        && provider_turn::supported(tool, client)
+                        && permit_tool(Tool::ProjectCheckpoint,client,state,settings,audited,now,false).is_ok()
+                        && permit_tool(Tool::ReadFile,client,state,settings,audited,now,false).is_ok()
+                    {
+                        schema["inputSchema"]["properties"]["provider_artifact_sha256"] = serde_json::json!({
+                            "type": "string", "pattern": "^[0-9a-f]{64}$",
+                            "description": "Retrieve the exact PNG, JPEG or WebP artifact from the approved workspace (512 KiB maximum). Requires this request to be signed by the enrolled provider."
+                        });
+                    }
+                    #[cfg(target_os = "linux")]
                     if tool == Tool::ReadFile {
                         schema["description"] = "Read a UTF-8 file (maximum 65536 bytes). Default format is text; use format=json for an exact JSON-escaped text and byte-count result when the client trims whitespace.".into();
                         schema["inputSchema"]["properties"]["format"] = serde_json::json!({
@@ -2154,7 +2337,6 @@ fn dispatch_tools(
                         schema["description"]=serde_json::json!("Execute explicitly granted arbitrary code in the offline, writable workspace sandbox. Returns a durable job ID; poll job_status/job_logs for completion.");
                         schema["inputSchema"]["properties"]["cwd"]=serde_json::json!({"type":"string","enum":["."]});
                         if tool==Tool::TaskRun {
-                            schema["inputSchema"]["properties"]["wait_seconds"]=serde_json::json!({"type":"integer","minimum":0,"maximum":2,"default":2});
                             schema["inputSchema"]["properties"]["ephemeral_worktree"]=serde_json::json!({"type":"boolean","enum":[false]});
                         }
                     }
@@ -2191,6 +2373,50 @@ fn dispatch_tools(
                                 properties["cwd"] = serde_json::json!({
                                     "type":"string", "description":"Host path, absolute or relative to the approved default workspace"
                                 });
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    if tool == Tool::TaskRun {
+                        let properties = &mut schema["inputSchema"]["properties"];
+                        if oauth_owner.is_some() {
+                            let wait = crate::jobs::OAUTH_WAIT_MAX;
+                            properties["wait_seconds"] = serde_json::json!({
+                                "type":"integer", "minimum":0, "maximum":wait, "default":wait
+                            });
+                            if client.mode != ExecutionMode::Yolo {
+                                properties["cwd"] = serde_json::json!({"type":"string","enum":["."]});
+                                properties["ephemeral_worktree"] = serde_json::json!({"type":"boolean","const":false,"default":false});
+                            }
+                        }
+                        let limit = client.job_runtime_limit_seconds;
+                        let mut timeout = serde_json::json!({"type":"integer", "minimum":1, "maximum":limit});
+                        if client.mode == ExecutionMode::Yolo {
+                            if let Some(default) = client.native_default_timeout {
+                                timeout["default"] = serde_json::json!(default);
+                            } else {
+                                timeout["description"] = "Omit to use the native policy without a fixed deadline.".into();
+                            }
+                        } else {
+                            timeout["default"] = serde_json::json!(crate::jobs::TASK_TIMEOUT_DEFAULT.min(limit));
+                        }
+                        properties["timeout_seconds"] = timeout;
+                        let native = client.mode == ExecutionMode::Yolo;
+                        let cpu = client.job_cpu_percent_limit;
+                        let memory = client.job_memory_bytes_limit;
+                        let output = client.job_output_limit_bytes as u64;
+                        for (name, maximum, default) in [
+                            ("cpu_percent", if native && cpu == 0 { 1600 } else { cpu },
+                                if native { cpu } else { 100.min(cpu) }),
+                            ("memory_bytes", if native && memory == 0 { 16 * 1024 * 1024 * 1024 } else { memory },
+                                if native { memory } else { crate::jobs::TASK_MEMORY_DEFAULT.min(memory) }),
+                            ("max_output_bytes", output, crate::jobs::TASK_OUTPUT_DEFAULT.min(output)),
+                        ] {
+                            properties[name]["maximum"] = maximum.into();
+                            if default != 0 {
+                                properties[name]["default"] = default.into();
+                            } else {
+                                properties[name]["description"] = "Omit to use the native policy without this resource limit.".into();
                             }
                         }
                     }
@@ -2253,6 +2479,15 @@ fn dispatch_tools(
                 && (args.is_some_and(|a|a.get("cmd").is_some() || a.get("cmds").is_some()) || !client.tools.contains(&Tool::ExecCommand)) {
                 Some(Tool::CosExecCommand)
             } else {Tool::parse(name)};
+            #[cfg(target_os = "linux")]
+            if tool == Some(Tool::ViewImage)
+                && args.is_some_and(|a| a.get("provider_artifact_sha256").is_some())
+            {
+                let Some(verified) = verified_turn.filter(|_| observe && client.automatic_project_checkpoints) else {
+                    return Some(tool_text(true, PROVIDER_TURN_UNVERIFIED));
+                };
+                return Some(provider_turn::dispatch(state,settings,client,verified,Tool::ViewImage,args,unix_seconds(),oauth_identity.is_some(),transport,command_request.as_deref(),upstream_cancellation));
+            }
             // Fenced tools take a separate synchronous, workspace-scoped path.
             // Missing evidence or unsupported mutations never fall through to
             // native, detached job, extension or upstream dispatch.
@@ -2471,7 +2706,7 @@ fn dispatch_tools(
             if tool == Tool::ProjectCheckpoint {
                 let action = args.and_then(|a| a.get("action")).and_then(Value::as_str);
                 if permits(Tool::ReadFile).is_err()
-                    || matches!(action,Some("restore"|"recover_delete"|"prune_dirs"|"restore_tree"|"recover_batch_delete")) && (permits(Tool::RewindRestore).is_err() || permits(Tool::WriteFile).is_err())
+                    || matches!(action,Some("restore"|"recover_delete"|"prune_dirs"|"restore_tree"|"recover_batch_delete"|"reconstruct_subtree"|"recover_reconstruction"|"undo_reconstruction")) && (permits(Tool::RewindRestore).is_err() || permits(Tool::WriteFile).is_err())
                     || action == Some("clear") && permits(Tool::RewindClear).is_err()
                 {
                     return Some(tool_text(true, "Project checkpoint requires explicit file and rewind grants"));
@@ -2676,10 +2911,23 @@ fn dispatch_tools(
             }
             #[cfg(target_os = "linux")]
             if tool == Tool::ReadFile {
-                return Some(
-                    client_file_tool(state, settings, client, tool, args, now)
-                        .unwrap_or_else(|| tool_text(true, "Operation outside an approved scope")),
+                let read = || client_file_tool(state, settings, client, tool, args, now)
+                    .unwrap_or_else(|| tool_text(true, "Operation outside an approved scope"));
+                let project_read = client.explicit_extra_roots && !client.extra_roots.is_empty()
+                    && args.and_then(|a| a.get("path")).and_then(Value::as_str)
+                        .is_some_and(|path| std::path::Path::new(path).is_absolute());
+                if !project_read {
+                    return Some(read());
+                }
+                let record = |phase| state.mutations.record_runtime_mode(
+                    &client.id, "read_file", "standard", phase
                 );
+                if !record(AuditPhase::Intent) {
+                    return Some(tool_text(true, "Project read audit intent unavailable"));
+                }
+                let result = read();
+                let phase = if result["isError"] == false { AuditPhase::Success } else { AuditPhase::Failure };
+                return Some(if record(phase) { result } else { tool_text(true, "Project read audit outcome unavailable") });
             }
             #[cfg(not(target_os = "linux"))]
             if tool == Tool::ReadFile {
@@ -2863,7 +3111,9 @@ fn dispatch_tools(
             #[cfg(target_os = "linux")]
             let outcome =
                 if response.get("error").is_some() || response["result"]["isError"] == true {
-                    upstream_outcome.get().unwrap_or(activity::Outcome::plain(activity::Status::Failure))
+                    upstream_outcome
+                        .get()
+                        .unwrap_or(activity::Outcome::plain(activity::Status::Failure))
                 } else {
                     activity::Outcome::plain(activity::Status::Success)
                 };
@@ -2928,48 +3178,52 @@ fn privileged_tool(
                             })
                     });
                     jobs.call(
-                            tool,
-                            args,
-                            owner,
-                            root,
-                            JobPolicy {
-                                scoped_operation: None,
-                                goal_binding: None,
-                                native_authority: if full && oauth_grant.is_none() {
-                                    client.yolo_revision.as_deref().map(|revision| (state.policy.path(), revision))
-                                } else { None },
+                        tool,
+                        args,
+                        owner,
+                        root,
+                        JobPolicy {
+                            scoped_operation: None,
+                            goal_binding: None,
+                            native_authority: if full && oauth_grant.is_none() {
+                                client
+                                    .yolo_revision
+                                    .as_deref()
+                                    .map(|revision| (state.policy.path(), revision))
+                            } else {
+                                None
+                            },
 
-                                oauth_family: oauth_owner.is_some(),
-                                oauth_bounded_workspace: false,
-                                yolo: client.mode.audit_mode().is_some() && !full,
-                                session: tool.process_control().then_some(SessionAuthorization {
-                                    config: state.policy.path(),
-                                    digest: &settings.digest,
-                                    expires_at: oauth_identity.map_or(client.expires_at, |id| {
-                                        id.expires_at.min(client.expires_at)
-                                    }),
-                                    oauth: oauth_grant,
+                            oauth_family: oauth_owner.is_some(),
+                            oauth_bounded_workspace: false,
+                            yolo: client.mode.audit_mode().is_some() && !full,
+                            session: tool.process_control().then_some(SessionAuthorization {
+                                config: state.policy.path(),
+                                digest: &settings.digest,
+                                expires_at: oauth_identity.map_or(client.expires_at, |id| {
+                                    id.expires_at.min(client.expires_at)
                                 }),
                                 oauth: oauth_grant,
-                                full,
-                                job_runtime_limit_seconds: client.job_runtime_limit_seconds,
+                            }),
+                            oauth: oauth_grant,
+                            full,
+                            job_runtime_limit_seconds: client.job_runtime_limit_seconds,
                             native_default_timeout: client.native_default_timeout,
-                                job_cpu_percent_limit: client.job_cpu_percent_limit,
-                                job_memory_bytes_limit: client.job_memory_bytes_limit,
-                                job_output_limit_bytes: client.job_output_limit_bytes,
-                                job_retention_count: client.job_retention_count,
-                                broad: None,
-                                workspace_mounts: (!full)
-                                .then_some(&client.job_extra_roots),
-                            },
-                        )
+                            job_cpu_percent_limit: client.job_cpu_percent_limit,
+                            job_memory_bytes_limit: client.job_memory_bytes_limit,
+                            job_output_limit_bytes: client.job_output_limit_bytes,
+                            job_retention_count: client.job_retention_count,
+                            broad: None,
+                            workspace_mounts: (!full).then_some(&client.job_extra_roots),
+                        },
+                    )
                 }
                 _ => tool_text(true, "Jobs unavailable"),
             }
         }
-    } else if let Some(result) = oauth_owner.and_then(|owner|
-        oauth_timeshift_file(state, settings, client, owner, tool, args, now)
-    ) {
+    } else if let Some(result) = oauth_owner
+        .and_then(|owner| oauth_timeshift_file(state, settings, client, owner, tool, args, now))
+    {
         result
     } else {
         client_file_tool(state, settings, client, tool, args, now).unwrap_or_else(|| {
@@ -3000,41 +3254,89 @@ fn privileged_tool(
 /// unchanged and untracked; rewind never falls back to broad native access.
 #[cfg(target_os = "linux")]
 fn oauth_timeshift_file(
-    state: &State, settings: &Configuration, client: &Client, owner: &str,
-    tool: Tool, args: Option<&Value>, now: u64,
+    state: &State,
+    settings: &Configuration,
+    client: &Client,
+    owner: &str,
+    tool: Tool,
+    args: Option<&Value>,
+    now: u64,
 ) -> Option<Value> {
     let limit = oauth_timeshift_limit(client, settings)?;
     if !matches!(tool, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile) && !tool.is_rewind() {
         return None;
     }
-    let deny = || Some(tool_text(true, "TimeShift requires the approved OAuth workspace"));
-    let Some(map) = args.and_then(Value::as_object) else { return deny(); };
-    let Some(path) = map.get("path").and_then(Value::as_str) else { return deny(); };
+    let deny = || {
+        Some(tool_text(
+            true,
+            "TimeShift requires the approved OAuth workspace",
+        ))
+    };
+    let Some(map) = args.and_then(Value::as_object) else {
+        return deny();
+    };
+    if tool == Tool::Rewind && map.get("action").and_then(Value::as_str) == Some("inventory") {
+        if settings.validate_oauth_timeshift_scope(state.policy.path()).is_err() {
+            return deny();
+        }
+        let Some(root) = client.mutation_root.as_ref().and_then(|r| r.strict_alias_scope().ok()) else {
+            return deny();
+        };
+        return Some(state.mutations.call(
+            tool, args, &root, owner, now, (client.mode, Some(limit)),
+        ));
+    }
+    let Some(path) = map.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+        return deny();
+    };
     let absolute = client.root.join(path);
     let Ok(relative) = absolute.strip_prefix(&client.root) else {
         return if tool.is_rewind() { deny() } else { None };
     };
     if relative.as_os_str().is_empty()
         || path.split('/').any(|p| p == "." || p == "..")
-        || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_)))
-        || settings.validate_oauth_timeshift_scope(state.policy.path()).is_err()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        || settings
+            .validate_oauth_timeshift_scope(state.policy.path())
+            .is_err()
     {
         return deny();
     }
-    let Some(relative) = relative.to_str() else { return deny(); };
-    let Some(root) = client.mutation_root.as_ref().and_then(|r| r.strict_alias_scope().ok()) else { return deny(); };
+    let Some(relative) = relative.to_str() else {
+        return deny();
+    };
+    let Some(root) = client
+        .mutation_root
+        .as_ref()
+        .and_then(|r| r.strict_alias_scope().ok())
+    else {
+        return deny();
+    };
     let mut map = map.clone();
     map.insert("path".into(), relative.into());
-    Some(state.mutations.call(tool, Some(&Value::Object(map)), &root, owner, now, (client.mode, Some(limit))))
+    Some(state.mutations.call(
+        tool,
+        Some(&Value::Object(map)),
+        &root,
+        owner,
+        now,
+        (client.mode, Some(limit)),
+    ))
 }
 
 #[cfg(target_os = "linux")]
 fn oauth_timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
-    if client.mode == ExecutionMode::Yolo && settings.managed
+    if client.mode == ExecutionMode::Yolo
+        && settings.managed
         && client.tools.contains(&Tool::Rewind)
-        && client.tools.contains(&Tool::ReadFile) {
+        && client.tools.contains(&Tool::ReadFile)
+    {
         client.oauth_timeshift_retention
-    } else { None }
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3048,6 +3350,29 @@ fn client_file_tool(
 ) -> Option<Value> {
     use std::path::{Component, Path};
 
+    if tool == Tool::Rewind
+        && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("inventory")
+    {
+        let primary = client.mutation_root.as_ref()?;
+        let requested = args.and_then(|a| a.get("path")).and_then(Value::as_str).map(Path::new);
+        // Preserve explicitly approved extra-root inventory without making it
+        // part of the default workspace or granting arbitrary host access.
+        let root = match requested {
+            Some(path) if path.is_absolute() && !path.starts_with(primary.path()) => {
+                if !client.explicit_extra_roots {
+                    return None;
+                }
+                client.extra_roots.iter().find(|root| path.starts_with(root.path()))?
+            }
+            _ => primary,
+        }.strict_alias_scope().ok()?;
+        if requested.is_some_and(|path| operator::policy_path(state.policy.path(), &root.path().join(path))) {
+            return None;
+        }
+        return Some(state.mutations.call(
+            tool, args, &root, &client.id, now, (client.mode, timeshift_limit(client, settings)),
+        ));
+    }
     let args = args?.as_object()?;
     let raw_path = args.get("path")?.as_str()?;
     let path = Path::new(raw_path);
@@ -3056,6 +3381,7 @@ fn client_file_tool(
         return None;
     }
     let full_root;
+    let project_root;
     let absolute;
     let (root, relative) = if native {
         if raw_path.is_empty() || raw_path.ends_with('/') {
@@ -3068,15 +3394,22 @@ fn client_file_tool(
         if !(client.explicit_extra_roots && !client.extra_roots.is_empty()) {
             return None;
         }
-        client
+        let (root, relative) = client
             .mutation_root
             .iter()
             .chain(&client.extra_roots)
-            .find_map(|root| {
-                path.strip_prefix(root.path())
-                    .ok()
-                    .map(|relative| (root, relative))
-            })?
+            .find_map(|root| path.strip_prefix(root.path()).ok().map(|relative| (root, relative)))?;
+        if tool == Tool::ReadFile && root.path() != client.root.as_path() {
+            if !crate::inspection::remote_project_allowed(root.path(), state.policy.path(), settings)
+                || crate::protected_paths::denies_host_path(path, state.policy.path(), settings, true)
+            {
+                return None;
+            }
+            project_root = root.strict_alias_scope().ok()?;
+            (&project_root, relative)
+        } else {
+            (root, relative)
+        }
     } else {
         (client.mutation_root.as_ref()?, path)
     };
@@ -3102,9 +3435,13 @@ fn client_file_tool(
     }
     let relative = relative.to_str()?;
     if tool == Tool::ViewImage {
-        if args.len()!=1 {return None;}
-        return Some(crate::tools::image_view::view(root,relative)
-            .unwrap_or_else(|message|tool_text(true,message)));
+        if args.len() != 1 {
+            return None;
+        }
+        return Some(
+            crate::tools::image_view::view(root, relative)
+                .unwrap_or_else(|message| tool_text(true, message)),
+        );
     }
     if tool == Tool::ReadFile {
         if args.keys().any(|key| key != "path" && key != "format") {
@@ -3119,9 +3456,13 @@ fn client_file_tool(
         return Some(match root.read(relative) {
             Ok(content) if json_format => {
                 let size_bytes = content.len();
-                tool_text(false, &serde_json::json!({
-                    "text": content, "size_bytes": size_bytes
-                }).to_string())
+                tool_text(
+                    false,
+                    &serde_json::json!({
+                        "text": content, "size_bytes": size_bytes
+                    })
+                    .to_string(),
+                )
             }
             Ok(content) => tool_text(false, &content),
             Err(message) => tool_text(true, message),
@@ -3142,38 +3483,81 @@ fn client_file_tool(
 // Deliberate deny-by-default allowlist. New tools must not become implicit
 // mutation bypasses merely because their Action is classified as read-only.
 #[cfg(target_os = "linux")]
-const PROVIDER_TURN_UNVERIFIED: &str =
-    r#"{"code":"PROVIDER_TURN_UNVERIFIED","message":"Trusted provider-turn evidence unavailable; operation denied"}"#;
+const PROVIDER_TURN_UNVERIFIED: &str = r#"{"code":"PROVIDER_TURN_UNVERIFIED","message":"Trusted provider-turn evidence unavailable; operation denied"}"#;
 
 #[cfg(target_os = "linux")]
-type CommandFence<'a> = (&'a crate::tools::MutationRoot, &'a str, &'a str, &'a dyn Fn(&str)->bool, u64);
+type CommandFence<'a> = (
+    &'a crate::tools::MutationRoot,
+    &'a str,
+    &'a str,
+    &'a dyn Fn(&str) -> bool,
+    u64,
+);
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-fn cos_command(state:&State,settings:&Configuration,client:&Client,tool:Tool,args:Option<&Value>,
-    owner:crate::jobs::cos_exec::Owner, request:Option<&str>, fence:Option<CommandFence<'_>>,
-    cancellation:Option<&crate::upstream::Cancellation>) -> Value {
-    use crate::jobs::cos_exec::{self,Input,Prepared};
+fn cos_command(
+    state: &State,
+    settings: &Configuration,
+    client: &Client,
+    tool: Tool,
+    args: Option<&Value>,
+    owner: crate::jobs::cos_exec::Owner,
+    request: Option<&str>,
+    fence: Option<CommandFence<'_>>,
+    cancellation: Option<&crate::upstream::Cancellation>,
+) -> Value {
+    use crate::jobs::cos_exec::{self, Input, Prepared};
     let result = (|| {
         let request = request.ok_or("INVALID_ARGUMENTS")?;
         // Fenced dispatch already holds the same admission gate through
         // durable turn publication and capture.
-        let _guard = if fence.is_none() { Some(state.cos_commands.admission()?) } else { None };
+        let _guard = if fence.is_none() {
+            Some(state.cos_commands.admission()?)
+        } else {
+            None
+        };
         if tool == Tool::CosWriteStdin {
-            return state.cos_commands.poll(&owner,Input::parse(args)?,request,cancellation);
+            return state
+                .cos_commands
+                .poll(&owner, Input::parse(args)?, request, cancellation);
         }
-        if cancellation.is_some_and(|c|c.check().is_err()) {return Err("EXEC_CANCELLED");}
-        let jobs=state.jobs.as_ref().ok_or("EXEC_UNAVAILABLE")?;
-        let root=client.job_root.as_ref().ok_or("PATH_DENIED")?;
-        let expires=fence.as_ref().map_or(client.expires_at,|f|f.4.min(client.expires_at));
-        let prepared=Prepared::parse(args,root,client.job_runtime_limit_seconds,
-            client.job_cpu_percent_limit,client.job_memory_bytes_limit,client.job_output_limit_bytes,expires)?;
-        if let Some((mutation_root,checkpoint_owner,checkpoint_request,allowed,_))=fence
-            && !state.mutations.capture_command_turn(mutation_root,&client.id,unix_seconds(),
-                (checkpoint_owner,checkpoint_request,allowed)) {
+        if cancellation.is_some_and(|c| c.check().is_err()) {
+            return Err("EXEC_CANCELLED");
+        }
+        let jobs = state.jobs.as_ref().ok_or("EXEC_UNAVAILABLE")?;
+        let root = client.job_root.as_ref().ok_or("PATH_DENIED")?;
+        let expires = fence
+            .as_ref()
+            .map_or(client.expires_at, |f| f.4.min(client.expires_at));
+        let prepared = Prepared::parse(
+            args,
+            root,
+            client.job_runtime_limit_seconds,
+            client.job_cpu_percent_limit,
+            client.job_memory_bytes_limit,
+            client.job_output_limit_bytes,
+            expires,
+        )?;
+        if let Some((mutation_root, checkpoint_owner, checkpoint_request, allowed, _)) = fence
+            && !state.mutations.capture_command_turn(
+                mutation_root,
+                &client.id,
+                unix_seconds(),
+                (checkpoint_owner, checkpoint_request, allowed),
+            )
+        {
             return Err("PROVIDER_CAPTURE_FAILED");
         }
-        state.cos_commands.start(jobs,prepared,owner,request,state.policy.path(),&state.mutations,cancellation)
+        state.cos_commands.start(
+            jobs,
+            prepared,
+            owner,
+            request,
+            state.policy.path(),
+            &state.mutations,
+            cancellation,
+        )
     })();
     let _ = settings;
     result.unwrap_or_else(cos_exec::error)
@@ -3182,18 +3566,47 @@ fn cos_command(state:&State,settings:&Configuration,client:&Client,tool:Tool,arg
 fn allowed_without_provider_turn(tool: Tool) -> bool {
     matches!(
         tool,
-        Tool::ReadFile | Tool::ViewImage | Tool::SearchFiles | Tool::CosRead | Tool::CosFind
-            | Tool::GitInspect | Tool::GitStatus | Tool::GitDiff | Tool::GitLog
-            | Tool::SystemInfo | Tool::SystemInspect | Tool::ProjectContext
-            | Tool::SystemContext | Tool::LoadPathRules | Tool::ChezmoiInspect
-            | Tool::ProjectSkillsList | Tool::ProjectSkillLoad | Tool::ServiceStatus
-            | Tool::JobStatus | Tool::JobLogs | Tool::ListJobs | Tool::JobWait
-            | Tool::SkillsList | Tool::SkillsRead | Tool::SkillsValidate
-            | Tool::ExtensionsList | Tool::ExtensionsInfo | Tool::ExtensionsSearch
-            | Tool::McpList | Tool::McpInfo | Tool::McpStatus | Tool::UpstreamsList
-            | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo
-            | Tool::ShellStatus | Tool::GoalGet | Tool::GoalList | Tool::BatchRead
-            | Tool::CancelJob | Tool::JobCancel
+        Tool::ReadFile
+            | Tool::ViewImage
+            | Tool::SearchFiles
+            | Tool::CosRead
+            | Tool::CosFind
+            | Tool::GitInspect
+            | Tool::GitStatus
+            | Tool::GitDiff
+            | Tool::GitLog
+            | Tool::SystemInfo
+            | Tool::SystemInspect
+            | Tool::ProjectContext
+            | Tool::SystemContext
+            | Tool::LoadPathRules
+            | Tool::ChezmoiInspect
+            | Tool::ProjectSkillsList
+            | Tool::ProjectSkillLoad
+            | Tool::ServiceStatus
+            | Tool::JobStatus
+            | Tool::JobLogs
+            | Tool::ListJobs
+            | Tool::JobWait
+            | Tool::SkillsList
+            | Tool::SkillsRead
+            | Tool::SkillsValidate
+            | Tool::ExtensionsList
+            | Tool::ExtensionsInfo
+            | Tool::ExtensionsSearch
+            | Tool::McpList
+            | Tool::McpInfo
+            | Tool::McpStatus
+            | Tool::UpstreamsList
+            | Tool::ListDirectory
+            | Tool::DirectoryTree
+            | Tool::FileInfo
+            | Tool::ShellStatus
+            | Tool::GoalGet
+            | Tool::GoalList
+            | Tool::BatchRead
+            | Tool::CancelJob
+            | Tool::JobCancel
     )
 }
 
@@ -3207,15 +3620,24 @@ fn permit_tool(
     is_oauth: bool,
 ) -> Result<(), &'static str> {
     #[cfg(target_os = "linux")]
-    if client.automatic_project_checkpoints && !allowed_without_provider_turn(tool)
-        && !provider_turn::supported(tool,client) {
+    if client.automatic_project_checkpoints
+        && !allowed_without_provider_turn(tool)
+        && !provider_turn::supported(tool, client)
+    {
         return Err(PROVIDER_TURN_UNVERIFIED);
     }
-    permit_tool_grant(tool,client,state,settings,audited,now,is_oauth)
+    permit_tool_grant(tool, client, state, settings, audited, now, is_oauth)
 }
 
-fn permit_tool_grant(tool: Tool, client: &Client, state: &State, settings: &Configuration,
-    audited: bool, now: u64, is_oauth: bool) -> Result<(), &'static str> {
+fn permit_tool_grant(
+    tool: Tool,
+    client: &Client,
+    state: &State,
+    settings: &Configuration,
+    audited: bool,
+    now: u64,
+    is_oauth: bool,
+) -> Result<(), &'static str> {
     const DENIED: &str = "Not authorized or capability unavailable";
     if !client.tools.contains(&tool) || !authorized(client, tool.action(), state, audited, now) {
         return Err(DENIED);
@@ -3231,20 +3653,24 @@ fn permit_tool_grant(tool: Tool, client: &Client, state: &State, settings: &Conf
     if tool == Tool::ShellReset && !authorized(client, Action::CancelJob, state, audited, now) {
         return Err(DENIED);
     }
-    if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin)
-        && (!client.tools.contains(&Tool::ReadFile) || !client.tools.contains(&Tool::WriteFile)
-            || !authorized(client,Action::ReadFile,state,audited,now)
-            || !authorized(client,Action::WriteFile,state,audited,now)
-            || tool==Tool::CosWriteStdin && (!client.tools.contains(&Tool::CosExecCommand)
-                || !authorized(client,Action::RunShortJob,state,audited,now))) {
+    if matches!(tool, Tool::CosExecCommand | Tool::CosWriteStdin)
+        && (!client.tools.contains(&Tool::ReadFile)
+            || !client.tools.contains(&Tool::WriteFile)
+            || !authorized(client, Action::ReadFile, state, audited, now)
+            || !authorized(client, Action::WriteFile, state, audited, now)
+            || tool == Tool::CosWriteStdin
+                && (!client.tools.contains(&Tool::CosExecCommand)
+                    || !authorized(client, Action::RunShortJob, state, audited, now)))
+    {
         return Err(DENIED);
     }
     #[cfg(target_os = "linux")]
     if is_oauth
-        && state
-            .oauth
-            .as_ref()
-            .is_some_and(|oauth| tool.process_control() && client.mode != ExecutionMode::Yolo && !oauth.workspace_interactive)
+        && state.oauth.as_ref().is_some_and(|oauth| {
+            tool.process_control()
+                && client.mode != ExecutionMode::Yolo
+                && !oauth.workspace_interactive
+        })
     {
         return Err(DENIED);
     }
@@ -3269,93 +3695,152 @@ fn timeshift_limit(client: &Client, settings: &Configuration) -> Option<usize> {
     .then_some(client.timeshift_retention_count)
 }
 
-fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configuration, is_oauth: bool) -> bool {
+fn tool_available(
+    tool: Tool,
+    client: &Client,
+    state: &State,
+    settings: &Configuration,
+    is_oauth: bool,
+) -> bool {
     if tool == Tool::CosSaveImage {
-        #[cfg(target_os="linux")]
-        return settings.managed && !is_oauth && client.automatic_project_checkpoints
-            && provider_turn::supported(tool,client) && !state.mutations.read_only()
-            && client.tools.contains(&Tool::ReadFile) && client.tools.contains(&Tool::WriteFile)
-            && client.tools.contains(&Tool::CosUsage) && client.tools.contains(&Tool::ProjectCheckpoint)
-            && tool_available(Tool::ProjectCheckpoint,client,state,settings,is_oauth);
-        #[cfg(not(target_os="linux"))]
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && !is_oauth
+            && client.automatic_project_checkpoints
+            && provider_turn::supported(tool, client)
+            && !state.mutations.read_only()
+            && client.tools.contains(&Tool::ReadFile)
+            && client.tools.contains(&Tool::WriteFile)
+            && client.tools.contains(&Tool::CosUsage)
+            && client.tools.contains(&Tool::ProjectCheckpoint)
+            && tool_available(Tool::ProjectCheckpoint, client, state, settings, is_oauth);
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
     if tool == Tool::CosCodeMode {
-        #[cfg(target_os="linux")]
-        return settings.managed && !is_oauth && client.automatic_project_checkpoints
-            && provider_turn::supported(tool,client) && !state.mutations.read_only()
-            && client.tools.contains(&Tool::ReadFile) && client.tools.contains(&Tool::ProjectCheckpoint)
-            && tool_available(Tool::ProjectCheckpoint,client,state,settings,is_oauth);
-        #[cfg(not(target_os="linux"))]
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && !is_oauth
+            && client.automatic_project_checkpoints
+            && provider_turn::supported(tool, client)
+            && !state.mutations.read_only()
+            && client.tools.contains(&Tool::ReadFile)
+            && client.tools.contains(&Tool::ProjectCheckpoint)
+            && tool_available(Tool::ProjectCheckpoint, client, state, settings, is_oauth);
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
     if tool.is_cos_session() {
-        #[cfg(target_os="linux")]
-        return settings.managed && !is_oauth && client.automatic_project_checkpoints
-            && provider_turn::supported(tool,client)
-            && client.tools.contains(&Tool::ProjectCheckpoint) && client.tools.contains(&Tool::ReadFile)
-            && tool_available(Tool::ProjectCheckpoint,client,state,settings,is_oauth);
-        #[cfg(not(target_os="linux"))]
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && !is_oauth
+            && client.automatic_project_checkpoints
+            && provider_turn::supported(tool, client)
+            && client.tools.contains(&Tool::ProjectCheckpoint)
+            && client.tools.contains(&Tool::ReadFile)
+            && tool_available(Tool::ProjectCheckpoint, client, state, settings, is_oauth);
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
-    if matches!(tool,Tool::CosExecCommand|Tool::CosWriteStdin) {
-        #[cfg(target_os="linux")]
-        return settings.managed && !is_oauth && client.mode==ExecutionMode::Standard
-            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
-            && client.mutation_root.is_some() && client.job_root.is_some()
-            && !state.mutations.read_only() && state.mutations.available()
+    if matches!(tool, Tool::CosExecCommand | Tool::CosWriteStdin) {
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && !is_oauth
+            && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some()
+            && client.job_root.is_some()
+            && !state.mutations.read_only()
+            && state.mutations.available()
             && state.jobs.as_ref().is_some_and(Jobs::cos_launch_available)
-            && crate::protected_paths::cos_workspace_allowed(&client.root,state.policy.path(),settings);
-        #[cfg(not(target_os="linux"))]
+            && crate::protected_paths::cos_workspace_allowed(
+                &client.root,
+                state.policy.path(),
+                settings,
+            );
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
-    if tool==Tool::CosApplyPatch {
-        #[cfg(target_os="linux")]
-        return settings.managed && !is_oauth && client.mode==ExecutionMode::Standard
-            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
-            && client.mutation_root.is_some() && !state.mutations.read_only() && state.mutations.available();
-        #[cfg(not(target_os="linux"))]
+    if tool == Tool::CosApplyPatch {
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && !is_oauth
+            && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some()
+            && !state.mutations.read_only()
+            && state.mutations.available();
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
     if matches!(tool, Tool::CosRead | Tool::CosFind) {
         #[cfg(target_os = "linux")]
-        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
-            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
-            && client.mutation_root.is_some() && state.mutations.available()
+        return settings.managed
+            && !is_oauth
+            && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some()
+            && state.mutations.available()
             && if tool == Tool::CosRead {
-                [Tool::ReadFile, Tool::ListDirectory, Tool::FileInfo].iter().any(|t| client.tools.contains(t))
+                [Tool::ReadFile, Tool::ListDirectory, Tool::FileInfo]
+                    .iter()
+                    .any(|t| client.tools.contains(t))
             } else {
                 client.tools.contains(&Tool::SearchFiles)
-                    && ![Tool::ExecCommand,Tool::CosExecCommand,Tool::RunCommand,Tool::TaskRun,Tool::StartJob,Tool::JobStart,Tool::ProcessStart]
-                        .iter().any(|t| client.tools.contains(t))
+                    && ![
+                        Tool::ExecCommand,
+                        Tool::CosExecCommand,
+                        Tool::RunCommand,
+                        Tool::TaskRun,
+                        Tool::StartJob,
+                        Tool::JobStart,
+                        Tool::ProcessStart,
+                    ]
+                    .iter()
+                    .any(|t| client.tools.contains(t))
             };
         #[cfg(not(target_os = "linux"))]
         return false;
     }
     if tool == Tool::ProjectCheckpoint {
         #[cfg(target_os = "linux")]
-        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
-            && client.tools.contains(&Tool::ReadFile) && client.extra_roots.is_empty()
-            && client.job_extra_roots.is_empty() && client.mutation_root.is_some()
+        return settings.managed
+            && !is_oauth
+            && client.mode == ExecutionMode::Standard
+            && client.tools.contains(&Tool::ReadFile)
+            && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty()
+            && client.mutation_root.is_some()
             && !crate::protected_paths::is_mandatory(state.policy.path(), settings, &client.root)
-            && !settings.oauth.as_ref().is_some_and(|o| o.state_dir.starts_with(&client.root) || client.root.starts_with(&o.state_dir))
+            && !settings.oauth.as_ref().is_some_and(|o| {
+                o.state_dir.starts_with(&client.root) || client.root.starts_with(&o.state_dir)
+            })
             && state.mutations.available();
         #[cfg(not(target_os = "linux"))]
         return false;
     }
-    if tool==Tool::ViewImage {
-        #[cfg(target_os="linux")]
-        return settings.managed && client.mode==ExecutionMode::Standard
-            && (!is_oauth || state.oauth.as_ref().is_some_and(|o| o.unified)
-                && settings.oauth.as_ref().is_some_and(|o| o.workspace_images))
-            && client.mutation_root.is_some() && state.mutations.available();
-        #[cfg(not(target_os="linux"))]
+    if tool == Tool::ViewImage {
+        #[cfg(target_os = "linux")]
+        return settings.managed
+            && client.mode == ExecutionMode::Standard
+            && (!is_oauth
+                || state.oauth.as_ref().is_some_and(|o| o.unified)
+                    && settings.oauth.as_ref().is_some_and(|o| o.workspace_images))
+            && client.mutation_root.is_some()
+            && state.mutations.available();
+        #[cfg(not(target_os = "linux"))]
         return false;
     }
-    if matches!(tool,Tool::WorkerInbox|Tool::ReviewRun) {
+    if matches!(tool, Tool::WorkerInbox | Tool::ReviewRun) {
         #[cfg(target_os = "linux")]
-        return settings.managed && !is_oauth && client.mode == ExecutionMode::Standard
-            && client.extra_roots.is_empty() && client.job_extra_roots.is_empty()
+        return settings.managed
+            && !is_oauth
+            && client.mode == ExecutionMode::Standard
+            && client.extra_roots.is_empty()
+            && client.job_extra_roots.is_empty()
             && state.mutations.available();
         #[cfg(not(target_os = "linux"))]
         return false;
@@ -3375,7 +3860,8 @@ fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configu
     if tool.is_rewind() {
         #[cfg(target_os = "linux")]
         return (timeshift_limit(client, settings).is_some()
-            || is_oauth && state.oauth.as_ref().is_some_and(|o| o.unified)
+            || is_oauth
+                && state.oauth.as_ref().is_some_and(|o| o.unified)
                 && oauth_timeshift_limit(client, settings).is_some())
             && state.mutations.available()
             && (tool == Tool::Rewind || client.tools.contains(&Tool::WriteFile));
@@ -3386,13 +3872,19 @@ fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configu
         #[cfg(target_os = "linux")]
         return settings.managed
             && client.job_root.is_some()
-            && state.jobs.as_ref().is_some_and(|jobs| jobs.sessions_available(client.mode == ExecutionMode::Yolo))
+            && state
+                .jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.sessions_available(client.mode == ExecutionMode::Yolo))
             && state.mutations.available()
             && (!is_oauth
                 || state.oauth.as_ref().is_none_or(|oauth| {
                     client.mode == ExecutionMode::Yolo
                         || (oauth.workspace_interactive
-                            && state.jobs.as_ref().is_some_and(Jobs::oauth_launch_available))
+                            && state
+                                .jobs
+                                .as_ref()
+                                .is_some_and(Jobs::oauth_launch_available))
                 }));
         #[cfg(not(target_os = "linux"))]
         return false;
@@ -3427,8 +3919,7 @@ fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configu
     if tool.is_git() {
         #[cfg(target_os = "linux")]
         return state.mutations.available()
-            && (client.mutation_root.is_some()
-                || client.mode == ExecutionMode::Yolo);
+            && (client.mutation_root.is_some() || client.mode == ExecutionMode::Yolo);
         #[cfg(not(target_os = "linux"))]
         return false;
     }
@@ -3438,8 +3929,18 @@ fn tool_available(tool: Tool, client: &Client, state: &State, settings: &Configu
     if tool.action().is_job() {
         #[cfg(target_os = "linux")]
         {
-            if is_oauth && client.mode != ExecutionMode::Yolo && matches!(tool,Tool::RunCommand|Tool::JobStart|Tool::ExecCommand|Tool::TaskRun) {
-                return client.job_root.is_some() && state.jobs.as_ref().is_some_and(Jobs::oauth_launch_available);
+            if is_oauth
+                && client.mode != ExecutionMode::Yolo
+                && matches!(
+                    tool,
+                    Tool::RunCommand | Tool::JobStart | Tool::ExecCommand | Tool::TaskRun
+                )
+            {
+                return client.job_root.is_some()
+                    && state
+                        .jobs
+                        .as_ref()
+                        .is_some_and(Jobs::oauth_launch_available);
             }
             return client.job_root.is_some() && state.jobs.as_ref().is_some_and(Jobs::available);
         }
@@ -3535,9 +4036,7 @@ fn copy_clipboard(text: &str) -> bool {
         }
         child.wait().is_ok_and(|status| status.success())
     };
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && copy_with("wl-copy", &["--trim-newline"])
-    {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && copy_with("wl-copy", &["--trim-newline"]) {
         return true;
     }
     if std::env::var_os("DISPLAY").is_some() {
@@ -3568,7 +4067,6 @@ pub(crate) fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
-
 
 fn audit(event: &'static str) -> bool {
     writeln!(std::io::stderr().lock(), "MCP_HTTP_EVENT={event}").is_ok()
