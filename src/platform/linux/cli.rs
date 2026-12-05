@@ -6,6 +6,12 @@ use crate::{
 use std::path::PathBuf;
 
 pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    if args.first().is_some_and(|arg| arg == "host-job") {
+        return jobs::host::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--host-root-approve" || arg == "--host-root-worker") {
+        jobs::host::internal(&args);
+    }
     if args == ["http", "--help"] {
         println!("Usage: veyl http --listen 127.0.0.1:PORT --config PATH");
         return Ok(());

@@ -85,6 +85,7 @@ const HELP: &str = "Veyl — local-first MCP gateway
   veyl workspace Show or stage the default workspace
   veyl clients   List clients
   veyl goal      Manage goals
+  veyl host-job  Review and locally approve privileged YOLO jobs
   veyl human-requests  Inspect or decide inert human requests
   veyl provider-sessions  Inspect or revoke signed provider sessions
   veyl update    Update Veyl
@@ -177,6 +178,7 @@ fn main() {
                     | "yolo"
                     | "standard"
                     | "goal"
+                    | "host-job"
                     | "workspace"
                     | "http"
                     | "oauth"

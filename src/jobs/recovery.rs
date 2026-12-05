@@ -51,6 +51,9 @@ impl Jobs {
             }
             return Ok(());
         }
+        if receipt.host.is_some() {
+            return self.reconcile_host_job(job, receipt);
+        }
         let Some(_lease) = job.idle_lease()? else {
             // A worker in a different PID namespace retains its lease. Its
             // identity cannot be verified here, so return an uncertain view.

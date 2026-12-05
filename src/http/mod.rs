@@ -2348,7 +2348,7 @@ fn dispatch_tools(
                     #[cfg(target_os = "linux")]
                     if stable || client.mode == ExecutionMode::Yolo {
                         let native = match tool {
-                            Tool::ExecCommand | Tool::TaskRun => Some("Start a native host-user command. Omit timeout_seconds to use the local policy deadline, if configured. Use the returned job ID for logs and cancellation."),
+                            Tool::ExecCommand | Tool::TaskRun => Some("Start a native host-user command or request an attended privileged host job. Use the returned job ID for status, logs and cancellation."),
                             Tool::ProcessStart => Some("Start a native pipe or PTY session using shell, pty, or a configured interactive profile."),
                             _ => None,
                         };
@@ -2419,6 +2419,25 @@ fn dispatch_tools(
                                 properties[name]["description"] = "Omit to use the native policy without this resource limit.".into();
                             }
                         }
+                    }
+                    #[cfg(target_os = "linux")]
+                    if client.mode == ExecutionMode::Yolo
+                        && matches!(tool, Tool::ExecCommand | Tool::TaskRun)
+                        && permit_tool(tool,client,state,settings,audited,now,oauth_identity.is_some()).is_ok()
+                    {
+                        schema["description"] = "Start a supervised host-user command, or submit explicit argv with privileged=true for local OS authentication and per-command approval. Poll the job ID for status, logs and cancellation.".into();
+                        if let Some(input) = schema["inputSchema"].as_object_mut() {
+                            // Some connectors import only a fixed object schema.
+                            // Dispatch still enforces the exact command form.
+                            input.remove("oneOf");
+                        }
+                        let properties = &mut schema["inputSchema"]["properties"];
+                        properties["privileged"] = serde_json::json!({
+                            "type": "boolean", "default": false,
+                            "description": "Set true to request a locally approved host job. Use argv with an absolute executable under /usr. The working directory is /. Omit command, cmd, cmds, ephemeral_worktree and head_tail. The returned job waits for veyl host-job approve in a local terminal."
+                        });
+                        properties["argv"]["description"] = "Explicit program and arguments. Supply argv or command. Privileged jobs require argv.".into();
+                        properties["command"]["description"] = "Shell command for ordinary host-user execution. Supply command or argv.".into();
                     }
                     if stable || client.mode == ExecutionMode::Yolo {
                         if matches!(tool, Tool::ReadFile | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo | Tool::SearchFiles | Tool::GitInspect | Tool::ProjectContext | Tool::SystemContext) {
@@ -2535,6 +2554,11 @@ fn dispatch_tools(
                 } else {
                     serde_json::json!({})
                 };
+                if let Some(authority) = info.get_mut("execution_authority") {
+                    authority["privileged_host_job_requests_authorized"] =
+                        (client.mode == ExecutionMode::Yolo
+                            && [Tool::ExecCommand,Tool::TaskRun].into_iter().any(|tool| permits(tool).is_ok())).into();
+                }
                 info["effective_mode"] = client.mode.public_label().into();
                 info["workspace"] = serde_json::json!(client.root);
                 info["authorized_tools"] = serde_json::json!(allowed);

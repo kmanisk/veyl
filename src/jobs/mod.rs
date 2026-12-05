@@ -5,6 +5,7 @@ pub(crate) mod broad;
 mod config;
 mod cos_worker;
 pub(crate) mod cos_exec;
+pub(crate) mod host;
 mod launch;
 mod logs;
 mod process;
@@ -194,8 +195,10 @@ fn record(
             state: receipt.state.label(),
             stdout_bytes: receipt.stdout_bytes,
             stderr_bytes: receipt.stderr_bytes,
-            yolo: receipt.yolo,
-            effective_mode: if receipt.broad.is_some() {
+            yolo: receipt.yolo || receipt.host.is_some(),
+            effective_mode: if receipt.host.is_some() {
+                "yolo_host_approved"
+            } else if receipt.broad.is_some() {
                 "broad_yolo"
             } else if receipt.full {
                 "full"

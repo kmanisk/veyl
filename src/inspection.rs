@@ -22,6 +22,8 @@ use crate::tools::{
 };
 #[path = "inspection/context.rs"]
 mod context;
+#[path = "inspection/execution_authority.rs"]
+mod execution_authority;
 #[path = "inspection/extra.rs"]
 mod extra;
 #[path = "inspection/system.rs"]
@@ -72,7 +74,8 @@ pub(crate) fn system(root: Option<&MutationRoot>) -> Value {
         "platform":"linux","architecture":std::env::consts::ARCH,
         "logical_cpus":std::thread::available_parallelism().ok().map(usize::from),
         "load_average":load,"memory_total_kib":kib("MemTotal:"),"memory_available_kib":kib("MemAvailable:"),
-        "workspace_filesystem":disk
+        "workspace_filesystem":disk,
+        "execution_authority": execution_authority::describe(&read("/proc/self/status"), &read("/proc/self/uid_map"))
     })
 }
 

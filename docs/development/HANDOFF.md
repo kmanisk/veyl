@@ -1,5 +1,18 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Veyl 1.1.0 — release qualification
+
+Guarded release build and warning-denied Clippy passed. Six exact-binary OAuth, native execution, D-Bus, scoped isolation and persistent mode tests passed. The approved local gateway and root helper match; the installed 1.0.0 binary remains unchanged. Formal performance parity for the exact D-Bus successor remains unqualified. zsh was unavailable for the shell probe.
+
+## YOLO host jobs
+
+See [YOLO host authority](YOLO_HOST_AUTHORITY.md) for the corrected exact
+binary, live integration evidence and rollback. The operator approved
+both local updates. The gateway transaction and locally authenticated
+helper synchronization finished. The existing ChatGPT OAuth connection
+returned UID 0 with a verified signed receipt. Fresh-chat catalog discovery
+has yet to be checked in the ChatGPT account. Retain BridgeDev for recovery.
+
 ## Veyl 1.0.0 — accepted release
 
 Linux x86-64, December 4, 2026. The qualified hook-free executable

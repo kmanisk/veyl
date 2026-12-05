@@ -38,6 +38,8 @@ pub(super) struct Receipt {
     pub oauth_launch: Option<super::session::LaunchAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_authority: Option<super::session::NativeAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<super::host::Approval>,
     pub cwd: std::path::PathBuf,
     pub timeout_seconds: u64,
     pub max_output_bytes: usize,
@@ -118,6 +120,18 @@ impl Receipt {
             "resource_ceilings": super::resources::status(self.resource_ceilings_enforced, self.cpu_percent, self.memory_bytes)
         });
         if self.full { status["execution_mode"] = json!("yolo"); }
+        if let Some(host) = &self.host {
+            status["privileged"] = json!(true);
+            if self.state == State::Starting {
+                status["local_approval"] = json!(if host.claimed {
+                    "in_progress"
+                } else {
+                    "required"
+                });
+                status["approval_expires_at"] = json!(self.created_at + super::host::APPROVAL_SECONDS);
+                status["approval_command"] = json!(format!("veyl host-job approve {}", self.job_id));
+            }
+        }
         if self.head_tail {
             status["head_tail"] = json!(true);
         }

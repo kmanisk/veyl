@@ -114,9 +114,9 @@ Veyl separates client authentication from workspace access, execution mode, indi
 | Mode | Execution |
 | --- | --- |
 | Standard | Explicit workspace and tool grants, with sandboxed execution |
-| YOLO | Native host-user execution after explicit local confirmation |
+| YOLO | Native host-user execution, with locally attended privileged host jobs on supported Linux hosts |
 
-Start with Standard and grant only what a client needs. YOLO is intended for trusted clients: native execution can reach resources accessible to your user account. It does not imply root privileges. Modes persist until changed locally; credentials follow their own expiration and revocation rules.
+Start with Standard and grant only what a client needs. YOLO is intended for trusted clients because native execution can reach resources accessible to your user account. A privileged host job requires a system-owned approval helper and approval of the exact command in a local terminal. Modes persist until changed locally. Credentials follow their own expiration and revocation rules.
 
 ```sh
 veyl clients           # Review connections
@@ -124,6 +124,8 @@ veyl standard          # Set Standard mode
 veyl yolo              # Explicitly confirm native access
 veyl disconnect ID     # Revoke a connection
 ```
+
+On a host where the approval helper has been installed, an authenticated YOLO client can call `exec_command` or `task_run` with `{"privileged":true,"argv":["/usr/bin/id","-u"]}`. Review the returned job with `veyl host-job show JOB_ID`, then use `veyl host-job approve JOB_ID` to authenticate with sudo and confirm the command. Job status, logs and cancellation use the same interfaces as ordinary commands. See the [host-job operator guide](docs/development/YOLO_HOST_AUTHORITY.md).
 
 Keep the administrative interface private. See [permissions and recovery](https://github.com/kmanisk/veyl/blob/main/docs/BROAD-YOLO.md) for scope, isolation boundaries and migration rules.
 

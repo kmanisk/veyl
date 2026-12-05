@@ -15,7 +15,7 @@ use super::{invalid, random_hex};
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 const CPU_PERCENT: u64 = 100;
-const TASKS_MAX: u64 = 128;
+pub(super) const TASKS_MAX: u64 = 128;
 
 pub(super) struct Scopes {
     executable: PathBuf,
@@ -123,6 +123,10 @@ pub(crate) fn verify(id: &str, cpu_percent: u64, memory_bytes: u64) -> io::Resul
     {
         return Err(invalid());
     }
+    verify_limits(location, cpu_percent, memory_bytes)
+}
+
+pub(super) fn verify_limits(location: &Path, cpu_percent: u64, memory_bytes: u64) -> io::Result<()> {
     let cgroup = Path::new("/sys/fs/cgroup").join(location);
     if memory_bytes != 0 {
         let memory = fs::read_to_string(cgroup.join("memory.max"))?;

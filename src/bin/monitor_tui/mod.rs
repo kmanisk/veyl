@@ -183,6 +183,9 @@ fn short_id(value: &Value) -> String {
     strval(value).chars().take(8).collect()
 }
 fn job_state(job: &Value) -> String {
+    if job["local_approval"] == "required" {
+        return "approve".into();
+    }
     if job["state"] == "completed" {
         if job["exit_code"].as_i64().is_some_and(|code| code != 0)
             || job["signal"].as_i64().is_some_and(|sig| sig > 0)
@@ -990,7 +993,10 @@ impl View {
                     lines.extend(
                         entries
                             .iter()
-                            .map(|(k, v)| (format!("{:<22} {}", k, strval(v)), "")),
+                            .map(|(k, v)| {
+                                let label = if k == "host_approval_helper" { "Privileged host jobs" } else { k };
+                                (format!("{label:<22} {}", strval(v)), "")
+                            }),
                     );
                 }
                 lines
@@ -1042,6 +1048,9 @@ impl View {
                         .and_then(|path| path.rsplit('/').next())
                         .unwrap_or("-");
                     let command = self.trace_preview(job).unwrap_or_else(|| {
+                        if job["local_approval"] == "required" {
+                            return strval(&job["approval_command"]);
+                        }
                         if exe == "sh" {
                             strval(&job["profile"])
                         } else {

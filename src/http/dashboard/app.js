@@ -786,6 +786,7 @@ function renderStatus(state) {
     ["Version", state.version],
     ["Authorization", config.authorization],
     ["Native YOLO", config.native_yolo ? "Enabled · host-user access includes Veyl state" : "Inactive"],
+    ["Privileged host jobs", config.host_approval_helper || "Unavailable"],
     ["Job profiles", config.configured_job_profiles ? "Configured" : "Unconfigured"],
     ["Skills store", config.configured_skills_store ? "Configured" : "Unconfigured"],
   ]);
@@ -1216,6 +1217,10 @@ async function loadJobs(cursor = "", preserveLogs = false) {
     const cwd = job.cwd?.split("/").filter(Boolean).slice(-3).join("/");
     const commandName = job.executable?.split("/").pop();
     add(details, "strong", commandName && commandName !== "sh" ? commandName : job.profile || "Command");
+    if (job.privileged === true) add(details, "span", " · Privileged host job");
+    if (job.local_approval === "required" && typeof job.approval_command === "string") {
+      add(details, "code", job.approval_command).title = "Review and approve in a local terminal";
+    }
     if (cwd) {
       const directory = add(details, "code", "…/" + cwd);
       directory.title = job.cwd;

@@ -1139,6 +1139,7 @@ async fn status(state: &Arc<State>, admin: &Admin, csrf: String, remote: bool) -
             if state.mutations.available() { "available" } else { "unavailable" }
         });
         let native_yolo = settings.clients.iter().any(|client| client.mode == ExecutionMode::Yolo);
+        let host_approval = crate::jobs::host::helper_status();
         use crate::protected_paths::{Kind, OPTIONAL_DEFAULTS, READONLY_DEFAULTS};
         let protected = |kind| settings.protected_paths.selected(kind).iter()
             .map(|rule| &rule.path).collect::<Vec<_>>();
@@ -1171,6 +1172,7 @@ async fn status(state: &Arc<State>, admin: &Admin, csrf: String, remote: bool) -
                 "authorization": if settings.managed { "Managed" } else { "Legacy" },
                 "default_mode": settings.default_mode.as_str(),
                 "native_yolo": native_yolo,
+                "host_approval_helper": host_approval.label(),
                 "configured_job_profiles": settings.jobs.is_some(),
                 "configured_skills_store": settings.skills.is_some(),
             },

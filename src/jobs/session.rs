@@ -461,7 +461,7 @@ impl Jobs {
         policy: JobPolicy<'_>,
     ) -> io::Result<Value> {
         let (receipt, replay) =
-            self.start(owner, root, name.to_owned(), profile, policy, request, None)?;
+            self.start(owner, root, name.to_owned(), profile, policy, request, None, false)?;
         let mut status = self.present_status(&receipt);
         if replay {
             status["idempotent_replay"] = json!(true);

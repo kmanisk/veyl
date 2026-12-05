@@ -1,5 +1,7 @@
 //! Detached, one-shot runner. It is the only process that signals a job.
 
+mod session_env;
+
 use std::io::{self, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -78,6 +80,7 @@ fn valid_scoped_preparation(launch: &Launch, receipt: &Receipt) -> bool {
         && !receipt.oauth_family && receipt.oauth.is_none() && launch.oauth.is_none()
         && receipt.session.is_none() && launch.session.is_none()
         && receipt.native_authority.is_none() && launch.native_home.is_none()
+        && receipt.host.is_none()
         && receipt.broad.is_none() && launch.broad.is_none()
         && receipt.sandbox_roots.is_empty() && launch.sandbox_roots.is_empty()
         && !receipt.head_tail
@@ -154,6 +157,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
         let mut receipt = job.read()?;
         launch.profile.check_limits(receipt.full)?;
         if receipt.state != State::Starting
+            || receipt.host.is_some()
             || receipt.runner.is_some()
             || receipt.launch_nonce != launch.nonce
             || receipt.session != launch.session
@@ -326,6 +330,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
                 if let Ok(path) = std::env::join_paths(super::native_search_path(launch.native_home.as_deref())) {
                     standard.env("PATH", path);
                 }
+                session_env::configure(&mut standard);
             }
             &mut standard
         };

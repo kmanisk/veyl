@@ -168,7 +168,7 @@ impl Jobs {
                 if short {
                     profile.timeout_seconds = profile.timeout_seconds.min(SHORT_TIMEOUT);
                 }
-                self.start(owner, root, name, profile, policy, req_id, None)
+                self.start(owner, root, name, profile, policy, req_id, None, false)
                     .and_then(|(receipt, replay)| {
                         let mut result = if short {
                             self.wait_short(owner, &receipt.job_id)?
@@ -379,6 +379,9 @@ impl Jobs {
                     receipt.cancel_requested = true;
                     job.save(&receipt)?;
                 }
+                if receipt.host.is_some() && receipt.cancel_requested {
+                    self.reconcile(&job, &mut receipt)?;
+                }
                 if receipt.state.active() {
                     drop(_transaction);
                     return Ok(self
@@ -483,7 +486,9 @@ impl Jobs {
     /// limits still count it, and the runner can publish its real final state.
     pub(super) fn present_status(&self, receipt: &Receipt) -> Value {
         let mut status = receipt.status();
-        if receipt.state.active() && self.recovered.contains(&receipt.job_id) {
+        if receipt.state.active() && self.recovered.contains(&receipt.job_id)
+            && receipt.host.as_ref().is_none_or(|host| host.claimed)
+        {
             status["state"] = json!("uncertain");
             if let Some(fields) = status.as_object_mut() {
                 fields.remove("live_elapsed_ms");
@@ -505,10 +510,16 @@ impl Jobs {
         policy: JobPolicy<'_>,
     ) -> io::Result<Value> {
         let task = tool == Tool::TaskRun;
+        match args.get("privileged") {
+            Some(Value::Bool(true)) if policy.full => return self.request_host_job(tool, owner, root, args, policy),
+            Some(Value::Bool(false)) if policy.full => (),
+            Some(_) => return Err(argument_error("Privileged job selection requires native YOLO and a boolean value")),
+            None => (),
+        }
         if args.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "command" | "argv" | "cwd" | "timeout_seconds" | "request_id"
+                "command" | "argv" | "cwd" | "timeout_seconds" | "request_id" | "privileged"
             ) && !(task
                 && matches!(
                     key.as_str(),
@@ -731,6 +742,7 @@ impl Jobs {
             effective_policy,
             req,
             repo.as_deref(),
+            false,
         )?;
         let receipt = if wait > 0 && receipt.state.active() {
             self.wait_for_end(owner, &receipt.job_id, Duration::from_secs(wait))?

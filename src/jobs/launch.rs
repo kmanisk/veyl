@@ -29,6 +29,7 @@ impl Jobs {
         policy: JobPolicy<'_>,
         request_id: Option<&str>,
         worktree_repo: Option<&std::path::Path>,
+        host_approval: bool,
     ) -> io::Result<(Receipt, bool)> {
         super::sandbox::check_inherited_fds()?;
         let sandbox_roots = policy
@@ -158,6 +159,7 @@ impl Jobs {
                         || receipt.ephemeral_worktree != worktree_repo.is_some()
                         || receipt.profile != name
                         || receipt.argv_sha256 != profile.argv_hash()
+                        || receipt.host.is_some() != host_approval
                         || receipt.cwd != root.path()
                         || receipt.session != session
                         || receipt.oauth != oauth_binding
@@ -214,7 +216,7 @@ impl Jobs {
             return Err(io::Error::from(ErrorKind::WouldBlock));
         }
 
-        if policy.full && (profile.cpu_percent != 0 || profile.memory_bytes != 0) && self.scopes.is_none() {
+        if !host_approval && policy.full && (profile.cpu_percent != 0 || profile.memory_bytes != 0) && self.scopes.is_none() {
             return Err(io::Error::from(ErrorKind::Unsupported));
         }
         let job_id = random_hex()?;
@@ -224,7 +226,7 @@ impl Jobs {
                 None => super::worktree::Worktree::create(repo, &job_id),
             })
             .transpose()?;
-        let receipt = Receipt {
+        let mut receipt = Receipt {
             job_id,
             client_id: owner.to_owned(),
             oauth_family:policy.oauth_family,
@@ -242,6 +244,11 @@ impl Jobs {
             oauth_policy: policy.oauth.map(|oauth| oauth.config.to_owned()),
             oauth_launch: policy.session.and_then(super::session::LaunchAuthority::new),
             native_authority: policy.native_authority.map(super::session::NativeAuthority::new),
+            host: if host_approval {
+                Some(super::host::Approval::new(&profile, policy)?)
+            } else {
+                None
+            },
             cwd: root.path().to_owned(),
             timeout_seconds: profile.timeout_seconds,
             max_output_bytes: profile.max_output_bytes,
@@ -277,6 +284,12 @@ impl Jobs {
             broad: policy.broad.cloned(),
             sandbox_roots: sandbox_roots.clone(),
         };
+        if host_approval {
+            super::host::Plan::from_receipt(&receipt)?;
+            if !super::host::authorized(&receipt) {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+        }
         let job = self.store.create(&receipt.job_id)?;
         let lease = job.init_files()?;
         let audit_id = {
@@ -290,7 +303,13 @@ impl Jobs {
             )?;
             id
         };
+        if let Some(host) = &mut receipt.host {
+            host.audit_id = audit_id;
+        }
         job.save(&receipt)?;
+        if host_approval {
+            return Ok((receipt, false));
+        }
         if let Some(wt) = &mut worktree {
             wt.disarm();
         }
