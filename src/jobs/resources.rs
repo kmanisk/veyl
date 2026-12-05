@@ -76,13 +76,34 @@ impl Scopes {
         cpu_percent: u64,
         memory_bytes: u64,
     ) -> Command {
+        self.job_command(id, mode, timeout_seconds, cpu_percent, memory_bytes, false)
+    }
+
+    pub fn native_command(
+        &self, id: &str, timeout_seconds: u64, cpu_percent: u64, memory_bytes: u64,
+    ) -> Command {
+        self.job_command(id, "--job-runner", timeout_seconds, cpu_percent, memory_bytes, true)
+    }
+
+    fn job_command(
+        &self, id: &str, mode: &str, timeout_seconds: u64, cpu_percent: u64,
+        memory_bytes: u64, native_sudo: bool,
+    ) -> Command {
         let mut command = Command::new(SYSTEMD_RUN);
-        command
-            .env_clear()
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .args(["--user", "--scope", "--collect", "--quiet"])
-            .arg(format!("--unit={}", unit(id)))
-            .arg("--property=TimeoutStopSec=1s");
+        command.env_clear().env("XDG_RUNTIME_DIR", &self.runtime)
+            .args(["--user", "--collect", "--quiet"]);
+        if native_sudo {
+            // The user manager creates the worker under the host user's
+            // normal OS policy. No sudoers change or stored password.
+            command.args(["--pipe", "--wait", "--service-type=exec",
+                "--expand-environment=no", "--property=NoNewPrivileges=no",
+                "--property=KillMode=control-group", "--property=WorkingDirectory=/",
+                "--property=UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH RUST_LOG"])
+                .arg(format!("--unit={}", native_unit(id)));
+        } else {
+            command.arg("--scope").arg(format!("--unit={}", unit(id)));
+        }
+        command.arg("--property=TimeoutStopSec=1s");
         if cpu_percent != 0 {
             command.arg(format!("--property=CPUQuota={cpu_percent}%"));
         }
@@ -107,6 +128,22 @@ impl Scopes {
 }
 
 pub(crate) fn verify(id: &str, cpu_percent: u64, memory_bytes: u64) -> io::Result<()> {
+    verify_unit(id, cpu_percent, memory_bytes, false)
+}
+
+pub(super) fn verify_native_service(id: &str, cpu_percent: u64, memory_bytes: u64) -> io::Result<()> {
+    if rustix::process::geteuid().is_root()
+        || rustix::process::getuid() != rustix::process::geteuid()
+        || rustix::thread::no_new_privs()?
+        || !fs::read_to_string("/proc/self/uid_map")?.split_ascii_whitespace()
+            .eq(["0", "0", "4294967295"])
+    {
+        return Err(invalid());
+    }
+    verify_unit(id, cpu_percent, memory_bytes, true)
+}
+
+fn verify_unit(id: &str, cpu_percent: u64, memory_bytes: u64, native_sudo: bool) -> io::Result<()> {
     if !super::store::valid_id(id) {
         return Err(invalid());
     }
@@ -119,7 +156,9 @@ pub(crate) fn verify(id: &str, cpu_percent: u64, memory_bytes: u64) -> io::Resul
     if location
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
-        || location.file_name().and_then(|name| name.to_str()) != Some(unit(id).as_str())
+        || location.file_name().and_then(|name| name.to_str()) != Some(
+            if native_sudo { native_unit(id) } else { unit(id) }.as_str()
+        )
     {
         return Err(invalid());
     }
@@ -163,6 +202,10 @@ pub(super) fn status(enforced: bool, cpu_percent: u64, memory_bytes: u64) -> Val
     } else {
         json!({"cpu": "unavailable", "memory": "unavailable"})
     }
+}
+
+fn native_unit(id: &str) -> String {
+    format!("mcp-gateway-job-{id}.service")
 }
 
 fn unit(id: &str) -> String {

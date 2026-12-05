@@ -46,6 +46,8 @@ pub(super) struct Launch {
     pub oauth_policy: Option<PathBuf>,
     pub scoped: bool,
     #[serde(default)]
+    pub native_sudo: bool,
+    #[serde(default)]
     pub native_home: Option<PathBuf>,
     pub yolo: bool,
     pub isolated: bool,
@@ -77,6 +79,7 @@ fn valid_scoped_preparation(launch: &Launch, receipt: &Receipt) -> bool {
         && receipt.max_output_bytes == launch.profile.max_output_bytes
         && launch.scoped && launch.isolated && receipt.isolated
         && !launch.yolo && !receipt.yolo && !receipt.full
+        && !launch.native_sudo && !receipt.native_sudo
         && !receipt.oauth_family && receipt.oauth.is_none() && launch.oauth.is_none()
         && receipt.session.is_none() && launch.session.is_none()
         && receipt.native_authority.is_none() && launch.native_home.is_none()
@@ -88,8 +91,6 @@ fn valid_scoped_preparation(launch: &Launch, receipt: &Receipt) -> bool {
 
 pub(crate) fn run_worker() -> io::Result<()> {
     super::sandbox::check_inherited_fds()?;
-    process::prepare_worker()?;
-    restrict_child_privileges()?;
     let mut input = Vec::new();
     io::stdin()
         .lock()
@@ -99,6 +100,21 @@ pub(crate) fn run_worker() -> io::Result<()> {
         return Err(invalid());
     }
     let mut launch: Launch = serde_json::from_slice(&input)?;
+    // No untrusted command can run before the signed receipt and mode
+    // admission are verified. Standard and all legacy workers retain NNP.
+    if launch.native_sudo {
+        if !launch.scoped || launch.isolated || launch.broad.is_some()
+            || launch.scoped_operation.is_some()
+        {
+            return Err(invalid());
+        }
+        super::resources::verify_native_service(
+            &launch.job_id, launch.profile.cpu_percent, launch.profile.memory_bytes,
+        )?;
+    } else {
+        restrict_child_privileges()?;
+    }
+    process::prepare_worker(launch.native_sudo)?;
     let store = Store::open(&launch.store, false)?;
     let job = store.job(&launch.job_id)?;
     job.check_worker_lease(io::stdout())?;
@@ -158,6 +174,9 @@ pub(crate) fn run_worker() -> io::Result<()> {
         launch.profile.check_limits(receipt.full)?;
         if receipt.state != State::Starting
             || receipt.host.is_some()
+            || receipt.native_sudo != launch.native_sudo
+            || (launch.native_sudo && (!receipt.full || receipt.isolated
+                || (receipt.native_authority.is_none() && receipt.oauth.is_none())))
             || receipt.runner.is_some()
             || receipt.launch_nonce != launch.nonce
             || receipt.session != launch.session
@@ -203,7 +222,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
         if receipt.cancel_requested {
             return finish(&job, &mut audit, receipt, State::Cancelled);
         }
-        if launch.scoped
+        if launch.scoped && !launch.native_sudo
             && super::resources::verify(
                 &launch.job_id,
                 launch.profile.cpu_percent,
@@ -416,7 +435,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
         let stdin = terminal
             .map(Input::Pty)
             .or_else(|| child.stdin.take().map(Input::Pipe));
-        let process = OwnedProcess::new(child);
+        let process = OwnedProcess::new(child, launch.native_sudo);
         let channel = match stdin {
             Some(stdin) => Some(Channel::open(store.input_key(&receipt), stdin)?),
             None => None,
@@ -559,7 +578,7 @@ fn supervise(
             if status.is_none() {
                 status = child.reap()?;
                 if status.is_some() {
-                    process::clean_adopted_children()?;
+                    child.clean_adopted_children()?;
                 }
             }
             if let Some(status) = status

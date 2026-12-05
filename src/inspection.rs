@@ -75,7 +75,7 @@ pub(crate) fn system(root: Option<&MutationRoot>) -> Value {
         "logical_cpus":std::thread::available_parallelism().ok().map(usize::from),
         "load_average":load,"memory_total_kib":kib("MemTotal:"),"memory_available_kib":kib("MemAvailable:"),
         "workspace_filesystem":disk,
-        "execution_authority": execution_authority::describe(&read("/proc/self/status"), &read("/proc/self/uid_map"))
+        "execution_authority": execution_authority::describe(&read("/proc/self/status"), &read("/proc/self/uid_map"), crate::jobs::native_sudo_configured())
     })
 }
 

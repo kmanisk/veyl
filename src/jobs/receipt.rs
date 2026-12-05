@@ -89,6 +89,8 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_sudo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broad: Option<super::broad::Broad>,
@@ -120,6 +122,7 @@ impl Receipt {
             "resource_ceilings": super::resources::status(self.resource_ceilings_enforced, self.cpu_percent, self.memory_bytes)
         });
         if self.full { status["execution_mode"] = json!("yolo"); }
+        if self.native_sudo { status["native_sudo"] = json!(true); }
         if let Some(host) = &self.host {
             status["privileged"] = json!(true);
             if self.state == State::Starting {

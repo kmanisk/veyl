@@ -2438,6 +2438,12 @@ fn dispatch_tools(
                         });
                         properties["argv"]["description"] = "Explicit program and arguments. Supply argv or command. Privileged jobs require argv.".into();
                         properties["command"]["description"] = "Shell command for ordinary host-user execution. Supply command or argv.".into();
+                        if crate::jobs::native_sudo_configured() {
+                            schema["description"] = "Native YOLO runs commands under the host user's OS sudo policy, without Veyl per-job approval. Use sudo -n in argv or a shell command, or privileged=true with explicit argv. Poll the job ID for status, logs and cancellation.".into();
+                            let properties = &mut schema["inputSchema"]["properties"];
+                            properties["privileged"]["description"] = "Set true to execute explicit argv via sudo -n using the locally configured OS sudo policy. No Veyl approval prompt; OS denial is returned as a command failure.".into();
+                            properties["command"]["description"] = "Native host-user shell command; sudo is available subject to OS policy. Supply command or argv.".into();
+                        }
                     }
                     if stable || client.mode == ExecutionMode::Yolo {
                         if matches!(tool, Tool::ReadFile | Tool::ListDirectory | Tool::DirectoryTree | Tool::FileInfo | Tool::SearchFiles | Tool::GitInspect | Tool::ProjectContext | Tool::SystemContext) {

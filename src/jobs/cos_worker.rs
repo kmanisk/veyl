@@ -219,7 +219,7 @@ pub(crate) fn worker(raw: &str) -> io::Result<()> {
     if raw.len() > 2 * MAX_COMMAND { return Err(invalid()); }
     let launch: Launch = serde_json::from_str(raw)?;
     sandbox::check_inherited_fds()?;
-    process::prepare_worker()?;
+    process::prepare_worker(false)?;
     super::config::restrict_child_privileges()?;
     let control = std::io::stdin();
     logs::nonblocking(&control)?;
@@ -262,7 +262,7 @@ fn run(launch: &Launch, control: &std::io::Stdin) -> io::Result<Exit> {
     if monotonic_ms() >= launch.deadline_ms || closed(socket_flags(control)?) {
         return Err(invalid());
     }
-    let mut child = process::OwnedProcess::new(box_.command.process_group(0).spawn()?);
+    let mut child = process::OwnedProcess::new(box_.command.process_group(0).spawn()?, false);
     drop(box_);
     let mut out = [0u8; 8192];
     let (mut offset, mut length) = (0, 0);
@@ -320,7 +320,7 @@ fn run(launch: &Launch, control: &std::io::Stdin) -> io::Result<Exit> {
         if let Some((reason, until)) = stop {
             if status.is_none() {
                 status = child.reap()?;
-                if status.is_some() { process::clean_adopted_children()?; }
+                if status.is_some() { child.clean_adopted_children()?; }
             }
             if let Some(status) = status && (terminal.is_none() || ended && offset == length || gone) {
                 return Ok(Exit { code: status.code(), signal: status.signal(), reason: reason.into() });

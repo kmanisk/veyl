@@ -32,6 +32,14 @@ impl Jobs {
         host_approval: bool,
     ) -> io::Result<(Receipt, bool)> {
         super::sandbox::check_inherited_fds()?;
+        let native_sudo = self.native_sudo && policy.full && !host_approval;
+        if native_sudo && (self.scopes.is_none() || policy.broad.is_some()
+            || policy.workspace_mounts.is_some()
+            || (policy.native_authority.is_none() && policy.oauth.is_none()))
+        {
+            return Err(io::Error::new(ErrorKind::PermissionDenied,
+                "Native sudo requires the host user manager and an authorized native YOLO admission"));
+        }
         let sandbox_roots = policy
             .workspace_mounts
             .unwrap_or_default()
@@ -170,6 +178,7 @@ impl Jobs {
                         || receipt.memory_bytes != profile.memory_bytes
                         || receipt.yolo != policy.yolo
                         || receipt.full != policy.full
+                        || receipt.native_sudo != native_sudo
                         || receipt.native_authority != policy.native_authority.map(super::session::NativeAuthority::new)
                         || receipt.broad.as_ref() != policy.broad
                         || receipt.isolated
@@ -280,6 +289,7 @@ impl Jobs {
             resource_ceilings_enforced: false,
             yolo: policy.yolo,
             full: policy.full,
+            native_sudo,
             isolated: policy.workspace_mounts.is_some() || policy.broad.is_some(),
             broad: policy.broad.cloned(),
             sandbox_roots: sandbox_roots.clone(),
@@ -348,6 +358,7 @@ impl Jobs {
             oauth: receipt.oauth.clone(),
             oauth_policy: receipt.oauth_policy.clone(),
             scoped: scope.is_some(),
+            native_sudo,
             native_home: policy.full.then(|| std::env::var_os("HOME")).flatten().map(Into::into),
             yolo: receipt.yolo,
             isolated: receipt.isolated,
@@ -376,6 +387,12 @@ fn start_runner(launch: Launch, lease: std::fs::File, scopes: Option<&Scopes>) -
         return Err(invalid());
     }
     let mut command = match scopes {
+        Some(scopes) if launch.native_sudo => scopes.native_command(
+            &launch.job_id,
+            launch.profile.timeout_seconds,
+            launch.profile.cpu_percent,
+            launch.profile.memory_bytes,
+        ),
         Some(scopes) => scopes.command(
             &launch.job_id,
             "--job-runner",
@@ -383,6 +400,7 @@ fn start_runner(launch: Launch, lease: std::fs::File, scopes: Option<&Scopes>) -
             launch.profile.cpu_percent,
             launch.profile.memory_bytes,
         ),
+        None if launch.native_sudo => return Err(invalid()),
         None => {
             let mut command = Command::new("/proc/self/exe");
             command.env_clear().arg("--job-runner");

@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::process::{Child, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -135,15 +135,17 @@ pub(super) struct OwnedProcess {
     child: Child,
     group: Pid,
     reaped: bool,
+    native_sudo: bool,
 }
 
 impl OwnedProcess {
-    pub fn new(child: Child) -> Self {
+    pub fn new(child: Child, native_sudo: bool) -> Self {
         let group = Pid::from_child(&child);
         Self {
             child,
             group,
             reaped: false,
+            native_sudo,
         }
     }
 
@@ -159,6 +161,10 @@ impl OwnedProcess {
             Ok(()) | Err(Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub fn clean_adopted_children(&self) -> io::Result<()> {
+        clean_adopted_children(self.native_sudo)
     }
 
     pub fn reap(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -177,12 +183,12 @@ impl Drop for OwnedProcess {
             }
         }
         if self.reaped {
-            let _ = clean_adopted_children();
+            let _ = self.clean_adopted_children();
         }
     }
 }
 
-pub(super) fn prepare_worker() -> io::Result<()> {
+pub(super) fn prepare_worker(manager_session: bool) -> io::Result<()> {
     // SIG_IGN for SIGCHLD survives exec on Linux and would let the kernel
     // reap a child before we finished signaling its group.
     let status = fs::read_to_string("/proc/self/status")?;
@@ -194,7 +200,15 @@ pub(super) fn prepare_worker() -> io::Result<()> {
     if ignored & (1_u64 << (Signal::CHILD.as_raw() - 1)) != 0 {
         return Err(invalid());
     }
-    process::setsid()?;
+    if manager_session {
+        if process::getsid(None)? != process::getpid()
+            || process::getpgrp() != process::getpid()
+        {
+            return Err(invalid());
+        }
+    } else {
+        process::setsid()?;
+    }
     process::set_child_subreaper(Some(process::getpid()))?;
     process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     Ok(())
@@ -202,7 +216,7 @@ pub(super) fn prepare_worker() -> io::Result<()> {
 
 /// After the group leader has been reaped, collect descendants reparented
 /// to this subreaper, including children that made their own process group.
-pub(super) fn clean_adopted_children() -> io::Result<()> {
+fn clean_adopted_children(native_sudo: bool) -> io::Result<()> {
     let deadline = Instant::now() + KILL_GRACE;
     loop {
         match process::wait(WaitOptions::NOHANG) {
@@ -210,7 +224,7 @@ pub(super) fn clean_adopted_children() -> io::Result<()> {
             Err(Errno::INTR) | Ok(Some(_)) => (),
             Err(error) => return Err(error.into()),
             Ok(None) => {
-                signal_adopted(Signal::KILL)?;
+                signal_adopted(native_sudo)?;
                 thread::sleep(TICK);
             }
         }
@@ -223,7 +237,7 @@ pub(super) fn clean_adopted_children() -> io::Result<()> {
     }
 }
 
-fn signal_adopted(signal: Signal) -> io::Result<()> {
+fn signal_adopted(native_sudo: bool) -> io::Result<()> {
     let children = fs::read_to_string("/proc/thread-self/children")?;
     for field in children.split_whitespace() {
         let pid = field
@@ -237,8 +251,23 @@ fn signal_adopted(signal: Signal) -> io::Result<()> {
             Err(error) => return Err(error.into()),
         };
         match waitid(WaitId::PidFd(pidfd.as_fd()), OBSERVE_EXIT) {
-            Ok(None) => match process::pidfd_send_signal(&pidfd, signal) {
+            Ok(None) => match process::pidfd_send_signal(&pidfd, Signal::KILL) {
                 Ok(()) | Err(Errno::SRCH) => (),
+                Err(Errno::PERM) if native_sudo => {
+                    // waitid(WNOWAIT) above proves this is our unreaped
+                    // direct child. This single-threaded runner is its sole
+                    // reaper, so its numeric PID cannot be recycled here.
+                    // No caller-provided PID or shell enters the fallback.
+                    let mut command = Command::new("/usr/bin/sudo");
+                    command.env_clear().args(["-n", "--", "/usr/bin/kill", "--signal", "KILL", "--"])
+                        .arg(pid.as_raw_pid().to_string());
+                    let (status, _) = crate::linux_command::capture(
+                        &mut command, 1024, Duration::from_millis(250),
+                    )?;
+                    if !status.success() && waitid(WaitId::PidFd(pidfd.as_fd()), OBSERVE_EXIT)?.is_none() {
+                        return Err(Errno::PERM.into());
+                    }
+                }
                 Err(error) => return Err(error.into()),
             },
             Ok(Some(_)) | Err(Errno::CHILD) => (),

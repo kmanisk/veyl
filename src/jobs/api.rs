@@ -510,12 +510,18 @@ impl Jobs {
         policy: JobPolicy<'_>,
     ) -> io::Result<Value> {
         let task = tool == Tool::TaskRun;
-        match args.get("privileged") {
+        let elevated = match args.get("privileged") {
+            Some(Value::Bool(true)) if policy.full && self.native_sudo => {
+                if args.get("argv").is_none() || args.get("command").is_some() {
+                    return Err(argument_error("Privileged execution requires explicit argv"));
+                }
+                true
+            }
             Some(Value::Bool(true)) if policy.full => return self.request_host_job(tool, owner, root, args, policy),
-            Some(Value::Bool(false)) if policy.full => (),
+            Some(Value::Bool(false)) if policy.full => false,
             Some(_) => return Err(argument_error("Privileged job selection requires native YOLO and a boolean value")),
-            None => (),
-        }
+            None => false,
+        };
         if args.keys().any(|key| {
             !matches!(
                 key.as_str(),
@@ -622,6 +628,13 @@ impl Jobs {
                     "Specify exactly one nonempty command or argv",
                 ));
             }
+        };
+        let (executable, argv) = if elevated {
+            let mut sudo_args = vec!["-n".to_owned(), "--".to_owned(), executable];
+            sudo_args.extend(argv);
+            ("/usr/bin/sudo".to_owned(), sudo_args)
+        } else {
+            (executable, argv)
         };
         let mut profile = Profile {
             head_tail: match args.get("head_tail") {

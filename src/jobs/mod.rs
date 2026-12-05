@@ -102,6 +102,7 @@ pub(crate) struct Jobs {
     audit_limits: AuditLimits,
     audit: Mutex<AuditSink>,
     scopes: Option<Scopes>,
+    native_sudo: bool,
     /// Jobs that existed before this HTTP instance began. Their runner may
     /// remain active, but this instance did not observe their spawn.
     recovered: HashSet<String>,
@@ -133,6 +134,7 @@ impl Jobs {
             audit_limits,
             audit: Mutex::new(audit),
             scopes: Scopes::detect(),
+            native_sudo: native_sudo_configured(),
             recovered,
             recovered_scoped_pins:false,
         };
@@ -153,6 +155,12 @@ impl Jobs {
         self.scopes.is_some() && self.available()
     }
 }
+/// Explicit local installation opt-in; remote request fields cannot enable it.
+/// Existing installations retain their previously admitted privilege contract.
+pub(crate) fn native_sudo_configured() -> bool {
+    std::env::var_os("VEYL_YOLO_NATIVE_SUDO").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 fn native_search_path(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     let mut entries = Vec::with_capacity(5);
     if let Some(home) = home.filter(|path| path.is_absolute()) {
