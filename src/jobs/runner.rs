@@ -26,7 +26,10 @@ use super::session::{
 use super::store::{JobDir, Store};
 use super::{invalid, record};
 
-pub(super) const WIRE_LIMIT: u64 = 65_536;
+pub(super) const STANDARD_WIRE_LIMIT: u64 = 65_536;
+// JSON may escape a single input byte to six bytes. The private worker
+// pipe needs room for bounded native argv plus launch metadata.
+pub(super) const WIRE_LIMIT: u64 = 256 * 1024;
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 
 #[derive(Deserialize, Serialize)]
@@ -171,6 +174,9 @@ pub(crate) fn run_worker() -> io::Result<()> {
     let (mut stdout_log, mut stderr_log, spawned) = {
         let _transaction = store.lock(false)?;
         let mut receipt = job.read()?;
+        if !receipt.full && input.len() as u64 > STANDARD_WIRE_LIMIT {
+            return Err(invalid());
+        }
         launch.profile.check_limits(receipt.full)?;
         if receipt.state != State::Starting
             || receipt.host.is_some()

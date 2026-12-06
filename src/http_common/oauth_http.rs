@@ -17,8 +17,10 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use diagnostics::{Diagnostics, Event};
-pub use diagnostics::{TransportDiagnostics, dropped_output as dropped_diagnostic_output};
+use diagnostics::Event;
+pub use diagnostics::{
+    TraceId, TracedBody, TransportDiagnostics, dropped_output as dropped_diagnostic_output,
+};
 use durable::{Durable, Transition};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -44,7 +46,7 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore};
 
 pub use durable::{
-    active_family_guard, active_family_guard_with_mode, verify_active_family,
+    active_family_guard, active_family_guard_with_mode, active_goal_owner_guard, verify_active_family,
     verify_active_family_with_mode,
 };
 
@@ -64,6 +66,16 @@ pub struct Identity {
     pub optional_scopes: YoloOptionalScope,
     pub expires_at: u64,
     pub persistent: bool,
+}
+
+pub fn family_job_owner(local_client: &str, oauth_client: &str, family: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(
+        json!(["veyl-oauth-job-owner-v1", local_client, oauth_client, family])
+            .to_string()
+            .as_bytes(),
+    );
+    format!("oauth-job-v1-{digest:x}")
 }
 
 impl PartialEq for Identity {
@@ -163,7 +175,6 @@ pub struct Server {
 type PolicyAdmission = dyn Fn() -> Result<Box<dyn Send>, Error> + Send + Sync;
 
 struct Shared {
-    diagnostics: Option<Diagnostics>,
     policy_admission: Option<Box<PolicyAdmission>>,
     state: Mutex<State>,
     public: Arc<Semaphore>,
@@ -1586,14 +1597,7 @@ where
     F: FnOnce(Request<Incoming>) -> Fut,
     Fut: std::future::Future<Output = Reply>,
 {
-    let mut trace = if admin {
-        None
-    } else {
-        shared
-            .diagnostics
-            .as_ref()
-            .and_then(|diagnostics| diagnostics.start(&req, ingress))
-    };
+    let mut trace = Event::start(&req, ingress);
     let response = handle_request(req, shared, authority, admin, ingress, native, &mut trace).await;
     if let Some(trace) = &mut trace {
         trace.finish(response.status());
@@ -1891,39 +1895,53 @@ async fn listener(
     admin: bool,
 ) -> Result<(), String> {
     let permits = Arc::new(Semaphore::new(if admin { 4 } else { 16 }));
+    let diagnostics = if admin { None } else { TransportDiagnostics::from_env() };
     loop {
         let (stream, peer) = socket.accept().await.map_err(|_| "Accept failed")?;
         if !peer.ip().is_loopback() {
             continue;
         }
+        let trace = diagnostics.as_ref().and_then(TransportDiagnostics::accept);
         let Ok(permit) = permits.clone().try_acquire_owned() else {
+            if let Some(trace) = trace {
+                trace.reject("max_connections");
+            }
             continue;
         };
         let shared = state.clone();
         let host = authority.clone();
         tokio::spawn(async move {
-            let service = service_fn(move |req| {
+            let id = trace.as_ref().map(|trace| trace.id());
+            let service = service_fn(move |mut req: Request<Incoming>| {
                 let shared = shared.clone();
                 let host = host.clone();
                 async move {
-                    Ok::<_, Infallible>(
-                        handle(req, shared, &host, admin, IngressKind::Direct, |_| async {
-                            error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "native_admission_not_enabled",
-                            )
-                        })
-                        .await,
-                    )
+                    let head = req.method() == Method::HEAD;
+                    if let Some(id) = id {
+                        req.extensions_mut().insert(id);
+                    }
+                    let response = handle(req, shared, &host, admin, IngressKind::Direct, |_| async {
+                        error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "native_admission_not_enabled",
+                        )
+                    }).await;
+                    Ok::<_, Infallible>(TracedBody::response(response, id, head, "handler"))
                 }
             });
-            let _ = tokio::time::timeout(
+            let result = tokio::time::timeout(
                 Duration::from_secs(10),
                 http1::Builder::new()
                     .keep_alive(false)
                     .serve_connection(TokioIo::new(stream), service),
             )
             .await;
+            if let Some(trace) = trace {
+                match result {
+                    Ok(result) => trace.close(result),
+                    Err(_) => trace.timeout(),
+                }
+            }
             drop(permit);
         });
     }
@@ -2145,7 +2163,6 @@ fn open_inner(
     let uri: hyper::Uri = origin.parse().map_err(|_| "Invalid origin")?;
     let authority = uri.authority().ok_or("Invalid origin")?.to_string();
     let shared = Arc::new(Shared {
-        diagnostics: Diagnostics::from_env(),
         policy_admission: None,
         public: Arc::new(Semaphore::new(8)),
         admin: Arc::new(Semaphore::new(4)),

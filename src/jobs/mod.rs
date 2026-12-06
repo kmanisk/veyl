@@ -34,7 +34,7 @@ pub(crate) use config::{
 };
 pub(crate) use worktree::review_snapshot;
 pub(crate) use scoped::{ScopedOperation, scoped_root_safe, release_review_pin};
-pub(crate) use api::verify_review_receipt;
+pub(crate) use api::{verify_review_receipt, audit_outcome_failure};
 pub(crate) use resources::verify as verify_scope;
 pub(crate) use runner::run_worker;
 pub(crate) use cos_worker::worker as cos_command_worker;

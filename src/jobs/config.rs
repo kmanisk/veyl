@@ -19,6 +19,8 @@ use super::invalid;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 1024;
 const MAX_ARGV_BYTES: usize = 8192;
+const NATIVE_ARG_BYTES: usize = 16 * 1024;
+const NATIVE_ARGV_BYTES: usize = 32 * 1024;
 pub(super) const MAX_OUTPUT: usize = 65_536;
 pub(super) const MAX_PROFILE_OUTPUT: usize = 16 * 1024 * 1024;
 pub(super) const fn default_cpu() -> u64 {
@@ -30,6 +32,7 @@ pub(super) const fn default_memory() -> u64 {
 pub(crate) const SHORT_RUNTIME_MAX: u64 = 300;
 pub(crate) const EXTENDED_RUNTIME_MAX: u64 = 86_400;
 const DEFAULT_OUTPUT: usize = 4096;
+const ARTIFACT_REVIEW_PROFILE: &str = "veyl-review-artifact-v1";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -82,16 +85,39 @@ impl Profile {
     }
 
     pub fn check_limits(&self, native: bool) -> io::Result<()> {
+        // Native YOLO scripts are data, not a shell-policy bypass. Keep the
+        // legacy Standard limits and bound both individual and aggregate bytes.
+        let (arg_limit, argv_limit) = if native {
+            (NATIVE_ARG_BYTES, NATIVE_ARGV_BYTES)
+        } else {
+            (MAX_ARG_BYTES, MAX_ARGV_BYTES)
+        };
+        let bad = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if self.args.len() > MAX_ARGS {
+            return Err(bad("Argument count exceeds 32"));
+        }
+        if self.args.iter().any(|arg| arg.contains('\0')) {
+            return Err(bad("Arguments must not contain NUL"));
+        }
+        if self.args.iter().any(|arg| arg.len() > arg_limit) {
+            return Err(bad(if native {
+                "Native argument exceeds 16384 UTF-8 bytes"
+            } else {
+                "Standard argument exceeds 1024 UTF-8 bytes"
+            }));
+        }
+        if self.args.iter().map(String::len).sum::<usize>() > argv_limit {
+            return Err(bad(if native {
+                "Native arguments exceed 32768 total UTF-8 bytes"
+            } else {
+                "Standard arguments exceed 8192 total UTF-8 bytes"
+            }));
+        }
         if (self.pty && !self.interactive) || (self.head_tail && (self.interactive || self.max_output_bytes < 2))
             || !Path::new(&self.executable).is_absolute()
             || self.executable.len() > MAX_ARG_BYTES
             || self.executable.contains('\0')
-            || self.args.len() > MAX_ARGS
-            || self
-                .args
-                .iter()
-                .any(|arg| arg.len() > MAX_ARG_BYTES || arg.contains('\0'))
-            || self.args.iter().map(String::len).sum::<usize>() > MAX_ARGV_BYTES
+
             || !(u64::from(!native)..=if self.extended_runtime {
                 EXTENDED_RUNTIME_MAX
             } else {
@@ -325,6 +351,58 @@ impl Profiles {
 
     pub(crate) fn review_profile(&self, name: &str) -> Option<ReviewProfile> {
         let profile = self.named(name)?;
+        Self::describe_review_profile(name, &profile)
+    }
+
+    pub(crate) fn independent_review_profile(&self, name: &str) -> Option<ReviewProfile> {
+        let profile = self.scoped_profile(name, true)?;
+        // The local operator uses the host UID mapping. Only this boundary
+        // attests system ownership for the built-in executable.
+        if name == ARTIFACT_REVIEW_PROFILE && !profile.oauth_safe(false) {
+            return None;
+        }
+        Self::describe_review_profile(name, &profile)
+    }
+
+    pub(crate) fn review_executable_binding(&self, name: &str) -> Result<Option<String>, String> {
+        if name != ARTIFACT_REVIEW_PROFILE {
+            return Ok(None);
+        }
+        let profile = self.scoped_profile(name, true).ok_or("Artifact review executable unavailable")?;
+        let meta = fs::metadata(&profile.executable).map_err(|_| "Artifact review executable unavailable")?;
+        // Identity is stable across the restricted gateway's UID mapping.
+        // The host operator checked ownership before publishing the plan.
+        Ok(Some(format!("{:x}", Sha256::digest(serde_json::json!([
+            "veyl-artifact-review-executable-v1", profile.executable,
+            meta.dev(), meta.ino(), meta.mode(), meta.size(),
+            meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()
+        ]).to_string().as_bytes()))))
+    }
+
+    pub(super) fn scoped_profile(&self, name: &str, read_only: bool) -> Option<Profile> {
+        if !read_only || name != ARTIFACT_REVIEW_PROFILE {
+            return self.named(name);
+        }
+        // This check is only reachable through an operator review plan.
+        let mut profile = Profile {
+            executable: "/usr/bin/sha256sum".into(),
+            args: vec!["--".into(), "./veyl".into()],
+            timeout_seconds: 20,
+            interactive: false,
+            pty: false,
+            extended_runtime: false,
+            max_output_bytes: DEFAULT_OUTPUT,
+            head_tail: false,
+            cpu_percent: default_cpu(),
+            memory_bytes: default_memory(),
+        };
+        profile.validate(false).ok()?;
+        (Path::new(&profile.executable).starts_with("/usr/bin")
+            && fs::metadata(&profile.executable).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o6022 == 0))
+            .then_some(profile)
+    }
+
+    fn describe_review_profile(name: &str, profile: &Profile) -> Option<ReviewProfile> {
         if profile.interactive || profile.pty || profile.extended_runtime || profile.head_tail
             || profile.max_output_bytes > 65_536 || profile.timeout_seconds == 0 {
             return None;
@@ -451,6 +529,28 @@ pub(super) fn restrict_child_privileges() -> io::Result<()> {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    #[test]
+    fn native_argument_budget_preserves_standard_boundary() {
+        let mut p: Profile = serde_json::from_value(serde_json::json!({
+            "executable": "/usr/bin/true", "args": [], "timeout_seconds": 1
+        })).unwrap();
+        p.args = vec!["x".repeat(MAX_ARG_BYTES)];
+        assert!(p.check_limits(false).is_ok());
+        p.args[0].push('x');
+        assert_eq!(p.check_limits(false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(p.check_limits(true).is_ok());
+        p.args = vec!["x".repeat(NATIVE_ARG_BYTES); 2];
+        assert!(p.check_limits(true).is_ok());
+        p.args.push("x".into());
+        assert!(p.check_limits(true).is_err());
+        p.args = vec!["é".repeat(NATIVE_ARG_BYTES / 2 + 1)];
+        assert!(p.check_limits(true).is_err());
+        p.args = vec!["a\0b".into()];
+        assert!(p.check_limits(true).is_err());
+        p.args = vec!["".into(); MAX_ARGS + 1];
+        assert!(p.check_limits(true).is_err());
+    }
+
     #[test]
     fn resource_budgets_validate_and_default() {
         let mut profile: Profile = serde_json::from_value(serde_json::json!({

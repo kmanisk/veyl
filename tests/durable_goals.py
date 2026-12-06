@@ -317,6 +317,23 @@ class DurableGoals(unittest.TestCase):
         cli = json.loads(f.cli("goal", "get", first["id"]))
         self.assertEqual(cli["revision"], final["revision"])
 
+    def test_completed_active_task_clears_implicitly(self):
+        goal = self.call("goal_create", {"request_id":"completion-pointer",
+            "description":"Active task completion", "acceptance_criteria":[{"description":"Verify"}],
+            "roadmap":[{"id":"parent","description":"Parent",
+                        "subtasks":[{"id":"child","description":"Child"}]}]})
+        gid = {"goal_id":goal["id"]}
+        active = self.call("goal_update", dict(gid, revision=1, state="running", active_task="child"))
+        finished = [{"id":"parent","description":"Parent","completed":True,
+                     "subtasks":[{"id":"child","description":"Child","completed":True}]}]
+        self.call("goal_update", dict(gid, revision=active["revision"], roadmap=finished,
+                                      active_task="child"), fail=True)
+        changed = self.call("goal_update", dict(gid, revision=active["revision"], roadmap=finished,
+             acceptance_criteria=[{"description":"Verify","evidence":"Fixture completion"}]))
+        self.assertIsNone(changed["active_task"])
+        final = self.call("goal_complete", dict(gid, revision=changed["revision"]))
+        self.assertEqual(final["state"], "completed")
+
     def test_provider_neutral_handoff_snapshot(self):
         f = self.f
         created = self.call("goal_create", {

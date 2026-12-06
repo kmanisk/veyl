@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::config::Profile;
 use super::receipt::{Receipt, State};
 use super::resources::Scopes;
-use super::runner::{Launch, WIRE_LIMIT};
+use super::runner::{Launch, STANDARD_WIRE_LIMIT, WIRE_LIMIT};
 use super::store::HISTORY_LIMIT;
 use super::{JobPolicy, JobRoot, Jobs, invalid, logs, now, process, random_hex, record};
 
@@ -316,7 +316,8 @@ impl Jobs {
         if let Some(host) = &mut receipt.host {
             host.audit_id = audit_id;
         }
-        job.save(&receipt)?;
+        job.save(&receipt)
+            .map_err(|e| super::api::at_stage(e, "receipt_publication", Some(&receipt.job_id)))?;
         if host_approval {
             return Ok((receipt, false));
         }
@@ -335,9 +336,11 @@ impl Jobs {
             Ok(root) => root,
             Err(error) => {
                 drop(lease);
+                let id = receipt.job_id.clone();
                 let mut failed = receipt;
-                self.reconcile(&job, &mut failed)?;
-                return Err(error);
+                self.reconcile(&job, &mut failed)
+                    .map_err(|e| super::api::at_stage(e, "launch_reconciliation", Some(&id)))?;
+                return Err(super::api::at_stage(error, "workspace_preparation", Some(&id)));
             }
         };
         let execution_root = worktree_root.as_ref().map_or(root, JobRoot::identity);
@@ -372,19 +375,21 @@ impl Jobs {
             hold_snapshot: std::env::var_os("VEYL_TEST_SCOPED_EXPORT_HOLD").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
         };
-        if start_runner(launch, lease, scope).is_err() {
+        if let Err(error) = start_runner(launch, lease, scope, policy.full) {
+            let id = receipt.job_id.clone();
             let mut failed = receipt;
-            self.reconcile(&job, &mut failed)?;
-            return Err(invalid());
+            self.reconcile(&job, &mut failed)
+                .map_err(|e| super::api::at_stage(e, "launch_reconciliation", Some(&id)))?;
+            return Err(super::api::at_stage(error, "runner_launch", Some(&id)));
         }
         Ok((receipt, false))
     }
 }
 
-fn start_runner(launch: Launch, lease: std::fs::File, scopes: Option<&Scopes>) -> io::Result<()> {
+fn start_runner(launch: Launch, lease: std::fs::File, scopes: Option<&Scopes>, native: bool) -> io::Result<()> {
     let message = serde_json::to_vec(&launch)?;
-    if message.len() as u64 > WIRE_LIMIT {
-        return Err(invalid());
+    if message.len() as u64 > if native { WIRE_LIMIT } else { STANDARD_WIRE_LIMIT } {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "Serialized launch exceeds wire budget"));
     }
     let mut command = match scopes {
         Some(scopes) if launch.native_sudo => scopes.native_command(

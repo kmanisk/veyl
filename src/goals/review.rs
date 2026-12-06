@@ -1,14 +1,17 @@
 //! Optional independent evidence gate, using the existing signed Standard job
 //! receipt and an explicitly prepared local-operator check contract.
+mod grant;
+
 use super::*;
 use crate::http::admission::{Client, Configuration};
 use crate::http::operator::{PolicyFile, verify_approvals};
-use crate::jobs::{Jobs, ReviewProfile, ScopedOperation, review_snapshot, scoped_root_safe, verify_review_receipt, release_review_pin};
+use crate::jobs::{Jobs, Profiles, ReviewProfile, ScopedOperation, review_snapshot, scoped_root_safe, verify_review_receipt, release_review_pin};
 use mcp_gateway::security::audit::AuditSink;
 use mcp_gateway::security::policy::{Action, ExecutionMode};
+use rustix::fd::OwnedFd;
 use std::ffi::OsString;
 
-const USAGE: &str = "Usage: veyl goal review prepare ID REVISION REVIEWER PROFILE STDOUT_SHA256 --confirm-review [--config PATH]\n       veyl goal review accept ID REVISION --confirm-review [--config PATH]";
+const USAGE: &str = "Usage: veyl goal review prepare ID REVISION REVIEWER PROFILE STDOUT_SHA256 --confirm-review [--review-root PATH] [--config PATH]\n       veyl goal review accept ID REVISION --confirm-review [--config PATH]\n       veyl goal review grant REVIEWER ROOT TOKEN_SHA256 EXPIRES_AT --confirm-review [--config PATH]";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -55,8 +58,24 @@ impl Review {
         }else{previous}
     }
 
-    fn binding(&self,client:&Client)->String{
-        format!("{:x}",Sha256::digest(json!(["veyl-review-principal-v1",self.nonce,client.id,client.credential_digest()]).to_string().as_bytes()))
+    fn binding(&self, goal: &Goal, client: &Client, profiles: &Profiles) -> Result<String, String> {
+        let original = format!("{:x}",Sha256::digest(json!(["veyl-review-principal-v1",self.nonce,client.id,client.credential_digest()]).to_string().as_bytes()));
+        let principal = if client.root == goal.workspace {
+            original
+        } else {
+            // Bind explicit nested selections without changing the durable
+            // goal format. Older readers fail closed on pending nested plans.
+            format!("{:x}", Sha256::digest(json!([
+                "veyl-review-root-v1", original, client.root
+            ]).to_string().as_bytes()))
+        };
+        if let Some(image) = profiles.review_executable_binding(&self.profile.name)? {
+            Ok(format!("{:x}", Sha256::digest(json!([
+                "veyl-review-principal-executable-v1", principal, image
+            ]).to_string().as_bytes())))
+        } else {
+            Ok(principal)
+        }
     }
 
     fn operation(&self)->ScopedOperation{
@@ -101,11 +120,12 @@ impl Review {
     }
 }
 
-fn reviewer<'a>(settings: &'a Configuration, goal: &Goal, id: &str, spec: &ReviewProfile)
+fn reviewer<'a>(settings: &'a Configuration, goal: &Goal, root: Option<&Path>, id: &str, spec: &ReviewProfile)
     -> Result<&'a Client, String>
 {
     settings.clients.iter().find(|c| {
-        c.id == id && c.id != goal.owner && c.root == goal.workspace
+        c.id == id && c.id != goal.owner && c.root.starts_with(&goal.workspace)
+            && root.is_none_or(|root| c.root == root)
             && !c.is_disabled() && c.expires_at > crate::http::unix_seconds()
             && c.mode == ExecutionMode::Standard
             && c.job_extra_roots.is_empty()
@@ -115,7 +135,35 @@ fn reviewer<'a>(settings: &'a Configuration, goal: &Goal, id: &str, spec: &Revie
             && spec.cpu_percent <= c.job_cpu_percent_limit
             && spec.memory_bytes <= c.job_memory_bytes_limit
             && spec.max_output_bytes <= c.job_output_limit_bytes
-    }).ok_or("Choose a distinct, enabled Standard reviewer with the same workspace and explicit job access".into())
+    }).ok_or("Choose a distinct, enabled Standard reviewer rooted at the authorized Git directory".into())
+}
+
+fn owner_guard(config: &Path, settings: &Configuration, goal: &Goal) -> Result<Option<OwnedFd>, String> {
+    if !crate::jobs::oauth_owner(&goal.owner) && settings.clients.iter().any(|client| {
+        client.id == goal.owner && client.root == goal.workspace
+            && !client.is_disabled() && client.expires_at > crate::http::unix_seconds()
+    }) {
+        return Ok(None);
+    }
+    let denied = || "Goal owner authorization is unavailable or revoked".to_owned();
+    let oauth = settings.oauth.as_ref().filter(|oauth| {
+        oauth.enabled && settings.managed && settings.workspace.as_ref() == Some(&goal.workspace)
+    }).ok_or_else(denied)?;
+    let (binding, _) = crate::http::oauth::unified_state_binding(settings, config).map_err(|_| denied())?;
+    mcp_gateway::http_common::oauth_http::active_goal_owner_guard(
+        &oauth.state_dir, &binding, &oauth.local_client, &goal.owner,
+    ).map(Some).map_err(|_| denied())
+}
+
+fn validate_root(config: &Path, settings: &Configuration, root: &Path) -> Result<(), String> {
+    if !root.is_absolute()
+        || root.canonicalize().ok().as_ref().map(|path| path.as_os_str()) != Some(root.as_os_str())
+        || mcp_gateway::security::linux_fs::open_absolute_dir(root).is_err()
+        || crate::protected_paths::is_mandatory(config, settings, root)
+    {
+        return Err("Review requires a canonical Git directory outside protected gateway state".into());
+    }
+    Ok(())
 }
 
 fn snapshot(config: &Path, id: &str) -> Result<Goal, String> {
@@ -124,6 +172,9 @@ fn snapshot(config: &Path, id: &str) -> Result<Goal, String> {
 }
 
 pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
+    if args.first().is_some_and(|arg| arg == "grant") {
+        return grant::cli(&args[1..]);
+    }
     let mut words = args.iter().map(|s| s.to_str().ok_or(USAGE));
     let action = words.next().ok_or(USAGE)??;
     let id = words.next().ok_or(USAGE)??;
@@ -140,11 +191,14 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         "accept" => None,
         _ => return Err(USAGE.into()),
     };
-    let (mut config, mut confirmed) = (None, false);
+    let (mut config, mut confirmed, mut review_root) = (None, false, None);
     while let Some(word) = words.next() {
         match word? {
             "--config" if config.is_none() => config = Some(PathBuf::from(words.next().ok_or(USAGE)??)),
             "--confirm-review" if !confirmed => confirmed = true,
+            "--review-root" if prepare.is_some() && review_root.is_none() => {
+                review_root = Some(PathBuf::from(words.next().ok_or(USAGE)??));
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -162,12 +216,16 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     if goal.revision != revision || !goal.require_review || goal.state.terminal()
         || goal.execution.is_active() || !goal.reported_ready()
     { return Err("Review requires the exact current gated goal, completed reported work and no active iteration".into()); }
-    let (commit, tree) = review_snapshot(&goal.workspace)
-        .map_err(|_| "Review requires the exact clean Git workspace root")?;
     let next_revision = revision.checked_add(1).ok_or("Goal revision overflow")?;
-    let review = if let Some((reviewer_id, profile_name, expected)) = prepare {
-        let profile = profiles.review_profile(profile_name).ok_or("Configured bounded noninteractive check profile required")?;
-        let principal=reviewer(&settings, &goal, reviewer_id, &profile)?;
+    let (review, approved_root) = if let Some((reviewer_id, profile_name, expected)) = prepare {
+        let root = review_root.as_deref().unwrap_or(&goal.workspace);
+        if !root.starts_with(&goal.workspace) {
+            return Err("Review root must belong to the goal workspace".into());
+        }
+        validate_root(&config, &settings, root)?;
+        let (commit, tree) = review_snapshot(root).map_err(|_| "Review requires the exact clean Git root")?;
+        let profile = profiles.independent_review_profile(profile_name).ok_or("Bounded noninteractive check profile required")?;
+        let principal=reviewer(&settings, &goal, Some(root), reviewer_id, &profile)?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|_| "Cannot generate review request")?;
         let mut plan = Review {
@@ -176,30 +234,35 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
             nonce: format!("{:032x}",u128::from_be_bytes(nonce)),
             request_id: String::new(), proof: None,credential_binding:None,dispatching:false,
         };
-        plan.credential_binding=Some(plan.binding(principal));
+        plan.credential_binding=Some(plan.binding(&goal, principal, profiles)?);
         plan.request_id = plan.key(&goal);
         if !plan.operation().eligible(principal){return Err("Review profile exceeds isolated job limits".into());}
-        plan
+        (plan, principal.root.as_path())
     } else {
         let mut plan = goal.review.take().ok_or("No current independent check plan")?;
-        if plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
-            || plan.commit != commit || plan.tree != tree
-            || profiles.review_profile(&plan.profile.name).as_ref() != Some(&plan.profile)
-        { return Err("Review plan, Git snapshot or check profile changed".into()); }
-        let principal=reviewer(&settings, &goal, &plan.reviewer, &plan.profile)?;
-        if plan.credential_binding.as_deref()!=Some(&plan.binding(principal)) || !plan.operation().eligible(principal) {
+        let principal=reviewer(&settings, &goal, None, &plan.reviewer, &plan.profile)?;
+        let root = principal.root.as_path();
+        if plan.credential_binding.as_deref()!=Some(&plan.binding(&goal, principal, profiles)?) || !plan.operation().eligible(principal) {
             return Err("Review principal or grant changed".into());
         }
+        validate_root(&config, &settings, root)?;
+        let (commit, tree) = review_snapshot(root).map_err(|_| "Review requires the exact clean Git root")?;
+        if plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
+            || plan.commit != commit || plan.tree != tree
+            || profiles.independent_review_profile(&plan.profile.name).as_ref() != Some(&plan.profile)
+        { return Err("Review plan, Git snapshot or check profile changed".into()); }
         let (job_id, receipt_sha256) = verify_review_receipt(job_path, &plan.reviewer,
-            &plan.request_id, &goal.workspace, &plan.operation(), &plan.expected_stdout_sha256)?;
+            &plan.request_id, root, &plan.operation(), &plan.expected_stdout_sha256)?;
         // Recheck worktree after reading the verified receipt. This is a local
         // operator snapshot, not a claim of a hermetic build.
-        if review_snapshot(&goal.workspace).map_err(|_| "Review workspace changed")? != (commit, tree) {
+        if review_snapshot(root).map_err(|_| "Review workspace changed")? != (commit, tree) {
             return Err("Review workspace changed".into());
         }
         plan.proof = Some(Proof { job_id, receipt_sha256 });
-        plan
+        (plan, root)
     };
+    // Hold the grant until the fenced goal publication is durable.
+    let _owner = owner_guard(&config, &settings, &goal)?;
     let store = Store::open_goals(&config)?;
     let mut registry = load(&store)?;
     let current = registry.goals.get_mut(id).ok_or("Goal unavailable")?;
@@ -212,10 +275,11 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     current.active_task = None;
     current.completed_at = (current.state == State::Completed).then_some(current.updated_at);
     current.review = Some(review);
-    let result = publish(&store, &registry, id, &|id, phase| {
+    let mut result = publish(&store, &registry, id, &|id, phase| {
         audit.record_runtime_mode("local_operator", &format!("goal_review_{action}/{id}"),
             "standard", phase, crate::http::unix_seconds()).is_ok()
     })?;
+    result["review"]["review_root"] = json!(approved_root);
     if let Some(plan)=registry.goals.get(id).and_then(|g|g.review.as_ref())
         && let Some(proof)=&plan.proof {
         #[cfg(feature="test-hooks")]
@@ -242,21 +306,25 @@ pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Op
     let store=Store::open_goals(config)?;
     let mut registry=load(&store)?;
     let goal=registry.goals.get_mut(id).ok_or("Review unavailable")?;
-    let workspace=goal.workspace.clone();
     let plan=goal.review.as_ref().ok_or("Review unavailable")?;
+    let root = client.root.as_path();
+    let (_, profiles) = settings.jobs.as_ref().ok_or("Scoped jobs unavailable")?;
     if goal.state!=State::Paused || plan.proof.is_some() || plan.reviewer!=client.id
-        || !settings.clients.iter().any(|c|c.id==goal.owner && c.root==goal.workspace
-            && !c.is_disabled() && c.expires_at>crate::http::unix_seconds())
-        || plan.request_id!=request.request_id || plan.credential_binding.as_deref()!=Some(&plan.binding(client))
-        || reviewer(settings,goal,&client.id,&plan.profile).is_err() || !plan.operation().eligible(client)
+        || plan.request_id!=request.request_id
+        || !plan.binding(goal,client,profiles).is_ok_and(|binding| plan.credential_binding == Some(binding))
+        || reviewer(settings,goal,Some(root),&client.id,&plan.profile).is_err() || !plan.operation().eligible(client)
+        || validate_root(config, settings, root).is_err()
         || !scoped_root_safe(settings) || plan.current_revision()!=Some(goal.revision) {
         let _=record(&format!("{id}/denied"),AuditPhase::Failure);
         return Err("Review admission denied or stale".into());
     }
+    let _owner = owner_guard(config, settings, goal).inspect_err(|_| {
+        let _ = record(&format!("{id}/denied"), AuditPhase::Failure);
+    })?;
     let jobs=jobs.ok_or("Scoped jobs unavailable")?;
     let operation=plan.operation();
     if plan.dispatching {
-        return jobs.scoped_status(&client.id,&workspace,&operation)?
+        return jobs.scoped_status(&client.id,root,&operation)?
             .ok_or("Review dispatch uncertain; no automatic replay".into());
     }
     goal.review.as_mut().ok_or("Review unavailable")?.dispatching=true;

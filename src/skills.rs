@@ -213,10 +213,17 @@ impl Skills {
                 if native {
                     return match self.catalog() {
                         Ok(entries) => {
+                            let total = entries.len();
+                            let disabled = entries.iter().filter(|entry| entry["enabled"] == false).count();
+                            let invalid = entries.iter().filter(|entry| entry["enabled"] == true && !entry["validation_error"].is_null()).count();
                             let entries: Vec<_> = entries.into_iter().filter(|entry| {
                                 entry["enabled"] == true && entry["validation_error"].is_null()
                             }).collect();
-                            let value = json!({"skills":entries}).to_string();
+                            let value = json!({"skills":entries,"discovery":{
+                                "scope":"operator_catalog","searched_directory":self.path(),
+                                "candidate_count":total,"disabled_count":disabled,"invalid_enabled_count":invalid,
+                                "note":"Only the configured catalog is searched; home and project skill trees are not automatically imported."
+                            }}).to_string();
                             if value.len() > 60_000 {
                                 tool_text(true, "Skill metadata exceeds the response limit")
                             } else {
@@ -240,7 +247,14 @@ impl Skills {
                         skills.push(metadata);
                     }
                 }
-                tool_text(false, &json!({ "skills": skills }).to_string())
+                let count = skills.len();
+                let enabled = grants.difference(&self.disabled).count();
+                tool_text(false, &json!({ "skills": skills, "discovery":{
+                    "scope":"granted_operator_catalog","granted_count":grants.len(),
+                    "disabled_grant_count":grants.len()-enabled,
+                    "unavailable_or_invalid_grant_count":enabled-count,
+                    "note":"Only explicitly granted catalog packages are searched; project and home skill trees are not automatically imported."
+                }}).to_string())
             }
             Tool::SkillsRead => {
                 let name = args

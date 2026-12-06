@@ -72,6 +72,8 @@ use admission::{Client, Configuration, authenticate};
 #[cfg(target_os = "linux")]
 use mcp_gateway::core::oauth::ConnectionMode;
 #[cfg(target_os = "linux")]
+use mcp_gateway::http_common::oauth_http::{TraceId, TracedBody, TransportDiagnostics};
+#[cfg(target_os = "linux")]
 use mcp_gateway::security::audit::AuditPhase;
 
 #[cfg(target_os = "linux")]
@@ -1164,12 +1166,7 @@ fn run_loop(
         #[cfg(target_os = "linux")]
         let admin_permits = Arc::new(Semaphore::new(8));
         #[cfg(target_os = "linux")]
-        let transport_diag = Arc::new(
-            state
-                .oauth
-                .as_ref()
-                .and_then(|_| mcp_gateway::http_common::oauth_http::TransportDiagnostics::from_env()),
-        );
+        let transport_diag = state.oauth.as_ref().and_then(|_| TransportDiagnostics::from_env());
         let (shutdown, _) = watch::channel(false);
         let (control_shutdown_tx, mut control_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         let mut connections = JoinSet::new();
@@ -1251,41 +1248,42 @@ fn run_loop(
             let (stream, peer) = event.map_err(|_| "loopback accept failed")?;
             while connections.try_join_next().is_some() {}
             #[cfg(target_os = "linux")]
-            if !is_admin
-                && let Some(diag) = transport_diag.as_ref()
-            {
-                diag.record("tcp_accept", "public");
-            }
+            let connection_trace = if is_admin { None } else {
+                transport_diag.as_ref().and_then(TransportDiagnostics::accept)
+            };
             #[cfg(target_os = "linux")]
             let selected = if is_admin { &admin_permits } else { &permits };
             #[cfg(not(target_os = "linux"))]
             let selected = &permits;
             let Ok(permit) = selected.clone().try_acquire_owned() else {
                 #[cfg(target_os = "linux")]
-                if !is_admin
-                    && let Some(diag) = transport_diag.as_ref()
-                {
-                    diag.record("busy_drop", "max_connections");
+                if let Some(trace) = connection_trace {
+                    trace.reject("max_connections");
                 }
                 drop(stream);
                 continue;
             };
             let state = state.clone();
             let mut stopping = shutdown.subscribe();
-            #[cfg(target_os = "linux")]
-            let conn_diag = transport_diag.clone();
-            #[cfg(target_os = "linux")]
-            let err_diag = transport_diag.clone();
             connections.spawn(async move {
                 #[cfg(target_os = "linux")]
                 let oauth_preview_connection = state.oauth.is_some();
                 #[cfg(not(target_os = "linux"))]
                 let oauth_preview_connection = false;
-                let service = service_fn(move |request| {
+                #[cfg(target_os = "linux")]
+                let trace_id = connection_trace.as_ref().map(|trace| trace.id());
+                let service = service_fn(move |request: Request<Incoming>| {
                     let state = state.clone();
-                    #[cfg(target_os = "linux")]
-                    let req_diag = conn_diag.clone();
                     async move {
+                        #[cfg(target_os = "linux")]
+                        let (request, head) = {
+                            let mut request = request;
+                            let head = request.method() == Method::HEAD;
+                            if let Some(id) = trace_id {
+                                request.extensions_mut().insert(id);
+                            }
+                            (request, head)
+                        };
                         #[cfg(target_os = "linux")]
                         let mut call = None;
                         let extend = std::sync::atomic::AtomicU64::new(0);
@@ -1312,10 +1310,8 @@ fn run_loop(
                                     }).await;
                                 }
                                 #[cfg(target_os = "linux")]
-                                if !is_admin
-                                    && let Some(diag) = req_diag.as_ref()
-                                {
-                                    diag.record("non_oauth_route", "serve");
+                                if let Some(id) = trace_id {
+                                    id.record("non_oauth_route", "serve");
                                 }
                                 serve(
                                     request,
@@ -1351,9 +1347,14 @@ fn run_loop(
                                 Err(_) => activity::Outcome { status: activity::Status::TimedOut, reason: Some("Request deadline exceeded") },
                             });
                         }
-                        Ok::<_, Infallible>(result.unwrap_or_else(|_| {
+                        #[cfg(target_os = "linux")]
+                        let detail = if result.is_ok() { "handler" } else { "deadline" };
+                        let response = result.unwrap_or_else(|_| {
                             simple(StatusCode::REQUEST_TIMEOUT, "Request timed out")
-                        }))
+                        });
+                        #[cfg(target_os = "linux")]
+                        let response = TracedBody::response(response, trace_id, head, detail);
+                        Ok::<_, Infallible>(response)
                     }
                 });
                 let mut builder = http1::Builder::new();
@@ -1363,38 +1364,30 @@ fn run_loop(
                         .header_read_timeout(Duration::from_secs(5))
                         .keep_alive(false);
                 }
-                let mut connection =
-                    std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
-                let mut changed = std::pin::pin!(stopping.changed());
-                let mut conn_outcome = None;
-                let completed = poll_fn(|cx| {
-                    if let Poll::Ready(res) = connection.as_mut().poll(cx) {
-                        conn_outcome = Some(res);
-                        return Poll::Ready(true);
+                let conn_outcome = {
+                    let mut connection =
+                        std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
+                    let mut changed = std::pin::pin!(stopping.changed());
+                    let completed = poll_fn(|cx| {
+                        if let Poll::Ready(result) = connection.as_mut().poll(cx) {
+                            return Poll::Ready(Some(result));
+                        }
+                        changed.as_mut().poll(cx).map(|_| None)
+                    }).await;
+                    match completed {
+                        Some(result) => result,
+                        None => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.await
+                        }
                     }
-                    changed.as_mut().poll(cx).map(|_| false)
-                })
-                .await;
-                if !completed {
-                    connection.as_mut().graceful_shutdown();
-                    conn_outcome = Some(connection.await);
-                }
+                };
                 #[cfg(target_os = "linux")]
-                if !is_admin
-                    && let Some(Err(err)) = conn_outcome
-                    && let Some(diag) = err_diag.as_ref()
-                {
-                    let detail = if err.is_timeout() {
-                        "timeout"
-                    } else if err.is_incomplete_message() {
-                        "incomplete"
-                    } else if err.is_body_write_aborted() {
-                        "body_aborted"
-                    } else {
-                        "parse_or_io"
-                    };
-                    diag.record("http_error", detail);
+                if let Some(trace) = connection_trace {
+                    trace.close(conn_outcome);
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = conn_outcome;
                 drop(permit);
             });
         }
@@ -1887,6 +1880,12 @@ async fn serve_admitted(
     }
     #[cfg(target_os = "linux")]
     let mut evidence = provider_turn::Evidence::parse(request.headers());
+    #[cfg(target_os = "linux")]
+    let trace = request.extensions().get::<TraceId>().copied();
+    #[cfg(target_os = "linux")]
+    if let Some(id) = trace {
+        id.record("mcp", "read_body");
+    }
     let body = match tokio::time::timeout(HTTP_TIMEOUT, bounded_body(request.into_body(), MAX_BODY))
         .await
     {
@@ -1905,6 +1904,16 @@ async fn serve_admitted(
         _ => return simple(StatusCode::BAD_REQUEST, "Malformed JSON-RPC request"),
     };
     let method = payload.get("method").and_then(Value::as_str);
+    #[cfg(target_os = "linux")]
+    if let Some(id) = trace {
+        id.record("mcp", match method {
+            Some("initialize") => "initialize",
+            Some("tools/list") => "tools_list",
+            Some("tools/call") => "tools_call",
+            Some("notifications/initialized" | "notifications/cancelled") => "notification",
+            _ => "other",
+        });
+    }
     if marker {
         match method {
             Some("initialize") => {
@@ -2069,6 +2078,9 @@ async fn serve_admitted(
                 client.upstreams.activity_label(&payload),
             )
         });
+        if let (Some(id), Some(call)) = (trace, call.as_ref()) {
+            id.activity(call.sequence());
+        }
         let trace_key = call.as_ref().map(activity::Call::trace_key);
         let expected_client_id = client.id.clone();
         return match tokio::task::spawn_blocking(move || {
@@ -2461,6 +2473,9 @@ fn dispatch_tools(
                             }
                             schema["inputSchema"]["properties"]["timeout_seconds"] =
                                 serde_json::json!({"type":"integer","minimum":1,"maximum":if stable {86400} else {client.job_runtime_limit_seconds}});
+                            // Stable OAuth catalog describes the maximum native
+                            // budget; dispatcher still enforces Standard limits.
+                            schema["inputSchema"]["properties"]["argv"]["items"]["maxLength"] = serde_json::json!(16384);
                             schema["description"] = "Run a named profile, or in native YOLO execute argv or a shell command as a supervised job. Standard only accepts permitted profiles.".into();
                         }
                         if stable {
@@ -3055,10 +3070,7 @@ fn dispatch_tools(
                             AuditPhase::Success
                         };
                         if !state.mutations.record_runtime_mode(owner, name, "standard", phase) {
-                            return Some(tool_text(
-                                true,
-                                "Audit outcome unavailable; operation status uncertain",
-                            ));
+                            return Some(crate::jobs::audit_outcome_failure(args, &result));
                         }
                     }
                     return Some(result);
@@ -3270,6 +3282,9 @@ fn privileged_tool(
         .mutations
         .record_runtime_mode(owner, name, mode, phase)
     {
+        if tool.action().is_job() {
+            return crate::jobs::audit_outcome_failure(args, &result);
+        }
         return tool_text(
             true,
             "Audit outcome unavailable; operation status uncertain",

@@ -91,6 +91,93 @@ pub(crate) fn verify_review_receipt(
 
 const PAGE_SIZE: usize = 40;
 
+/// Fixed, non-secret execution boundary. Preserve the OS category without
+/// exposing command text, paths, credentials or another owner's receipts.
+#[derive(Debug)]
+struct StageError {
+    stage: &'static str,
+    job_id: Option<String>,
+    cause: io::Error,
+}
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Job failed at {}", self.stage)
+    }
+}
+impl std::error::Error for StageError {}
+
+pub(super) fn at_stage(error: io::Error, stage: &'static str, id: Option<&str>) -> io::Error {
+    if error.get_ref().is_some_and(|e| e.is::<StageError>()) {
+        return error;
+    }
+    io::Error::new(error.kind(), StageError {
+        stage, job_id: id.map(str::to_owned), cause: error,
+    })
+}
+
+fn job_failure(error: &io::Error, request: Option<&str>, known_id: Option<&str>) -> Value {
+    let context = error.get_ref().and_then(|e| e.downcast_ref::<StageError>());
+    let cause = context.map_or(error, |s| &s.cause);
+    let stage = context.map_or("operation", |s| s.stage);
+    let id = context.and_then(|s| s.job_id.as_deref()).or(known_id);
+    let (category, message) = if stage == "audit_outcome" { ("audit_unavailable", "Audit outcome unavailable; operation status uncertain") } else { match cause.kind() {
+        ErrorKind::InvalidInput => ("invalid_input", "Invalid job arguments or limit exceeded"),
+        ErrorKind::InvalidData => ("invalid_state", "Job state is invalid or changed"),
+        ErrorKind::NotFound => ("not_found", "Job or required resource not found"),
+        ErrorKind::PermissionDenied => ("permission_denied", "Job execution denied; verify inherited descriptors and workspace permissions"),
+        ErrorKind::Unsupported => ("unsupported", "Required Linux execution isolation unavailable"),
+        ErrorKind::WouldBlock => ("capacity_or_busy", "Job capacity reached or resource busy"),
+        ErrorKind::TimedOut => ("timeout", "Execution timed out"),
+        _ => ("io_failure", "Job operation unavailable or uncertain"),
+    }};
+    let detail = if cause.kind() == ErrorKind::InvalidInput && cause.raw_os_error().is_none() {
+        let description = cause.to_string();
+        // All argument_error() values in this module and the budget validator
+        // are static, but other callers can wrap arbitrary error messages.
+        // Expose only audited fixed prefixes and never raw paths or argv.
+        const FIXED: &[&str] = &[
+            "Argument count exceeds 32", "Arguments must not contain NUL",
+            "Native argument exceeds 16384 UTF-8 bytes",
+            "Standard argument exceeds 1024 UTF-8 bytes",
+            "Native arguments exceed 32768 total UTF-8 bytes",
+            "Standard arguments exceed 8192 total UTF-8 bytes",
+            "Serialized launch exceeds wire budget", "Command executable not found", "Command executable not found on the native execution PATH",
+            "Request ID already belongs to a different admitted operation",
+            "Legacy request ID cannot be safely replayed; inspect the original job",
+            "Requested job exceeds the locally configured client runtime limit",
+            "Invalid request_id", "Unexpected command argument",
+            "Specify exactly one nonempty command or argv",
+            "Invalid working directory", "Invalid command time budget",
+            "argv must contain only strings", "Use an absolute executable or a name in /usr/bin",
+        ];
+        FIXED.iter().copied().find(|message| *message == description)
+    } else { None };
+    let state = match stage {
+        "validation" => "not_started_by_this_attempt",
+        "receipt_publication" | "workspace_preparation" => "not_started_by_this_attempt",
+        "status_or_output" => "admitted",
+        _ => "unknown",
+    };
+    let value = json!({"code":"job_operation_failed","category":category,
+        "message":message,"detail":detail,"stage":stage,
+        "request_id":request,"job_id":id,"execution_state":state,
+        "os_error":cause.raw_os_error(),
+        "recovery":if id.is_some() {"Query job_status with job_id; do not retry blindly"}
+            else if request.is_some() {"Query job_status with request_id; absence of a retained receipt does not prove nonexecution"}
+            else {"Inspect list_jobs and actual effects before retrying; use a stable request_id for future commands"}});
+    tool_text(true, &value.to_string())
+}
+
+
+pub(crate) fn audit_outcome_failure(args: Option<&Value>, result: &Value) -> Value {
+    let request = args.and_then(Value::as_object).and_then(|args| request_id(args).ok().flatten());
+    let receipt = result["content"][0]["text"].as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let id = receipt.as_ref().and_then(|value| value["job_id"].as_str()).filter(|id| valid_id(id));
+    let error = at_stage(io::Error::other("Audit outcome unavailable"), "audit_outcome", id);
+    job_failure(&error, request, id)
+}
+
 impl Jobs {
     /// Read exact terminal stdout, verifying the signed digest and length under
     /// the same transaction. Missing legacy digests fail closed.
@@ -132,6 +219,7 @@ impl Jobs {
             Some(Value::Object(args)) => args,
             _ => return tool_text(true, "Expected a job arguments object"),
         };
+        let req = request_id(args).ok().flatten();
         let result = match tool {
             Tool::StartJob | Tool::JobStart | Tool::RunCommand => {
                 let short = tool == Tool::RunCommand;
@@ -169,9 +257,10 @@ impl Jobs {
                     profile.timeout_seconds = profile.timeout_seconds.min(SHORT_TIMEOUT);
                 }
                 self.start(owner, root, name, profile, policy, req_id, None, false)
+                    .map_err(|e| at_stage(e, "admission", None))
                     .and_then(|(receipt, replay)| {
                         let mut result = if short {
-                            self.wait_short(owner, &receipt.job_id)?
+                            self.wait_short(owner, &receipt.job_id).map_err(|e| at_stage(e, "status_or_output", Some(&receipt.job_id)))?
                         } else {
                             self.present_status(&receipt)
                         };
@@ -186,7 +275,16 @@ impl Jobs {
                 Some(Value::String(id)) if args.len() == 1 && valid_id(id) => self.list(owner, id),
                 _ => return tool_text(true, "Expected an optional job cursor"),
             },
+            Tool::JobStatus if args.contains_key("request_id") => {
+                match request_id(args) {
+                    Ok(Some(key)) if args.len() == 1 => self.status_by_request(owner, key).map_err(|e| at_stage(e, "receipt_lookup", None)),
+                    _ => return tool_text(true, "Expected exactly one job_id or request_id"),
+                }
+            }
             Tool::JobStatus | Tool::JobLogs | Tool::CancelJob | Tool::JobCancel | Tool::JobWait => {
+                if tool == Tool::JobStatus && args.len() != 1 {
+                    return tool_text(true, "Expected exactly one job_id or request_id");
+                }
                 let Some(id) = args
                     .get("job_id")
                     .and_then(Value::as_str)
@@ -203,11 +301,24 @@ impl Jobs {
             | Tool::ShellReset => self.session_call(tool, args, owner, root, policy),
             Tool::ExecCommand | Tool::TaskRun => {
                 self.dynamic_command(tool, owner, root, args, policy)
+                    .map_err(|e| at_stage(e, "operation", None))
             }
             _ => return tool_text(true, "Invalid job tool"),
         };
         match result {
-            Ok(value) => tool_text(false, &value.to_string()),
+            Ok(mut value) => {
+                if let Some(request) = req.filter(|_| matches!(tool,
+                    Tool::StartJob | Tool::JobStart | Tool::RunCommand | Tool::ExecCommand | Tool::TaskRun))
+                    && let Some(fields) = value.as_object_mut()
+                {
+                    fields.insert("request_id".into(), json!(request));
+                }
+                tool_text(false, &value.to_string())
+            },
+            Err(error) if matches!(tool, Tool::StartJob | Tool::JobStart | Tool::RunCommand | Tool::ExecCommand | Tool::TaskRun)
+                || tool == Tool::JobStatus && req.is_some() => {
+                job_failure(&error, req, None)
+            }
             Err(error) if tool == Tool::ProcessInput && error.kind() == ErrorKind::Other => {
                 tool_text(
                     true,
@@ -231,7 +342,7 @@ impl Jobs {
             Err(error) if error.kind() == ErrorKind::InvalidInput => {
                 tool_text(true, &format!("Invalid arguments: {error}"))
             }
-            Err(_) => tool_text(true, "Job operation unavailable or uncertain"),
+            Err(error) => job_failure(&error, req, None),
         }
     }
 
@@ -683,11 +794,12 @@ impl Jobs {
             },
         };
         profile.validate(policy.full).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
+            let error = if error.kind() == ErrorKind::NotFound {
                 argument_error("Command executable not found")
             } else {
                 error
-            }
+            };
+            at_stage(error, "validation", None)
         })?;
         // Revalidate original approved handles before resolving a nested cwd.
         root.identity().handle()?;
@@ -756,13 +868,15 @@ impl Jobs {
             req,
             repo.as_deref(),
             false,
-        )?;
+        ).map_err(|e| at_stage(e, "admission", None))?;
         let receipt = if wait > 0 && receipt.state.active() {
-            self.wait_for_end(owner, &receipt.job_id, Duration::from_secs(wait))?
+            self.wait_for_end(owner, &receipt.job_id, Duration::from_secs(wait))
+                .map_err(|e| at_stage(e, "status_or_output", Some(&receipt.job_id)))?
         } else {
             receipt
         };
-        let logs = logs::excerpts(&self.store.job(&receipt.job_id)?, &receipt)?;
+        let logs = self.store.job(&receipt.job_id).and_then(|job| logs::excerpts(&job, &receipt))
+            .map_err(|e| at_stage(e, "status_or_output", Some(&receipt.job_id)))?;
         let mut result = self.present_status(&receipt);
         result["stdout"] = logs["stdout"].clone();
         result["stderr"] = logs["stderr"].clone();
@@ -931,6 +1045,34 @@ impl Jobs {
         let _lease = job.idle_lease()?.ok_or_else(invalid)?;
         receipt.goal_pending = false;
         job.save(&receipt)
+    }
+
+    fn status_by_request(&self, owner: &str, request: &str) -> io::Result<Value> {
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::new().chain_update(owner.as_bytes())
+            .chain_update([0]).chain_update(request.as_bytes()).finalize());
+        let _transaction = self.store.lock(false)?;
+        let mut found = None;
+        for id in self.store.jobs()? {
+            let job = self.store.job(&id)?;
+            let receipt = match job.read() {
+                Ok(receipt) => receipt,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if receipt.client_id == owner && receipt.request_key.as_deref() == Some(&key) {
+                if found.is_some() {
+                    return Err(invalid());
+                }
+                found = Some(receipt);
+            }
+        }
+        let receipt = found.ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        let job = self.store.job(&receipt.job_id)?;
+        let receipt = self.owned_receipt(&job, owner)?;
+        let mut status = self.present_status(&receipt);
+        status["request_id"] = json!(request);
+        Ok(status)
     }
 
     /// Recover a committed signed receipt without retrying uncertain delivery.

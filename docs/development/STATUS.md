@@ -1,5 +1,38 @@
 # Gate 3d status
 
+## 1.2.0 — qualified Linux release
+
+Version-only rebuild of the accepted Linux core reliability milestone. See [core reliability release evidence](CORE_RELIABILITY_20261206.md#120--linux-core-reliability-release). Production remains on the approved 1.1.0 ELF; no local upgrade or Windows promotion included. Earlier pending approval entries are historical.
+
+## OAuth-owned signed review — deployed and goal completed (v1.1.0)
+
+The namespace-specific review launch denial was reproduced and resolved in candidate `core-review-namespace.z80RrRdw`, binding `veyl-review-artifact-v1` to `dev`/`ino`/`mode`/`size`/`mtime`/`ctime` and read-only `/usr/bin` prefix checks across restricted `1000 1000 1` UID mappings while still denying replacement executables. Qualified release SHA-256 `eff18f120dc392ef374ba5c7b5ec63b0fea7fdc59db01ca448e54575b81fdbde` and hooks `9cc98c65dbd9473afe3075317ce81138fb2598968028839ff203923c58740819`: Clippy (`-D warnings`), guarded Rust tests (`222/222` release + `222/222` hooks = `444` passes), locked V7 (`8/8`), locked M8 (`29/29`, zero skips), `oauth_goal_review.py` (`5/5` hooks including `SIGKILL` publication crash recovery + `4/4` restricted-namespace release checks), and disposable updater verification passed. With explicit operator approval, deployed transactionally with rollback of `de5c9821...` retained; production `veyl.service` runs `eff18f12...` with `VEYL_YOLO_NATIVE_SUDO=1` preserved. Persistent goal `276160a0d1e793095ba693280e33eb52` completed at revision `19` via independent Standard reviewer `veyl-review-core-eff18f120dc3` on clean Git review root `/home/onyx/Projects/veyl-core-review-eff18f120dc3` (signed proof job `ae4e8334e3a8f42a4836cda84a6731b2`, temporary reviewer disabled afterward and verified `401`). BridgeDev and live local MCP verified native sudo (`sudo -n /usr/bin/id -u` -> `"0"`), `request_id` recovery, idempotent replay, conflict denial, foreign-goal isolation, public OAuth discovery (`200`/`401`), and `VERIFY_RESULT=VALID`. External remote ChatGPT UI replay on `eff18f12...` and historical unattributed connector internal error remain unexecuted/unreproduced. No version bump, GitHub publication, or Windows work. See [core reliability](CORE_RELIABILITY_20261206.md#oauth-owned-signed-review-follow-up).
+
+## Transport reliability — installed; BridgeDev live PASS
+
+Exact owner-approved SHA 5fa1e9d4..., installed 1.1.0, PID 101066. Public OAuth and live native task/recovery passed, rollback retained; see CORE_RELIABILITY_20261206.md. Goal revision 9 remains blocked by formal review and historical unattributed error. No publication/version bump; Windows deferred.
+
+## Core reliability request tracing — isolated 1.1.0 candidate
+
+The existing ChatGPT OAuth connection ran a native YOLO task and replayed its
+original receipt. The follow-up traces public HTTP/1 from TCP admission through
+the response and socket close. See [the reliability receipt](CORE_RELIABILITY_20261206.md#request-and-response-correlation).
+The historical intermittent connector error remains unattributed. Isolated
+qualification passed 222 Rust tests per profile, warning-denied Clippy,
+37 locked cases, 87 affected Python cases, six binding controls and a
+disposable upgrade and rollback. BridgeDev independently passed locked V7
+and transport/recovery. Production promotion requires owner approval of
+release SHA-256 `5fa1e9d49cf2445d3ca6aaf12739c31cbab40e129ba733254848428ade90abe2`. Goal
+`276160a0d1e793095ba693280e33eb52` still requires a formal signed review.
+
+## Core reliability — locally installed; BridgeDev live verification PASS
+
+Owner approved exact SHA 645d5ad0..., installed 1.1.0, PID 47419. Live 4137-byte command, request recovery/replay, owner isolation, structured limit rejection and audit verified. See CORE_RELIABILITY_20261206.md. Original intermittent connector issue unresolved; no publication/version bump. Windows deferred.
+
+## Core reliability — BridgeDev qualification PASS; operator approval pending
+
+Exact candidate 645d5ad0...: release/hooks Rust 200/200 each, current V7 8/8 and M8 29/29, 73 distinct repo Python and 12 adapter controls. No code changes during final verification. See CORE_RELIABILITY_20261206.md and ../BRIDGEDEV_QUALIFICATION.json. Original connector failure not reproduced. Windows deferred. Production untouched; exact candidate approval required.
+
 ## Linux boot clock readiness — locally deployed
 
 The Linux service now waits for an enabled or active systemd-timesyncd provider before public OAuth initialization. The existing two-second clock-discontinuity and persistent rollback checks remain unchanged. No new dependencies or permanent monitoring. Guarded release Clippy, 221 Rust tests (five new clock tests), three OAuth/permission regressions, and the optimized build passed. The exact binary was deployed locally; existing authorization and native sudo were verified after restart. SHA-256: `e1a75bb648ab50fd94182ec5b25f4a919442fc767f3bb883806e3ed8b785ba91`. Physical dual-boot acceptance and formal performance equivalence remain outstanding. See [CLOCK_STARTUP.md](CLOCK_STARTUP.md). The package version remains 1.1.0; the separate GitHub publication tag is `v1.1.0-clockfix.1`, not an automatic stable-version update.
@@ -4016,3 +4049,7 @@ Automatic OAuth discovery failed in ChatGPT despite correct public metadata and 
 
 - Live binary SHA-256 `d803266de9158960f82dd56afbd338ccf782039a8cddc08f02f11ff75b909d24`, source `c1565b4`; 80 fresh exact-installed-ELF integration tests passed, 2 historical migration skips, 0 failures. Two matched isolated loopback trials (180 + 1800 successful measured calls): native file read and directory list faster, Git status slower; mixed mean 2.929 vs 2.368 ms in larger run. Main-process CPU 320 vs 1810 ms, post-workload RSS 9.02 vs 138.92 MiB. Live process RSS 9.38 vs 287.62 MiB. See [benchmark and feature verification report](VEYL_BRIDGEDEV_BENCHMARK_2026-11-29.md) for methodology, exact receipts, raw evidence and limitations.
 - Functional/performance milestone reached, deployment certification PARTIAL: live ChatGPT Veyl connector returned internal failures after earlier successful native calls; actual service remained active without restart. Full historical independent matrix, current public reconnect, real model-provider and root-controller acceptance remain open. Preserve BridgeDev; no source/runtime changes, publication or grants modified by this verification (documentation and disposable fixtures only).
+
+## Core reliability candidate (2026-12-06)
+
+See [CORE_RELIABILITY_20261206.md](CORE_RELIABILITY_20261206.md). Isolated candidate tested; production unchanged. Independent locked/hook acceptance and operator approval pending. Windows deferred.

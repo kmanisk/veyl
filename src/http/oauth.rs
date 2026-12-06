@@ -221,17 +221,11 @@ fn eligible_client(client: &Client, now: u64, scope: Scope) -> bool {
 }
 
 pub(super) fn job_owner(identity: &Identity) -> String {
-    let digest = Sha256::digest(
-        serde_json::json!([
-            "veyl-oauth-job-owner-v1",
-            identity.local_client,
-            identity.oauth_client,
-            identity.family
-        ])
-        .to_string()
-        .as_bytes(),
-    );
-    format!("oauth-job-v1-{digest:x}")
+    mcp_gateway::http_common::oauth_http::family_job_owner(
+        &identity.local_client,
+        &identity.oauth_client,
+        &identity.family,
+    )
 }
 
 pub(crate) fn compute_unified_binding(

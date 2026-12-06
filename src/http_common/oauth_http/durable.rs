@@ -144,6 +144,53 @@ pub fn active_family_guard_with_mode(
     family_code: &str,
     required_yolo: bool,
 ) -> Result<rustix::fd::OwnedFd, Error> {
+    let (snapshot, registry, guard, now_ms) = active_snapshot(dir)?;
+    let Some(registration) = registry.get(oauth_client) else {
+        return Err(Error::InvalidGrant);
+    };
+    if required_yolo && registration.mode() != ConnectionMode::Yolo {
+        return Err(Error::InvalidGrant);
+    }
+    let expected_code =
+        crate::core::oauth::challenge_digest(family_code).ok_or(Error::InvalidRequest)?;
+    if snapshot.families.iter().any(|family| {
+        family.matches_active(oauth_client, local_client, &expected_code, now_ms)
+            && family.matches_mode(required_yolo)
+    }) {
+        Ok(guard)
+    } else {
+        Err(Error::InvalidGrant)
+    }
+}
+
+/// Revalidate an existing family-derived owner without exposing its grant
+/// identity or requiring the independent reviewer to possess its bearer.
+pub fn active_goal_owner_guard(
+    dir: &Path,
+    binding: &str,
+    local_client: &str,
+    owner: &str,
+) -> Result<rustix::fd::OwnedFd, Error> {
+    let (snapshot, registry, guard, now_ms) = active_snapshot(dir)?;
+    if snapshot.binding != binding {
+        return Err(Error::InvalidGrant);
+    }
+    let mut matches = snapshot.families.iter().filter(|family| {
+        registry.get(family.client()).is_some()
+            && family.active_code(local_client, now_ms).is_some_and(|code| {
+                super::family_job_owner(local_client, family.client(), &code) == owner
+            })
+    });
+    if matches.next().is_some() && matches.next().is_none() {
+        Ok(guard)
+    } else {
+        Err(Error::InvalidGrant)
+    }
+}
+
+fn active_snapshot(
+    dir: &Path,
+) -> Result<(Snapshot, ClientRegistry, rustix::fd::OwnedFd, u64), Error> {
     let store = Store::open_oauth_state_readonly(dir).map_err(|_| Error::Unavailable)?;
     let mut admitted = None;
     for attempt in 0..4 {
@@ -172,23 +219,7 @@ pub fn active_family_guard_with_mode(
     let resource = Resource::new(origin).map_err(|_| Error::InvalidRequest)?;
     let registry =
         ClientRegistry::restore(resource, &snapshot.registry).map_err(|_| Error::InvalidRequest)?;
-    let Some(registration) = registry.get(oauth_client) else {
-        return Err(Error::InvalidGrant);
-    };
-    if required_yolo && registration.mode() != ConnectionMode::Yolo {
-        return Err(Error::InvalidGrant);
-    }
-    let expected_code =
-        crate::core::oauth::challenge_digest(family_code).ok_or(Error::InvalidRequest)?;
-    let active = snapshot.families.iter().any(|family| {
-        family.matches_active(oauth_client, local_client, &expected_code, now_ms)
-            && family.matches_mode(required_yolo)
-    });
-    if active {
-        Ok(guard)
-    } else {
-        Err(Error::InvalidGrant)
-    }
+    Ok((snapshot, registry, guard, now_ms))
 }
 
 pub(super) fn requires_persistent_connection_reader(dir: &Path) -> Result<bool, String> {

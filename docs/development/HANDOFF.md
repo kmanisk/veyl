@@ -1,5 +1,37 @@
 # Gateway Milestone 1 — Working Handoff
 
+## 1.2.0 — qualified Linux release
+
+Version-only rebuild of the accepted Linux core reliability milestone. See [core reliability release evidence](CORE_RELIABILITY_20261206.md#120--linux-core-reliability-release). Production remains on the approved 1.1.0 ELF; no local upgrade or Windows promotion included. Earlier pending approval entries are historical.
+
+## OAuth-owned signed review — deployed and goal completed (v1.1.0)
+
+Qualified release SHA-256 `eff18f120dc392ef374ba5c7b5ec63b0fea7fdc59db01ca448e54575b81fdbde` (`veyl-hooks` `9cc98c65dbd9473afe3075317ce81138fb2598968028839ff203923c58740819`) passed Rust `222/222` release + `222/222` hooks, Clippy (`-D warnings`), locked V7 (`8/8`), locked M8 (`29/29`), `oauth_goal_review.py` (`5/5` hooks crash/revocation/binding + `4/4` restricted-namespace release), and disposable updater verification. Transactionally installed to `~/.local/bin/veyl`, `~/.cargo/bin/veyl`, aliases, and `/usr/local/libexec/veyl-host-approval` (rollback `de5c9821...` retained under `candidates/core-review-namespace.z80RrRdw/local-rollback` and `/usr/local/libexec/.veyl-host-approval.rollback-de5c9821...`). Goal `276160a0d1e793095ba693280e33eb52` completed at revision `19` (`state: completed`, signed proof `ae4e8334e3a8f42a4836cda84a6731b2`, receipt SHA-256 `dc308f05d3a439a7f830b436c66b11e69cf043ebd3f5aad89a78f2ea061ac712`) via temporary Standard reviewer `veyl-review-core-eff18f120dc3` (subsequently disabled) on `/home/onyx/Projects/veyl-core-review-eff18f120dc3`. BridgeDev active (`MainPID=1018`); live MCP sudo UID `0`, `request_id` recovery, idempotent replay, public OAuth discovery (`https://veyl.tail646579.ts.net`), and `VERIFY_RESULT=VALID` verified. Remote ChatGPT UI replay on `eff18f12...` and historical connector error attribution remain open; source synced locally without version bump or GitHub publication. See [core reliability](CORE_RELIABILITY_20261206.md#oauth-owned-signed-review-follow-up).
+
+## Transport reliability — installed; BridgeDev live PASS
+
+Exact owner-approved SHA 5fa1e9d4..., installed 1.1.0, PID 101066. Public OAuth and live native task/recovery passed, rollback retained; see CORE_RELIABILITY_20261206.md. Goal revision 9 remains blocked by formal review and historical unattributed error. No publication/version bump; Windows deferred.
+
+## Core reliability request tracing — isolated 1.1.0 candidate
+
+The existing ChatGPT OAuth connection ran a native YOLO task and replayed its
+original receipt. The follow-up traces public HTTP/1 from TCP admission through
+the response and socket close. See [the reliability receipt](CORE_RELIABILITY_20261206.md#request-and-response-correlation).
+The historical intermittent connector error remains unattributed. Isolated
+qualification passed 222 Rust tests per profile, warning-denied Clippy,
+37 locked cases, 87 affected Python cases and a disposable upgrade and
+rollback. The hook-free bundle is `/home/onyx/.local/share/veyl-development/candidates/core-transport.RwXPgT9i/update-bundle`.
+Production promotion requires exact owner approval. Goal
+`276160a0d1e793095ba693280e33eb52` still requires a formal signed review.
+
+## Core reliability — locally installed; BridgeDev live verification PASS
+
+Owner approved exact SHA 645d5ad0..., installed 1.1.0, PID 47419. Live 4137-byte command, request recovery/replay, owner isolation, structured limit rejection and audit verified. See CORE_RELIABILITY_20261206.md. Original intermittent connector issue unresolved; no publication/version bump. Windows deferred.
+
+## Core reliability — BridgeDev qualification PASS; operator approval pending
+
+Exact candidate 645d5ad0...: release/hooks Rust 200/200 each, current V7 8/8 and M8 29/29, 73 distinct repo Python and 12 adapter controls. No code changes during final verification. See CORE_RELIABILITY_20261206.md and ../BRIDGEDEV_QUALIFICATION.json. Original connector failure not reproduced. Windows deferred. Production untouched; exact candidate approval required.
+
 ## Linux boot clock readiness — locally deployed
 
 The Linux service now waits for an enabled or active systemd-timesyncd provider before public OAuth initialization. The existing two-second clock-discontinuity and persistent rollback checks remain unchanged. No new dependencies or permanent monitoring. Guarded release Clippy, 221 Rust tests (five new clock tests), three OAuth/permission regressions, and the optimized build passed. The exact binary was deployed locally; existing authorization and native sudo were verified after restart. SHA-256: `e1a75bb648ab50fd94182ec5b25f4a919442fc767f3bb883806e3ed8b785ba91`. Physical dual-boot acceptance and formal performance equivalence remain outstanding. See [CLOCK_STARTUP.md](CLOCK_STARTUP.md). The package version remains 1.1.0; the separate GitHub publication tag is `v1.1.0-clockfix.1`, not an automatic stable-version update.
@@ -2768,3 +2800,7 @@ Candidate implemented cleanly on `0.3.0-beta` (from base `329b9d53ccdc86dd1ef312
 Accepted release commit `14e9faafc92ee9a4c7b9353d7ec9e717a02d4bbb`; executable SHA-256 `69240a9e72071fb08cbfb70c535a724e7ac242559ded679fd07696082cd8ecdd`. All six installed paths match; live production OAuth YOLO connection verified without re-pairing, audit valid at 7704 records, 78 terminal jobs preserved, BridgeDev unaffected. GitHub main and `v0.9.2-beta` tag verified; GitHub uploaded asset digest matches; `cargo publish --locked` passed packaged-source build and crates.io confirmed publication. Independently downloaded registry crate SHA-256 `6a9ace50607283e9d571f02ae594cce0c9c362edf097417472ef82ab93cb4dd5`.
 
 Release: https://github.com/kmanisk/veyl/releases/tag/v0.9.2-beta ; crate: https://crates.io/crates/veyl/0.9.2-beta . Verified artifact and receipts retained under `~/.local/share/veyl-development/artifacts/14e9faafc92ee9a4c7b9353d7ec9e717a02d4bbb/`. Rollback bundle `~/.veyl-update-backups/ae888829dc59ce882d0dd43b5190794d`. Physical reboot passed on predecessor binary, not separately on R2; R2 crash recovery and production update verified. One host-dependent advanced Funnel fixture remains skipped; full historical suite limitations documented. Earlier approval-pending sections below are historical. Next milestone: CoS source analysis with REA and Rust Anything; 0.9.3 onboarding requirements remain queued.
+
+## Core reliability candidate (2026-12-06)
+
+See [CORE_RELIABILITY_20261206.md](CORE_RELIABILITY_20261206.md). Isolated candidate tested; production unchanged. Independent locked/hook acceptance and operator approval pending. Windows deferred.

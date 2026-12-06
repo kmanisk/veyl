@@ -208,6 +208,10 @@ pub(super) struct Call {
 }
 
 impl Call {
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(super) fn trace_key(&self) -> (String, Instant) {
         (self.id.clone(), self.started)
     }

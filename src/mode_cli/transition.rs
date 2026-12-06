@@ -201,6 +201,9 @@ pub(super) fn apply(path: &Path, id: &str, operation: Operation) -> Result<(), S
     let mut state_event = None;
     match operation {
         Operation::Select(mode) => {
+            if mode == Mode::NativeYolo && client.dedicated_reviewer() {
+                return Err("Dedicated review credentials remain in Standard mode".into());
+            }
             if client.is_disabled() && mode == Mode::NativeYolo {
                 return Err("Enable the client before selecting YOLO".into());
             }
@@ -332,7 +335,7 @@ pub(crate) fn apply_global(
         .iter_mut()
         .zip(&settings.clients)
     {
-        if mode == Mode::Standard || !client.is_disabled() {
+        if mode == Mode::Standard || !client.is_disabled() && !client.dedicated_reviewer() {
             changes.push(select(entry, client, mode)?);
         }
     }

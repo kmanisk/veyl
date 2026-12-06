@@ -1,13 +1,22 @@
 //! Bounded, opt-in OAuth request diagnostics. All recorded labels are fixed.
 use super::{IngressKind, Route, public_route};
-use hyper::{Method, Request, StatusCode, Version, header};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{
+    Method, Request, Response, StatusCode, Version,
+    body::{Body, Frame, SizeHint},
+    header,
+};
 use std::{
+    convert::Infallible,
     io::Write,
+    pin::Pin,
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -77,32 +86,170 @@ impl TransportDiagnostics {
         })
     }
 
-    pub fn record(&self, event: &'static str, detail: &'static str) {
-        let Some(id) = next_slot(&self.0) else {
-            return;
-        };
+    pub fn accept(&self) -> Option<ConnectionTrace> {
+        let id = TraceId(next_slot(&self.0)?);
+        id.record("tcp_accept", "public");
+        Some(ConnectionTrace { id, closed: false })
+    }
+}
+
+/// Each traced listener serves at most one HTTP request per connection.
+#[derive(Clone, Copy)]
+pub struct TraceId(usize);
+
+impl TraceId {
+    pub fn record(self, event: &'static str, detail: &'static str) {
         enqueue(format!(
-            "VEYL_OAUTH_TRANSPORT event={event} id={id} detail={detail}"
+            "VEYL_OAUTH_TRANSPORT event={event} id={} detail={detail}",
+            self.0
+        ));
+    }
+
+    pub fn activity(self, sequence: u64) {
+        enqueue(format!(
+            "VEYL_OAUTH_TRANSPORT event=activity id={} call=call-{sequence}",
+            self.0
         ));
     }
 }
 
-pub(super) struct Diagnostics(AtomicUsize);
+pub struct ConnectionTrace {
+    id: TraceId,
+    closed: bool,
+}
 
-impl Diagnostics {
-    pub(super) fn from_env() -> Option<Self> {
-        trace_enabled().then(|| {
-            let _ = output();
-            Self(AtomicUsize::new(0))
-        })
+impl ConnectionTrace {
+    pub fn id(&self) -> TraceId {
+        self.id
     }
 
-    pub(super) fn start(
-        &self,
-        request: &Request<impl Sized>,
-        ingress: IngressKind,
-    ) -> Option<Event> {
-        let id = next_slot(&self.0)?;
+    pub fn close(mut self, result: Result<(), hyper::Error>) {
+        match result {
+            Ok(()) => self.finish("complete"),
+            Err(err) => {
+                let detail = if err.is_timeout() {
+                    "timeout"
+                } else if err.is_incomplete_message() {
+                    "incomplete"
+                } else if err.is_body_write_aborted() {
+                    "body_aborted"
+                } else if err.is_parse() {
+                    "parse"
+                } else if err.is_shutdown() {
+                    "shutdown_io"
+                } else {
+                    "io_or_protocol"
+                };
+                self.id.record("http_error", detail);
+                self.finish("error");
+            }
+        }
+    }
+
+    pub fn reject(mut self, detail: &'static str) {
+        self.id.record("busy_drop", detail);
+        self.finish("rejected");
+    }
+
+    pub fn timeout(mut self) {
+        self.id.record("http_error", "timeout");
+        self.finish("error");
+    }
+
+    fn finish(&mut self, detail: &'static str) {
+        self.closed = true;
+        self.id.record("close", detail);
+    }
+}
+
+impl Drop for ConnectionTrace {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.id.record("close", "aborted");
+        }
+    }
+}
+
+/// Reports server-side body handoff. Hyper connection completion is recorded
+/// separately, because polling a body does not establish socket delivery.
+pub struct TracedBody {
+    inner: Full<Bytes>,
+    trace: Option<TraceId>,
+}
+
+impl TracedBody {
+    pub fn response(
+        mut reply: Response<Full<Bytes>>,
+        trace: Option<TraceId>,
+        head: bool,
+        detail: &'static str,
+    ) -> Response<Self> {
+        let mut body_trace = trace;
+        if let Some(id) = trace {
+            let status = reply.status();
+            enqueue(format!(
+                "VEYL_OAUTH_TRANSPORT event=response id={} status={} detail={detail}",
+                id.0,
+                status.as_u16()
+            ));
+            // Never use a client-supplied correlation value.
+            reply.headers_mut().insert(
+                "x-veyl-request-id",
+                header::HeaderValue::from_str(&id.0.to_string()).expect("numeric diagnostic ID"),
+            );
+            if head
+                || status == StatusCode::NO_CONTENT
+                || status == StatusCode::NOT_MODIFIED
+                || reply.body().is_end_stream()
+            {
+                id.record("body", "empty");
+                body_trace = None;
+            }
+        }
+        reply.map(|inner| Self {
+            inner,
+            trace: body_trace,
+        })
+    }
+}
+
+impl Body for TracedBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(frame, Poll::Ready(Some(_)))
+            && let Some(trace) = self.trace.take()
+        {
+            trace.record("body", "frame_polled");
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TracedBody {
+    fn drop(&mut self) {
+        if let Some(trace) = self.trace {
+            trace.record("body", "not_polled");
+        }
+    }
+}
+
+impl Event {
+    pub(super) fn start(request: &Request<impl Sized>, ingress: IngressKind) -> Option<Event> {
+        let id = request.extensions().get::<TraceId>()?.0;
         let event = Event {
             id,
             started: Instant::now(),

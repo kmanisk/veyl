@@ -77,9 +77,22 @@ pub struct Client {
     pub(crate) denied_actions: Vec<Action>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const REVIEWER_PREFIX: &str = "veyl-review-";
+
+#[cfg(target_os = "linux")]
+pub(crate) const REVIEWER_TOOLS: [Tool; 4] =
+    [Tool::ReviewRun, Tool::JobStatus, Tool::JobLogs, Tool::JobWait];
+
 impl Client {
     pub fn is_disabled(&self) -> bool {
         self.disabled || self.mode == ExecutionMode::Disabled
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dedicated_reviewer(&self) -> bool {
+        self.id.starts_with(REVIEWER_PREFIX) && self.tools.len() == REVIEWER_TOOLS.len()
+            && REVIEWER_TOOLS.iter().all(|tool| self.tools.contains(tool))
     }
 }
 

@@ -67,7 +67,7 @@ impl Jobs {
         if !self.available() || !operation.eligible(client) || self.scopes.is_none(){
             return Err("Scoped job requires explicit Standard profile grant and resource manager".into());
         }
-        let profile=self.profiles.named(&operation.profile.name).filter(|p|operation.matches_profile(&operation.profile.name,p))
+        let profile=self.profiles.scoped_profile(&operation.profile.name,operation.read_only).filter(|p|operation.matches_profile(&operation.profile.name,p))
             .ok_or("Scoped job profile changed")?;
         let root=JobRoot::open(&client.root).map_err(|_|"Scoped job root unavailable")?;
         let policy=JobPolicy{

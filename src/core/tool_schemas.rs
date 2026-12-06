@@ -147,7 +147,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::ProjectSkillsList => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"List project skills discovered under .agents/skills, .claude/skills, or .veyl/skills in the granted workspace",
+  "description":"List project skills under .agents/skills, .claude/skills, or .veyl/skills in the granted workspace; report searched scopes",
   "inputSchema":{"additionalProperties":false,"type":"object"},
   "name":"list_skills"
 }"#
@@ -219,8 +219,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::JobStatus => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"Get the current receipt for an owned job",
-  "inputSchema":{"additionalProperties":false,"properties":{"job_id":{"pattern":"^[0-9a-f]{32}$","type":"string"}},"required":["job_id"],"type":"object"},
+   "description":"Get the current receipt for an owned job. Supply exactly one job_id or original request_id. If no retained receipt is found, inspect actual effects before retrying.",
+  "inputSchema":{"additionalProperties":false,"properties":{"job_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"request_id":{"description":"Original client-assigned deduplication key","pattern":"^[A-Za-z0-9_-]{1,64}$","type":"string"}},"required":[],"type":"object"},
   "name":"job_status"
 }"#
         }
@@ -259,7 +259,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::SkillsList => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"List authorized, enabled instruction packages",
+  "description":"List authorized, enabled packages in the configured operator catalog, with discovery scope and exclusion counts",
   "inputSchema":{"additionalProperties":false,"type":"object"},
   "name":"skills_list"
 }"#
@@ -749,7 +749,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::GoalUpdate => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":false},
-  "description":"Replace supplied progress fields using the current goal revision. Verify ownership before linking any durable jobs.",
+  "description":"Replace supplied progress fields using the current goal revision. Completing or removing the previous active item clears it unless an explicit incomplete active_task is supplied. Verify ownership before linking any durable jobs.",
   "inputSchema":{"additionalProperties":false,"properties":{"acceptance_criteria":{"items":{"additionalProperties":false,"properties":{"description":{"type":"string"},"evidence":{"type":"string"}},"required":["description"],"type":"object"},"maxItems":32,"minItems":1,"type":"array"},"active_task":{"type":"string"},"blockers":{"items":{"type":"string"},"type":"array"},"decisions":{"items":{"type":"string"},"type":"array"},"evidence":{"items":{"type":"string"},"type":"array"},"findings":{"items":{"type":"string"},"type":"array"},"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"jobs":{"items":{"type":"string"},"type":"array"},"progress":{"type":"string"},"revision":{"minimum":1,"type":"integer"},"roadmap":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"},"state":{"enum":["running","blocked","failed"]}},"required":["goal_id","revision"],"type":"object"},
   "name":"goal_update"
 }"#

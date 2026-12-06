@@ -659,6 +659,12 @@ fn apply_update(
     }
     if let Some(task) = update.active_task {
         goal.active_task = (!task.is_empty()).then_some(task);
+    } else if goal.active_task.as_ref().is_some_and(|id| {
+        find_task(&goal.roadmap, id).is_none_or(|task| task.completed)
+    }) {
+        // Omitted means keep a still-valid active item; completion/removal
+        // clears the old pointer. Explicit invalid selections still fail validation.
+        goal.active_task = None;
     }
     if let Some(progress) = update.progress {
         goal.progress = progress;

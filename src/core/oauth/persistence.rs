@@ -26,6 +26,14 @@ pub(crate) struct Family {
 }
 
 impl Family {
+    pub(crate) fn active_code(&self, local_client: &str, now_ms: u64) -> Option<Digest32> {
+        (self.local_client == local_client
+            && self.access_until_ms > now_ms
+            && self.is_unexpired(now_ms))
+            .then(|| decode(&self.code).ok())
+            .flatten()
+    }
+
     pub(crate) fn matches_active(
         &self,
         oauth_client: &str,
@@ -34,10 +42,7 @@ impl Family {
         now_ms: u64,
     ) -> bool {
         self.client == oauth_client
-            && self.local_client == local_client
-            && self.access_until_ms > now_ms
-            && self.family_until_ms.is_none_or(|until| until > now_ms)
-            && decode(&self.code).is_ok_and(|code| same(&code, expected_code))
+            && self.active_code(local_client, now_ms).is_some_and(|code| same(&code, expected_code))
     }
 
     pub(crate) fn matches_mode(&self, required_yolo: bool) -> bool {

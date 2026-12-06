@@ -501,7 +501,7 @@ fn scan_project_skills(
             let Ok(skill_dir) = open_beneath_dir(&base_fd, Path::new(&dir_name)) else {
                 continue;
             };
-            let Ok((bytes, _)) =
+            let Ok((bytes, false)) =
                 read_regular_beneath(&skill_dir, Path::new("SKILL.md"), MAX_SKILL_BYTES)
             else {
                 continue;
@@ -623,7 +623,22 @@ fn list_skills(
             })
         })
         .collect();
-    Ok(json!({ "skills": skills, "count": skills.len() }))
+    let directories: Vec<_> = PROJECT_SKILL_DIRS.iter().map(|relative| {
+        let path = root.path().join(relative);
+        let status = if reserved(&path) {
+            "excluded_by_policy"
+        } else if open_beneath_dir(root.directory(), Path::new(relative)).is_ok() {
+            "searched"
+        } else {
+            "absent_or_unavailable"
+        };
+        json!({"relative_path":relative,"status":status,
+            "accepted_count":skills.iter().filter(|skill| skill["source_dir"] == *relative).count()})
+    }).collect();
+    Ok(json!({ "skills": skills, "count": skills.len(), "discovery":{
+        "scope":"project","workspace":root.path(),"directories":directories,
+        "note":"Only immediate skill directories with valid bounded SKILL.md, matching names and no symlink traversal are accepted. Home collections and the operator catalog are separate scopes."
+    }}))
 }
 
 fn load_skill(
