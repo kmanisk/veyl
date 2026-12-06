@@ -579,6 +579,8 @@ impl State {
             .as_ref()
             .is_some_and(|d| d.clock(Instant::now()).is_err())
         {
+            audit("clock_discontinuity");
+            eprintln!("Veyl OAuth: host clock changed unexpectedly; synchronize the clock and restart Veyl. Existing security checks remain enforced.");
             self.fail_storage();
             return false;
         }

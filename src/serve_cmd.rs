@@ -195,6 +195,13 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         return Err("Legacy ~/.veyl-login session is active; stop it before starting veyl serve".into());
     }
 
+    // Public OAuth uses wall-time and monotonic anchors. Delay state recovery
+    // and tunnel publication until a configured host timesyncd has synced.
+    let systemd_unit = std::env::var_os("INVOCATION_ID").is_some();
+    if systemd_unit && !force_local {
+        crate::boot_clock::wait_for_host_clock()?;
+    }
+
     let recovery_path = config_override.clone().unwrap_or_else(|| unified::config_path(&home));
     if recovery_path.exists() {
         let _runtime = unified::acquire_serve_lock(&home)?;
@@ -276,7 +283,6 @@ pub(crate) fn serve(args: &[OsString]) -> Result<(), String> {
         crate::tailnet::oauth_provider::validate_shared_port(listen.port())?;
     }
 
-    let systemd_unit = std::env::var_os("INVOCATION_ID").is_some();
     crate::http::run_unified(UnifiedRuntimeOptions {
         listen: SocketAddr::V4(listen),
         path: cfg_path,

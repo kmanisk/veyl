@@ -1,5 +1,9 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Linux boot clock readiness — locally deployed
+
+The Linux service now waits for an enabled or active systemd-timesyncd provider before public OAuth initialization. The existing two-second clock-discontinuity and persistent rollback checks remain unchanged. No new dependencies or permanent monitoring. Guarded release Clippy, 221 Rust tests (five new clock tests), three OAuth/permission regressions, and the optimized build passed. The exact binary was deployed locally; existing authorization and native sudo were verified after restart. SHA-256: `e1a75bb648ab50fd94182ec5b25f4a919442fc767f3bb883806e3ed8b785ba91`. Physical dual-boot acceptance and formal performance equivalence remain outstanding. See [CLOCK_STARTUP.md](CLOCK_STARTUP.md). The package version remains 1.1.0; the separate GitHub publication tag is `v1.1.0-clockfix.1`, not an automatic stable-version update.
+
 ## Unified YOLO native sudo — verified and deployed (v1.1.0)
 
 The operator requested native sudo without per-job Veyl approval when explicitly enabled with `VEYL_YOLO_NATIVE_SUDO=1`. See [candidate contract](UNIFIED_YOLO_NATIVE_SUDO.md). Released ELF SHA-256 `3e6b16c265c04cf9ee911668802363eee4064c11d7b5e80adcf6fe9874928a0c` and hooks ELF `fcca0d97ed4755b71eda42feeb4b7cd4e7486ba23ce8693ccdf589508c88db4c` passed Clippy (`-D warnings`), guarded Rust tests (`216/216` release, `216/216` hooks), locked V7 (`8/8`) and M8 (`29/29`), 18 functional/regression suites (`110` cases), balanced CPU-6 AB/BA performance parity vs prior `v1.1.0` (`8229ca21...`), and live MCP sudo UID `0` verification (`VERIFY_RESULT=VALID`) after local transactional deployment with `VEYL_YOLO_NATIVE_SUDO=1` enabled via `veyl.service.d/native-sudo.conf`. Retain BridgeDev and retained `8229ca21...`/`bd4a6b95...` rollback bundles.

@@ -977,6 +977,17 @@ mod tests {
     }
 
     #[test]
+    fn dual_boot_clock_steps_never_reanchor_live_credentials() {
+        const OFFSET_MS: u64 = 19_800_000;
+        let projected = 1_800_000_000_000;
+        let saved = projected - OFFSET_MS - 1;
+        assert!(checked_clock(projected, saved, projected - OFFSET_MS).is_err());
+        assert!(checked_clock(projected, saved, projected + OFFSET_MS).is_err());
+        assert!(checked_clock(projected, projected + 1, projected).is_err());
+        assert_eq!(checked_clock(projected, saved, projected), Ok(projected));
+    }
+
+    #[test]
     fn verify_active_family_enforces_sealed_state_expiry_and_revocation() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use std::os::unix::fs::PermissionsExt;

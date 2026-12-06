@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod audit_cli;
 #[cfg(target_os = "linux")]
+mod boot_clock;
+#[cfg(target_os = "linux")]
 mod cloudflare;
 mod connector;
 #[cfg(target_os = "linux")]
