@@ -54,6 +54,8 @@ use resources::Scopes;
 use store::Store;
 
 const SHORT_TIMEOUT: u64 = 2;
+// Named short commands also reserve two seconds for receipt publication.
+pub(crate) const SHORT_RESPONSE_WAIT_MAX: u64 = SHORT_TIMEOUT + 2;
 pub(crate) const OAUTH_WAIT_MAX: u64 = 2;
 /// Maximum synchronous wait for a static dynamic-command response.
 pub(crate) const STATIC_COMMAND_WAIT_MAX: u64 = 20;

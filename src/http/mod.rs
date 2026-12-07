@@ -2051,18 +2051,24 @@ async fn serve_admitted(
         }) {
             extend.fetch_max(35, std::sync::atomic::Ordering::Relaxed);
         }
-        // Static commands may wait up to STATIC_COMMAND_WAIT_MAX for their
-        // durable receipt. Reserve that existing bounded wait after authentication
-        // and session binding, rather than discard a valid response at five seconds.
-        // OAuth retains its shorter command wait and existing response policy.
-        if method == Some("tools/call") && oauth_identity.is_none()
+        // Only authenticated, session-bound calls to granted command tools
+        // receive a bounded receipt-response budget. The ordinary body,
+        // authentication and non-command deadlines remain unchanged.
+        if method == Some("tools/call")
             && let Some(tool) = payload["params"]["name"].as_str().and_then(Tool::parse)
             && client.tools.contains(&tool)
         {
-            let extra = match tool {
-                Tool::ExecCommand | Tool::TaskRun => crate::jobs::STATIC_COMMAND_WAIT_MAX,
-                Tool::JobWait => crate::jobs::job_wait_seconds(payload["params"]["arguments"].get("timeout_seconds")),
-                _ => 0,
+            let args = &payload["params"]["arguments"];
+            let extra = if oauth_identity.is_none() {
+                match tool {
+                    Tool::ExecCommand | Tool::TaskRun => crate::jobs::STATIC_COMMAND_WAIT_MAX,
+                    Tool::JobWait => crate::jobs::job_wait_seconds(args.get("timeout_seconds")),
+                    _ => 0,
+                }
+            } else if payload["jsonrpc"] == "2.0" && payload.get("id").is_some() {
+                oauth_command_response_extra(client, tool, args)
+            } else {
+                0
             };
             extend.fetch_max(extra, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2219,6 +2225,48 @@ async fn serve_admitted(
         #[cfg(target_os = "linux")]
         &session_id,
     )
+}
+
+// Extra response time is not a command/runtime grant. Allow three seconds
+// for contended durable admission/dispatch/publication in addition to the
+// existing bounded synchronous wait. Never perform blocking audit checks
+// on the async executor; worker re-admission and permit_tool remain the
+// authority for execution. The extra is measured against the original
+// absolute request deadline, so repeated work cannot renew it.
+#[cfg(target_os = "linux")]
+fn oauth_command_response_extra(client: &Client, tool: Tool, args: &Value) -> u64 {
+    const DISPATCH_SLACK: u64 = 3;
+    if !args.is_object() || !client.actions.contains(&tool.action()) {
+        return 0;
+    }
+    let wait = match tool {
+        Tool::ExecCommand => crate::jobs::OAUTH_WAIT_MAX,
+        Tool::TaskRun => match args.get("wait_seconds") {
+            None => crate::jobs::OAUTH_WAIT_MAX,
+            Some(value) => match value.as_u64().filter(|v| *v <= crate::jobs::OAUTH_WAIT_MAX) {
+                Some(wait) => wait,
+                None => return 0,
+            },
+        },
+        Tool::RunCommand if client.mode == ExecutionMode::Yolo
+            && args.get("profile").is_none()
+            && (args.get("argv").is_some() || args.get("command").is_some()) => {
+                if !client.tools.contains(&Tool::ExecCommand)
+                    || !client.actions.contains(&Tool::ExecCommand.action())
+                {
+                    return 0;
+                }
+                crate::jobs::OAUTH_WAIT_MAX
+            }
+        Tool::RunCommand => crate::jobs::SHORT_RESPONSE_WAIT_MAX,
+        Tool::StartJob | Tool::JobStart => 0,
+        Tool::JobWait => match args.get("timeout_seconds").and_then(Value::as_u64) {
+            Some(wait) if wait <= crate::jobs::OAUTH_WAIT_MAX => wait,
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+    DISPATCH_SLACK + wait
 }
 
 #[allow(clippy::too_many_arguments)]

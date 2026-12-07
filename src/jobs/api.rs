@@ -347,7 +347,7 @@ impl Jobs {
     }
 
     fn wait_short(&self, owner: &str, id: &str) -> io::Result<Value> {
-        let receipt = self.wait_for_end(owner, id, Duration::from_secs(SHORT_TIMEOUT + 2))?;
+        let receipt = self.wait_for_end(owner, id, Duration::from_secs(super::SHORT_RESPONSE_WAIT_MAX))?;
         if receipt.state.active() {
             return Err(io::Error::from(ErrorKind::TimedOut));
         }

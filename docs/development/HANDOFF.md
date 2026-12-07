@@ -1,5 +1,62 @@
 # Gateway Milestone 1 — Working Handoff
 
+## OAuth dispatch deadline — exact release focused PASS
+
+BridgeDev tested release SHA256
+e72b7c084477eeed25de83e9fb0028ca608dfa4eaf472f91adf542d74e4054e8
+against the 373-entry seal. Release Rust 233/233, warning-denied Clippy
+passed. Seven real contention/control tests passed (mxdms91b-p4qo56,
+exit 0): native run_command 200/6.537s, exec_command 200/6.549s,
+task_run 200/6.553s, job_wait 200/7.355s, Standard named run_command
+200/5.540s. Original five-second noncommand timeout preserved; ten-second
+native response cap enforced before 10.35s lock release; receipt recovery
+and single execution verified; OAuth wait cap unchanged. Separate
+BridgeDev repeat (mxdmxnnk-jegkir, exit 0) passed nine integration cases:
+goal recovery, AGY adversarial recovery, OAuth jobs, OAuth commands, and
+diagnostic backpressure. Hooks Clippy passed; final hooks matrix and
+34-suite BridgeDev qualification process mxdmwf8r-2q3qvz still pending.
+Evidence: ../evidence/BRIDGEDEV_FOCUSED_PASS.json.
+No claim of overall production readiness until remaining tests and
+independent review of changed artifacts are complete. Production remains
+v1.3.1 PID 310222, unchanged. No version bump, restart or Git/publishing.
+
+
+## OAuth dispatch response deadline — isolated candidate
+
+Baseline is the accepted 372-entry OAuth goal recovery candidate (AGY and
+BridgeDev PASS), copied without modifying its source or artifacts. BridgeDev
+process mxdmmg35-op9kjn reproduced native run_command HTTP 408 under a real
+5.35s fixture audit-lock contention window, after authenticated admission and
+before worker dispatch. The original command completed once with its durable
+receipt; no replay. Non-command five-second deadline and two-second OAuth
+wait limits passed.
+
+Combined candidate changes only src/http/mod.rs, src/jobs/mod.rs,
+src/jobs/api.rs and new tests/oauth_dispatch_deadline.py. After successful
+admission and session binding, the existing granted command response budget
+is extended by three seconds of dispatch slack plus its existing bounded
+synchronous wait. Native exec/run and task wait=2: ten seconds total;
+named run_command: twelve seconds (existing short-response wait=4);
+job_start: eight seconds; explicit job_wait=0..2: eight to ten seconds.
+These are added caps for the affected legacy command route, not changes to
+existing upstream/CoS response policies, command runtime, credential
+lifetime, permissions, worker capacity, or audit requirements. Unauthenticated,
+unbound, incomplete-body and ordinary request deadlines remain unchanged.
+The worker re-admits and rechecks grants. Timeout does not prove nonexecution.
+
+Source seal: 373 entries, SHA256
+859a6b2b341dd20b7db5dc19932e85d2735ffc2031cdcb7444c7ce2c0c3ac0fc.
+Compile check and release Clippy passed. Serial guarded release/hooks build
+job f934e40b759903a61bfa088efe9c01ed; BridgeDev focused process
+mxdms91b-p4qo56 waits for exact sealed release and runs contention controls.
+Baseline evidence ../evidence/BASELINE_REPRODUCTION.json. Qualification
+remains pending until positive, bounded/negative and locked regressions pass.
+Original historical tool-schema mismatch is preexisting; legacy 0.8.1
+fixture dependency remains unresolved. Original external reauthorization
+trigger is not established. Production v1.3.1 unchanged; no version bump,
+permissions change, restart, Git or publishing.
+
+
 ## OAuth continuity — exact v1.3.1 verification
 
 Sanitized durable OAuth receipts show successful refresh at 22:50:37,
