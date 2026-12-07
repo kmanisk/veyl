@@ -1,5 +1,20 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Veyl v1.3.3 managed Tailnet boot recovery (2026-12-08)
+
+The regression uses a Tailscale-format profile registry and exercises
+gateway and daemon termination, a stale socket, delayed LocalAPI
+readiness, retained OAuth access and refresh replay rejection. It also
+checks foreign routes, malformed or ambiguous profiles, the managed
+identity lease and systemd error priority. See [Tailscale recovery](../TAILSCALE.md#recovery-after-an-unclean-shutdown-of-a-managed-node).
+
+Preserve the private incident backup and historical v1.3.2 rollback
+copies. A local rollback uses the retained executable copies for the
+user, Cargo and privileged helper paths and leaves the policy and managed
+identity in place. A rollback to v1.3.2 also restores its unclean-shutdown
+limitation. Avoid rebooting just to verify the release. Use the disposable
+recovery matrix and read the deployed service journal.
+
 ## Veyl v1.3.2 — deployed, published and verified (2026-12-08)
 
 Current Linux milestone: complete; maintenance only. Production runs v1.3.2

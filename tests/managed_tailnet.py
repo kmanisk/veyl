@@ -19,8 +19,18 @@ import dedicated_issuer_migration as existing
 
 MANAGED_HOST = "managed.fixture.ts.net"
 SYSTEM_HOST = existing.u.funnel.HOST
-PROFILE = "0123456789abcdef"
+PROFILE = "5da0"
+PROFILE_KEY = f"profile-{PROFILE}"
 SERVE_KEY = f"_serve/{PROFILE}"
+
+# Match the distribution Tailscale file-store encoding and profile registry.
+PROFILE_STATE = {
+    "_current-profile": base64.b64encode(PROFILE_KEY.encode()).decode(),
+    "_profiles": base64.b64encode(json.dumps({
+        PROFILE: {"ID": PROFILE, "Key": PROFILE_KEY}
+    }).encode()).decode(),
+    PROFILE_KEY: "e30=",
+}
 PERSISTED_SERVE = "Managed identity contains persisted Serve routes; retire them before adoption"
 
 
@@ -49,6 +59,7 @@ import oauth_funnel as funnel
 funnel.HOST = {host!r}
 state_file = state / "tailscaled.state"
 persist = {persist!r}
+delayed = {delayed!r}
 serve_key = {serve_key!r}
 
 def save_serve(routes):
@@ -60,6 +71,14 @@ def save_serve(routes):
     staging.replace(state_file)
 
 class PersistentHandler(funnel.Handler):
+    def do_GET(self):
+        if delayed and self.path == funnel.STATUS:
+            marker = state / "fixture.delayed-readiness"
+            if not marker.exists():
+                marker.touch()
+                return self.send_json(200, {{"BackendState": "Starting"}})
+        super().do_GET()
+
     def send_json(self, status, value, etag=None):
         if self.command == "POST" and status == 200:
             save_serve(self.server.state)
@@ -102,7 +121,7 @@ class Managed(existing.DedicatedMigration):
     def safe_preview(self, content=None):
         self.preview.mkdir(mode=0o700)
         state = self.preview / "tailscaled.state"
-        state.write_text(json.dumps(content or {"_current-profile": PROFILE, SERVE_KEY: "e30="}))
+        state.write_text(json.dumps(content or {**PROFILE_STATE, SERVE_KEY: "e30="}))
         state.chmod(0o600)
         return state
 
@@ -113,7 +132,7 @@ class Managed(existing.DedicatedMigration):
         self.run_cli("tailnet", "adopt-preview", ok=False)
         self.assertIn("persisted Serve", self.run_cli("tailnet", "adopt-preview", "--yes", ok=False).stderr)
         self.assertFalse(self.managed.exists())
-        state.write_text(json.dumps({"_current-profile": PROFILE, SERVE_KEY: "e30="}))
+        state.write_text(json.dumps({**PROFILE_STATE, SERVE_KEY: "e30="}))
 
         live_sock = Path(self.env["XDG_RUNTIME_DIR"]) / "veyl-tailnet-preview.sock"
         with socket.socket(socket.AF_UNIX) as server:
@@ -132,7 +151,7 @@ class Managed(existing.DedicatedMigration):
         self.assertEqual(adopted.read_bytes(), data)
 
     def test_adopt_preview_rejects_foreground_state(self):
-        state = self.safe_preview({"_current-profile": PROFILE, SERVE_KEY: encoded_state(foreground_config())})
+        state = self.safe_preview({**PROFILE_STATE, SERVE_KEY: encoded_state(foreground_config())})
         before = state.read_bytes()
         self.assertIn(PERSISTED_SERVE, self.run_cli("tailnet", "adopt-preview", "--yes", ok=False).stderr)
         self.assertEqual(state.read_bytes(), before)
@@ -170,7 +189,7 @@ class Managed(existing.DedicatedMigration):
         }
         for name, entries in cases.items():
             with self.subTest(name=name):
-                state.write_text(json.dumps({"_current-profile": PROFILE, **entries}, indent=2))
+                state.write_text(json.dumps({**PROFILE_STATE, **entries}, indent=2))
                 state.chmod(0o600)
                 before = state.read_bytes()
                 inode = state.stat().st_ino
@@ -180,12 +199,21 @@ class Managed(existing.DedicatedMigration):
                 self.assertEqual(state.stat().st_ino, inode)
                 self.assertFalse((self.managed / "daemon.sock").exists())
 
+        # A foreground-shaped route alone is insufficient evidence of ownership.
+        policy = json.loads(self.config.read_text())
+        del policy["tailscale_serve"]
+        self.config.write_text(json.dumps(policy))
+        state.write_text(json.dumps({**PROFILE_STATE, SERVE_KEY: encoded_state(foreground_config())}))
+        before = state.read_bytes()
+        self.assertIn(PERSISTED_SERVE, self.run_cli("up", "--managed-tailnet", ok=False).stderr)
+        self.assertEqual(state.read_bytes(), before)
+
     def test_login_and_child_keep_foreground_state_strict(self):
         self.fake_daemon()
         self.set_managed_policy()
         self.managed.mkdir(mode=0o700)
         state = self.managed / "tailscaled.state"
-        state.write_text(json.dumps({"_current-profile": PROFILE, SERVE_KEY: encoded_state(foreground_config())}))
+        state.write_text(json.dumps({**PROFILE_STATE, SERVE_KEY: encoded_state(foreground_config())}))
         state.chmod(0o600)
         before = state.read_bytes()
         with DirectoryLock(self.managed) as lease:
@@ -261,6 +289,39 @@ class Managed(existing.DedicatedMigration):
         self.assertNotEqual(stale.returncode, 0)
         self.assertIn("Stale managed executable attestation", stale.stderr)
 
+    def test_startup_error_has_error_priority_in_real_journal(self):
+        self.set_managed_policy()
+        self.managed.mkdir(mode=0o700)
+        state = self.managed / "tailscaled.state"
+        original = json.dumps({
+            **PROFILE_STATE, SERVE_KEY: encoded_state(foreground_config("other.fixture.ts.net")),
+        }).encode()
+        state.write_bytes(original)
+        state.chmod(0o600)
+        identifier = f"veyl-startup-test-{os.getpid()}"
+        proc = subprocess.run(
+            ["systemd-run", "--user", "--wait", "--quiet", "--collect",
+             "-p", f"SyslogIdentifier={identifier}", "-p", "SyslogLevel=info",
+             "-p", "SyslogLevelPrefix=yes",
+             "-p", "StandardOutput=journal", "-p", "StandardError=journal",
+             "--setenv=HOME=" + str(self.home),
+             "--setenv=XDG_RUNTIME_DIR=" + str(self.tmp / "run"),
+             str(self.BIN), "serve", "--listen", "127.0.0.1:0"],
+            capture_output=True, text=True, timeout=25,
+        )
+        self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+        subprocess.run(
+            ["journalctl", "--user", "--sync"], check=True, capture_output=True, timeout=15,
+        )
+        entries = subprocess.check_output(
+            ["journalctl", "--user", "--quiet", "--no-pager", "--since", "-1 min",
+             "--priority=err", "--identifier", identifier, "--output=cat"],
+            text=True, timeout=15,
+        )
+        self.assertIn(f"veyl: {PERSISTED_SERVE}", entries)
+        self.assertEqual(state.read_bytes(), original)
+        self.assertFalse((self.managed / "daemon.sock").exists())
+
     def test_managed_policy_blocks_updater_downgrade(self):
         old_binary = Path(self.env["VEYL_MANAGED_OLD_BIN"]).resolve()
         old_bundle = self.tmp / "old-bundle"
@@ -287,15 +348,38 @@ class Managed(existing.DedicatedMigration):
         self.BIN = installed
         self.env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(self.tmp / "no-user-bus.sock")
         rejected = self.run_cli("update", "--from-dir", str(old_bundle), ok=False, timeout=20)
+        self.assertIn("Staged binary identity, version mismatch or downgrade refused", rejected.stderr)
+        self.assertEqual(installed.read_bytes(), expected)
+        self.assertEqual(self.config.read_bytes(), policy_bytes)
+
+        # Exercise the separate state-compatibility check with a bundle that
+        # has the same version but cannot read the managed state format.
+        version = self.run_cli("--version").stdout.split()[1]
+        stub = old_bundle / "veyl"
+        source = self.tmp / "version_only.c"
+        source.write_text(
+            "#include <stdio.h>\n"
+            "#include <string.h>\n"
+            "int main(int argc, char **argv) {\n"
+            '    if (argc != 2 || strcmp(argv[1], "--version")) return 2;\n'
+            "    const char *name = strrchr(argv[0], '/');\n"
+            f'    printf("%s %s\\n", name ? name + 1 : argv[0], {json.dumps(version)});\n'
+            "    return 0;\n"
+            "}\n"
+        )
+        subprocess.run(["/usr/bin/cc", "-O2", str(source), "-o", str(stub)], check=True, timeout=15)
+        digest = hashlib.sha256(stub.read_bytes()).hexdigest()
+        (old_bundle / "SHA256SUMS").write_text(f"{digest}  veyl\n")
+        rejected = self.run_cli("update", "--from-dir", str(old_bundle), ok=False, timeout=20)
         self.assertIn("Staged executable cannot read the current persistent state", rejected.stderr)
         self.assertEqual(installed.read_bytes(), expected)
         self.assertEqual(self.config.read_bytes(), policy_bytes)
 
-    def fake_daemon(self, host=MANAGED_HOST, persist=False):
+    def fake_daemon(self, host=MANAGED_HOST, persist=False, delayed=False):
         backend = self.tmp / "fixture.py"
         backend.write_text(FIXTURE.format(tests=str(Path(__file__).resolve().parent),
                                           binary=str(self.BIN), host=host,
-                                          persist=persist, serve_key=SERVE_KEY))
+                                          persist=persist, delayed=delayed, serve_key=SERVE_KEY))
         script = self.tmp / "tailscaled-fixture"
         # Python starts with /dev/null on stdin. Keep the inherited identity lease on fd 3.
         script.write_text(f'#!/usr/bin/sh\nexec 3<&0\nexec /usr/bin/python3 -B {shlex.quote(str(backend))} "$@" </dev/null\n')
@@ -331,7 +415,7 @@ class Managed(existing.DedicatedMigration):
     def test_sigkill_recovers_persisted_foreground(self):
         self.run_cli("mode", "yolo", "--yes")
         self.fake_daemon(persist=True)
-        keys = {"_current-profile": PROFILE, "profile-value": "AAEC/w==",
+        keys = {**PROFILE_STATE, "profile-value": "AAEC/w==",
                 "_serve/unused": encoded_state(None), SERVE_KEY: "e30="}
         self.safe_preview(keys)
         self.run_cli("tailnet", "adopt-preview", "--yes")
@@ -363,6 +447,26 @@ class Managed(existing.DedicatedMigration):
         self.assertEqual(next(iter(fresh.values()))["Web"][f"{MANAGED_HOST}:443"],
                          {"Handlers": {"/": {"Proxy": f"http://{mcp}"}}})
         rotated, original_refresh = self.refresh_access(mcp, MANAGED_HOST, client, tokens)
+        sid = self.connect(mcp, MANAGED_HOST, rotated)
+        self.assertEqual(self.tool(mcp, MANAGED_HOST, rotated, sid, "read_file", {"path": "hello.txt"}),
+                         "workspace-hello")
+        # A daemon-only crash leaves the route in the file store and the
+        # bound socket behind. Restart against that same persisted identity.
+        child = self.pid()
+        os.kill(child, signal.SIGKILL)
+        self.assertNotEqual(p.wait(timeout=8), 0)
+        self.wait_for_exit(child)
+        self.wait_for_lease_release()
+        sock = self.managed / "daemon.sock"
+        if not sock.exists():
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(sock))
+        self.assertTrue(sock.is_socket())
+        self.fake_daemon(persist=True, delayed=True)
+        p, mcp, _, lines = self.start_bg("serve", "--listen", "127.0.0.1:0")
+        self.assertIn("Retired stale Veyl foreground Funnel state", lines)
+        self.assertTrue((self.managed / "fixture.delayed-readiness").exists())
+        self.assertEqual(json.loads((self.managed / "fixture.start.state").read_bytes()), keys)
         sid = self.connect(mcp, MANAGED_HOST, rotated)
         self.assertEqual(self.tool(mcp, MANAGED_HOST, rotated, sid, "read_file", {"path": "hello.txt"}),
                          "workspace-hello")
@@ -560,6 +664,7 @@ if __name__ == "__main__":
                              "test_adopt_preview_rejects_foreground_state",
                              "test_recovery_rejects_foreign_routes_without_replacing_state",
                              "test_login_and_child_keep_foreground_state_strict",
-                             "test_real_daemon_starts_and_cleans_up_before_authentication"]
+                             "test_real_daemon_starts_and_cleans_up_before_authentication",
+                             "test_startup_error_has_error_priority_in_real_journal"]
     suite = unittest.TestSuite(Managed(name) for name in names)
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

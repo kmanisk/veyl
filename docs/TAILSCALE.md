@@ -98,6 +98,29 @@ or `veyl.service` process:
   downloaded automatically.
 - Local-only mode (`--local`) binds loopback with no public ingress.
 
+### Recovery after an unclean shutdown of a managed node
+
+On startup, Veyl can retire a stale foreground Funnel lease from its
+dedicated managed Tailscale identity. It holds the identity lock and
+checks for a live daemon or socket before reading or changing the state.
+In Tailscale's file store the active profile points to a preference key
+such as `profile-5da0`. The Serve key uses the profile ID, for example
+`_serve/5da0`. Veyl validates the active preference and profile registry
+before accepting the scoped Serve key.
+
+Recovery also requires the saved managed hostname and the expected
+foreground loopback-only route shape. Foreign or persistent routes and
+ambiguous profile data refuse recovery. The rewrite preserves the other
+state bytes. Existing OAuth clients keep their issuer and authorization.
+The separate host Tailscale daemon and Funnel use their own state.
+
+When systemd manages Veyl, use
+`journalctl --user -u veyl.service -p err -b` to inspect fatal startup
+errors. If Veyl reports an ownership or state error, keep the managed
+identity and policy intact while inspecting the error and any running
+daemon. Avoid resetting Serve or reauthorizing OAuth clients to clear a
+startup error.
+
 ### Connecting through a configured HTTPS endpoint
 
 Use the MCP URL printed by `veyl up`. The page ChatGPT opens displays a code

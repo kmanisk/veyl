@@ -1,5 +1,20 @@
 # Gate 3d status
 
+## Veyl v1.3.3 managed Tailnet boot recovery (2026-12-08)
+
+Tailscale 1.106.4 stores a Base64 active preference key such as
+`profile-5da0` and a separate `_serve/5da0` route. The v1.3.2 recovery path
+compared the stored preference value directly with the route suffix and
+refused startup after an unclean shutdown left that route behind.
+
+The v1.3.3 candidate validates the active profile registry and the saved
+managed hostname before retiring a stale foreground route. It preserves
+the identity lock, ownership checks, private file modes and atomic
+rewrite. systemd receives fatal startup errors at error priority when it
+owns the stderr stream. Production incident and qualification receipts
+are under
+`~/.local/share/veyl-development/candidates/managed-tailnet-boot-recovery-20261208/evidence/`.
+
 ## Veyl v1.3.2 — deployed, published and verified (2026-12-08)
 
 Current Linux milestone: complete; maintenance only. Production runs v1.3.2

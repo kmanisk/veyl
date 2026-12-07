@@ -416,6 +416,38 @@ fn replace_state(dir: &OwnedFd, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
+// Tailscale's file store base64-encodes each StateKey value. The active
+// profile value decodes to its preference key (profile-ID), while the Serve
+// configuration uses _serve/ID. Require the registry to corroborate both.
+fn active_serve_profile(keys: &Map<String, Value>) -> Option<String> {
+    let current = STANDARD
+        .decode(keys.get("_current-profile")?.as_str()?)
+        .ok()?;
+    let current = std::str::from_utf8(&current).ok()?;
+    let id = current.strip_prefix("profile-")?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let prefs = STANDARD.decode(keys.get(current)?.as_str()?).ok()?;
+    if !parse_unique_json(&prefs).ok()?.is_object() {
+        return None;
+    }
+    let registry = STANDARD.decode(keys.get("_profiles")?.as_str()?).ok()?;
+    let registry = parse_unique_json(&registry).ok()?;
+    let profiles = registry.as_object()?;
+    let profile = profiles.get(id)?;
+    if profile["ID"].as_str() != Some(id) || profile["Key"].as_str() != Some(current) {
+        return None;
+    }
+    if profiles.iter().any(|(other, profile)| {
+        other != id
+            && (profile["ID"].as_str() == Some(id) || profile["Key"].as_str() == Some(current))
+    }) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
 // Call only with the exclusive identity lease and after checking for a daemon.
 fn recover_state(dir: &OwnedFd, home: &Path) -> Result<(), String> {
     let Some(bytes) = read_state(dir, false)? else {
@@ -432,12 +464,13 @@ fn recover_state(dir: &OwnedFd, home: &Path) -> Result<(), String> {
         .tailnet
         .as_ref()
         .filter(|t| t.managed_node)
-        .map(|t| t.hostname.as_str());
-    let profile = keys.get("_current-profile").and_then(Value::as_str);
+        .map(|t| t.hostname.as_str())
+        .ok_or(PERSISTED_SERVE)?;
+    let profile = active_serve_profile(&keys);
     let mut stale = HashSet::new();
     for (key, decoded) in routes {
-        if (key != "_serve" && key.strip_prefix("_serve/") != profile)
-            || !decoded.is_some_and(|doc| foreground_funnel(&doc, hostname))
+        if (key != "_serve" && key.strip_prefix("_serve/") != profile.as_deref())
+            || !decoded.is_some_and(|doc| foreground_funnel(&doc, Some(hostname)))
         {
             return Err(PERSISTED_SERVE.into());
         }
@@ -881,10 +914,13 @@ mod tests {
             json!({"Foreground": {"one": session(443), "two": session(8443), "three": session(10000)}})
                 .to_string(),
         );
+        let current = STANDARD.encode("profile-5da0");
+        let profiles =
+            STANDARD.encode(json!({"5da0": {"ID": "5da0", "Key": "profile-5da0"}}).to_string());
         let original = format!(
-            r#"{{ "_current-profile": "profile", "_ser\u0076e": "{stale}",
+            r#"{{ "_current-profile": "{current}", "_profiles": "{profiles}", "profile-5da0": "e30=", "_ser\u0076e": "{stale}",
     "_serve/foreign": "bnVsbA==", "opaque": "\u0041,/}}",
-    "_serve/profile": "{stale}", "extra": [false, {{"x": 2.50}}] }}
+    "_serve/5da0": "{stale}", "extra": [false, {{"x": 2.50}}] }}
 "#
         );
         publish_new(&dir, OsStr::new(STATE), original.as_bytes()).unwrap();
@@ -938,6 +974,67 @@ mod tests {
     }
 
     #[test]
+    fn scoped_recovery_requires_real_current_profile_registry() {
+        let home = TestHome::new();
+        let dir = home.locked_dir();
+        let path = directory(&home.0).join(STATE);
+        let owned = STANDARD.encode(json!({"Foreground": {"one": session(443)}}).to_string());
+        let valid_profiles = json!({"5da0": {"ID": "5da0", "Key": "profile-5da0"}});
+        let valid = json!({"_current-profile": STANDARD.encode("profile-5da0"),
+            "_profiles": STANDARD.encode(valid_profiles.to_string()),
+            "profile-5da0": "e30=", "_serve/5da0": owned});
+        let mut bad = Vec::new();
+        for current in [
+            json!("5da0"),
+            json!("profile-5da0"),
+            json!("invalid!"),
+            json!(STANDARD.encode("profile-dead")),
+            json!(STANDARD.encode("profile-../5da0")),
+        ] {
+            let mut fixture = valid.clone();
+            fixture["_current-profile"] = current;
+            bad.push(fixture);
+        }
+        for profiles in [
+            json!({}),
+            json!({"5da0": {"ID": "dead", "Key": "profile-5da0"}}),
+            json!({"5da0": {"ID": "5da0", "Key": "profile-dead"}}),
+            json!({"5da0": {"ID": "5da0", "Key": "profile-5da0"},
+                "dead": {"ID": "dead", "Key": "profile-5da0"}}),
+        ] {
+            let mut fixture = valid.clone();
+            fixture["_profiles"] = json!(STANDARD.encode(profiles.to_string()));
+            bad.push(fixture);
+        }
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("profile-5da0");
+        bad.push(missing);
+        let mut malformed_prefs = valid.clone();
+        malformed_prefs["profile-5da0"] = json!("AAEC/w==");
+        bad.push(malformed_prefs);
+        let mut duplicate = valid.clone();
+        duplicate["_profiles"] = json!(STANDARD.encode(br#"{"5da0":{"ID":"5da0","Key":"profile-5da0"},"5da0":{"ID":"5da0","Key":"profile-5da0"}}"#));
+        bad.push(duplicate);
+        for fixture in bad {
+            let before = fixture.to_string();
+            stdfs::write(&path, &before).unwrap();
+            stdfs::set_permissions(&path, stdfs::Permissions::from_mode(0o600)).unwrap();
+            let inode = path.metadata().unwrap().ino();
+            assert_eq!(recover_state(&dir, &home.0).unwrap_err(), PERSISTED_SERVE);
+            assert_eq!(stdfs::read_to_string(&path).unwrap(), before);
+            assert_eq!(path.metadata().unwrap().ino(), inode);
+        }
+        stdfs::write(&path, valid.to_string()).unwrap();
+        recover_state(&dir, &home.0).unwrap();
+        let mut expected = valid;
+        expected["_serve/5da0"] = json!("e30=");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdfs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn foreign_or_ambiguous_serve_blocks_all_recovery() {
         let home = TestHome::new();
         let dir = home.locked_dir();
@@ -946,11 +1043,11 @@ mod tests {
         let duplicate = STANDARD.encode(br#"{"Foreground":{"unknown":{}},"Foreground":{}}"#);
         for (key, foreign) in [
             ("_serve/other", owned.clone()),
-            ("_serve/profile", duplicate),
-            ("_serve/profile", "invalid base64".into()),
+            ("_serve/5da0", duplicate),
+            ("_serve/5da0", "invalid base64".into()),
         ] {
             let before =
-                json!({"_current-profile": "profile", "_serve": owned, key: foreign}).to_string();
+                json!({"_current-profile": STANDARD.encode("profile-5da0"), "_profiles": STANDARD.encode(json!({"5da0":{"ID":"5da0","Key":"profile-5da0"}}).to_string()), "profile-5da0":"e30=", "_serve": owned, key: foreign}).to_string();
             stdfs::write(&path, &before).unwrap();
             stdfs::set_permissions(&path, stdfs::Permissions::from_mode(0o600)).unwrap();
             let inode = path.metadata().unwrap().ino();
