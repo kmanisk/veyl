@@ -15,9 +15,33 @@ identity in place. A rollback to v1.3.2 also restores its unclean-shutdown
 limitation. Avoid rebooting just to verify the release. Use the disposable
 recovery matrix and read the deployed service journal.
 
-## Veyl v1.3.2 — deployed, published and verified (2026-12-08)
+Veyl v1.3.3 is deployed and published from
+`7f52d31853897c8384cc361e480f3065b2e6ea77`. The running and installed
+executable SHA-256 is
+`8d8e5455ca552270da5ae9ec0d5375326744166ea10d1a51046f7a6bab69fbef`.
+The crate SHA-256 is
+`9c0e17e1b59f063125f5ffeaa5c56c720296cd1ccc98f4cb19168de2c92dd046`.
+The 475-entry source manifest SHA-256 is
+`7124ea0c59f241e225dabeff13cd6bdcc84260a571da93f7365d450d0e9f7273`.
+AGY accepted the exact release. See [status and qualification counts](STATUS.md#veyl-v133-managed-tailnet-boot-recovery-2026-12-08).
 
-Current Linux milestone: complete; maintenance only. Production runs v1.3.2
+The existing ChatGPT connection needed no repair or tool refresh. It
+refreshed its token and returned the terminal receipt for job
+`0863bf59dd64e3e49496316fd7da2d3a`. The separate host Funnel and
+BridgeDev retained their runtime identity and configuration.
+
+The transaction, verified artifact downloads, audit, rollback hashes
+and `ROLLBACK.md` are under
+`~/.local/share/veyl-development/artifacts/7f52d31853897c8384cc361e480f3065b2e6ea77/`.
+For a supervised rollback with quiescent jobs, run the retained
+`local_transaction.py --restore` with local root authorization and
+verify service readiness, the audit chain and existing authenticated MCP
+access. The previous v1.3.2 copies are in that directory's
+`local-rollback/`.
+
+## Historical v1.3.2 release verification (2026-12-08)
+
+At this checkpoint, production ran v1.3.2
 from release commit `01b090e9284388e493db59b7e21fd3825f5d3797` and the
 published tag `v1.3.2`. The running process, both user executables and root
 approval helper match release SHA-256

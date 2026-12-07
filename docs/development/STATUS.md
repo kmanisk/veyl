@@ -7,7 +7,7 @@ Tailscale 1.106.4 stores a Base64 active preference key such as
 compared the stored preference value directly with the route suffix and
 refused startup after an unclean shutdown left that route behind.
 
-The v1.3.3 candidate validates the active profile registry and the saved
+Veyl v1.3.3 validates the active profile registry and the saved
 managed hostname before retiring a stale foreground route. It preserves
 the identity lock, ownership checks, private file modes and atomic
 rewrite. systemd receives fatal startup errors at error priority when it
@@ -15,9 +15,47 @@ owns the stderr stream. Production incident and qualification receipts
 are under
 `~/.local/share/veyl-development/candidates/managed-tailnet-boot-recovery-20261208/evidence/`.
 
-## Veyl v1.3.2 — deployed, published and verified (2026-12-08)
+Production runs the Linux x86-64 executable from
+`7f52d31853897c8384cc361e480f3065b2e6ea77`. Its SHA-256
+`8d8e5455ca552270da5ae9ec0d5375326744166ea10d1a51046f7a6bab69fbef`
+matches both installed binaries, the root helper and PID 77224
+(`NRestarts=0`). The release archive SHA-256 is
+`febb9ae4674381457cf73547a31f1b2caf89af7e14054864bdfff02f4c4bd29a`.
+The crate SHA-256 is
+`9c0e17e1b59f063125f5ffeaa5c56c720296cd1ccc98f4cb19168de2c92dd046`.
+Both downloads matched the staged files. Building the unpacked crate
+reproduced the release executable byte for byte.
+[GitHub v1.3.3](https://github.com/kmanisk/veyl/releases/tag/v1.3.3) ·
+[crates.io 1.3.3](https://crates.io/crates/veyl/1.3.3)
 
-Current Linux milestone: complete; maintenance only. Production runs v1.3.2
+Warning-denied Clippy passed for release and test-hooks. Rust passed
+235 cases in each profile. Final integration passed 327 cases across 69
+suites with zero skips, including locked V7 8/8 and M8 29/29 with all
+15 M8 pins intact. Independent AGY accepted the exact artifacts and
+reran four managed recovery and fail-closed checks. The supplemental
+matrix passed 138 cases. Its one historical activity failure reproduces
+on v1.3.2 because the test expects an obsolete HTTP 408 for a nine-second
+static job wait. The current deadline contract passed 6/6.
+
+The existing ChatGPT app refreshed its OAuth family, executed a native
+YOLO canary and recovered the same receipt by request ID. TUI activity
+and health views, public OAuth metadata HTTP 200, anonymous MCP HTTP 401,
+the separate host Funnel and audit verification passed. Both OAuth
+families and all 188 pre-existing job receipts were retained. The release
+receipts and v1.3.2 rollback copies are under
+`~/.local/share/veyl-development/artifacts/7f52d31853897c8384cc361e480f3065b2e6ea77/`.
+
+Recovery was exercised with disposable systemd and a controlled
+LocalAPI fixture, plus separate real `tailscaled` readiness controls.
+A physical workstation reboot remains untested. Thirty matched
+performance pairs found zero idle CPU ticks for both releases and
+identical median private-dirty memory. Median idle PSS rose from 8174
+to 8284 KiB from additional clean executable pages. Median p95 read
+latency was 0.348 ms before and 0.345 ms after.
+
+## Historical v1.3.2 release verification (2026-12-08)
+
+At this checkpoint, production ran v1.3.2
 from release commit `01b090e9284388e493db59b7e21fd3825f5d3797` and the
 published tag `v1.3.2`. The running process, both user executables and root
 approval helper match release SHA-256
