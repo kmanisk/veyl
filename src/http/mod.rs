@@ -2258,7 +2258,13 @@ fn oauth_command_response_extra(client: &Client, tool: Tool, args: &Value) -> u6
                 }
                 crate::jobs::OAUTH_WAIT_MAX
             }
-        Tool::RunCommand => crate::jobs::SHORT_RESPONSE_WAIT_MAX,
+        Tool::RunCommand
+            if args.get("command").is_none()
+                && (args.get("profile").and_then(Value::as_str).is_some()
+                    || args.get("argv").is_some()) =>
+        {
+            crate::jobs::SHORT_RESPONSE_WAIT_MAX
+        }
         Tool::StartJob | Tool::JobStart => 0,
         Tool::JobWait => match args.get("timeout_seconds").and_then(Value::as_u64) {
             Some(wait) if wait <= crate::jobs::OAUTH_WAIT_MAX => wait,

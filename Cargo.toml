@@ -1,6 +1,6 @@
 [package]
 name = "veyl"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2024"
 default-run = "veyl"
 description = "Local-first Rust MCP gateway for Linux with OAuth, scoped tools, durable agent jobs, TimeShift, and native monitoring"

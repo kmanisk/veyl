@@ -1,5 +1,15 @@
 # Gateway Milestone 1 — Working Handoff
 
+## Veyl v1.3.2 — Final qualification & release preparation
+
+Canonical `~/Projects/veyl` `main` reconciled through `ccb4059` (Extension Manager
++ SSRF + bounded deadline diagnostics `v1.3.1`), `8f6f6f6` (`veyl goal handoff recover`),
+and `a87a7ca` (OAuth dispatch deadline `oauth-deadline-20261208`). Version bumped
+to `1.3.2` in `Cargo.toml`/`Cargo.lock`, hardened `Tool::RunCommand` short arm
+to require valid `profile` or `argv` without `command`, and updated `docs/GOALS.md`.
+Production remains `v1.3.1` (`2afbd3ea...`, PID `310222`) until final `v1.3.2`
+build requalification, upgrade rehearsal, and transactional deployment succeed.
+
 ## OAuth dispatch deadline — exact release focused PASS
 
 BridgeDev tested release SHA256

@@ -94,6 +94,26 @@ This is local operator import, not a remote MCP grant, automatic provider-sessio
 rebind, or worker broker. User-authored context is not a secret scanner.
 Review it before sharing. See development/COS_CONTINUATION_CONTRACT.md.
 
+### Cross-family OAuth goal context recovery
+
+When a client reauthorizes into a new OAuth grant family, the previous family's
+goals stay isolated in the original namespace. Operators can copy context across
+active families in the same approved workspace after inspecting both the source
+capsule and destination family:
+
+```sh
+umask 077
+veyl goal handoff SOURCE_ID > capsule.json
+veyl goal handoff --expect-target TARGET_ID
+veyl goal handoff recover --target-goal TARGET_ID --expect-target TARGET_SNAPSHOT_SHA256 --confirm-recovery < capsule.json
+```
+
+Recovery verifies source capsule integrity, destination family activity, matching
+workspace ownership, and the absence of active controllers or workers on OAuth
+goals. The recovered child goal starts `pending` at revision 1 without transferring
+client permissions, jobs, worker offers, evidence, blockers, or review proofs,
+and repeats idempotently while source and target snapshots are unchanged.
+
 ## Durable foreground continuation (M2 candidate)
 
 An explicitly confirmed local runner persists Prepared, Claimed and Dispatching

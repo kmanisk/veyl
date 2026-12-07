@@ -172,6 +172,9 @@ class OAuthDeadline(PersistentMode):
         self.assertEqual(receipt["exit_code"],0)
         self.assertEqual(receipt["logs"]["stdout"],"deadline-profile")
         self.assertEqual(self.result_json(token,session,"job_status",{"request_id":"named-short"})["job_id"],receipt["job_id"])
+        st2,_,_,r2=self.contended(token,session,"run_command",{"command":"true"},hold=5.6)
+        self.assertTrue(r2)
+        self.assertEqual(st2,408)
 
     def test_task_wait_still_capped(self):
         token,session=self.setup_gateway()

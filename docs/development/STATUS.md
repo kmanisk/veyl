@@ -1,5 +1,18 @@
 # Gate 3d status
 
+## Veyl v1.3.2 — Final qualification & release preparation
+
+Prepared `v1.3.2` release commit on canonical `~/Projects/veyl` `main` by
+reconciling `v1.3.1` (`ccb4059`), cross-family OAuth goal recovery (`8f6f6f6`),
+and OAuth command dispatch deadline (`a87a7ca`), plus tightening `Tool::RunCommand`
+in `oauth_command_response_extra` so Standard `command` / malformed arguments keep
+the base five-second HTTP budget. Prior Stage 1 independent AGY qualification on
+sealed candidate `e72b7c08...` (`859a6b2b...`) passed Clippy (release+hooks),
+Rust `233+233`, Locked V7 `8/8`, Locked M8 `29/29` (`15` pins), and `56/56`
+Python/locked suites (`286/286` cases, `0` skips, including `connection_code.py`
+with retained `v0.8.1-beta`), plus isolated 30-pair AB/BA parity vs `v1.3.1`.
+Version bumped to `1.3.2`; final release/hooks build and requalification next.
+
 ## OAuth dispatch deadline — exact release focused PASS
 
 BridgeDev tested release SHA256
