@@ -467,6 +467,11 @@ fn recover_state(dir: &OwnedFd, home: &Path) -> Result<(), String> {
         .map(|t| t.hostname.as_str())
         .ok_or(PERSISTED_SERVE)?;
     let profile = active_serve_profile(&keys);
+    if profile.is_none()
+        && (keys.contains_key("_current-profile") || keys.contains_key("_profiles"))
+    {
+        return Err(PERSISTED_SERVE.into());
+    }
     let mut stale = HashSet::new();
     for (key, decoded) in routes {
         if (key != "_serve" && key.strip_prefix("_serve/") != profile.as_deref())
@@ -1055,5 +1060,27 @@ mod tests {
             assert_eq!(stdfs::read_to_string(&path).unwrap(), before);
             assert_eq!(path.metadata().unwrap().ino(), inode);
         }
+    }
+
+    #[test]
+    fn legacy_route_recovery_rejects_malformed_profile_metadata() {
+        let home = TestHome::new();
+        let dir = home.locked_dir();
+        let path = directory(&home.0).join(STATE);
+        let stale = STANDARD.encode(json!({"Foreground": {"one": session(443)}}).to_string());
+        let fixture = json!({"_serve": stale, "_current-profile": "malformed!"});
+        let before = fixture.to_string();
+        publish_new(&dir, OsStr::new(STATE), before.as_bytes()).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        assert_eq!(recover_state(&dir, &home.0).unwrap_err(), PERSISTED_SERVE);
+        assert_eq!(stdfs::read_to_string(&path).unwrap(), before);
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+
+        stdfs::write(&path, json!({"_serve": stale}).to_string()).unwrap();
+        recover_state(&dir, &home.0).unwrap();
+        assert_eq!(
+            stdfs::read_to_string(&path).unwrap(),
+            r#"{"_serve":"e30="}"#
+        );
     }
 }

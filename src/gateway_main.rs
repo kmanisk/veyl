@@ -209,12 +209,13 @@ fn main() {
         }
     }
     #[cfg(target_os = "linux")]
-    let prefix = if args.first().is_some_and(|arg| arg == "serve" || arg == "--managed-tailnet-child")
+    let prefix = if args
+        .first()
+        .is_some_and(|arg| arg == "serve" || arg == "--managed-tailnet-child")
         && std::env::var("JOURNAL_STREAM").is_ok_and(|stream| {
             rustix::fs::fstat(std::io::stderr())
                 .is_ok_and(|stat| stream == format!("{}:{}", stat.st_dev, stat.st_ino))
-        })
-    {
+        }) {
         "<3>"
     } else {
         ""
