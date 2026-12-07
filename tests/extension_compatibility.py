@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Managed skill diff and compatibility with the unchanged published v1.2.0."""
 import json
+import os
 from pathlib import Path
 import hashlib
 import subprocess
@@ -42,7 +43,9 @@ class Compatibility(unittest.TestCase):
         self.assertNotIn("skills_managed",json.loads(f.f.config.read_text()))
         self.assertTrue(f.f.call("skills_read",{"name":"demo"},s)["isError"])
         self.assertTrue(f.version(second).is_dir())
-        old=Path.home()/".local/bin/veyl"
+        # Compatibility is against the immutable published v1.2.0 artifact,
+        # never whichever executable happens to be installed in production.
+        old=Path(os.environ.get("VEYL_V120_BASELINE_BIN", str(Path.home()/".local/share/veyl-development/artifacts/release-1.2.0/veyl"))).resolve()
         self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),
                          "3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3")
         r=subprocess.run([old,"skills","list","--config",f.f.config],capture_output=True,text=True,timeout=10)

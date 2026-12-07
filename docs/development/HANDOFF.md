@@ -1,6 +1,53 @@
 # Gateway Milestone 1 — Working Handoff
 
-## Veyl v1.3.2 — Final qualification & release preparation
+## Veyl v1.3.2 — deployed, published and verified (2026-12-08)
+
+Current Linux milestone: complete; maintenance only. Production runs v1.3.2
+from release commit `01b090e9284388e493db59b7e21fd3825f5d3797` and the
+published tag `v1.3.2`. The running process, both user executables and root
+approval helper match release SHA-256
+`9440de89d77f7742f235da81686885b187cd18c96881957d6c2db7ecfe8e547c`.
+At final independent verification PID 439199 was active, NRestarts=0;
+authenticated MCP and upstream calls, audit verification, public OAuth
+metadata HTTP 200 and anonymous MCP HTTP 401 passed. GitHub release and
+crates.io index verified. No plugin refresh required.
+
+Final AGY acceptance: 466 Rust tests plus 286 Python/locked cases (752/752),
+both warning-denied Clippy profiles, 15 M8 pins, and four updater rehearsal
+controls. BridgeDev independently repeated 17/17 final-artifact cases
+(deadline, recovery, adversarial recovery, locked V7); rollback copies
+verified against the previous v1.3.1 release hash. Release goal
+`aace04a4b14cbec965098f53f7877fab` locally verified completed at revision 6.
+A different OAuth authorization family cannot directly read it by design.
+Normal refresh/restart preserves same-family goals; use reviewed local
+`veyl goal handoff recover` when new-family context recovery is necessary.
+Do not migrate ownership or replay jobs merely to recover historical context.
+
+Post-release test/documentation maintenance: updated
+`tests/persistent_mode_switch.py` to assert the exact mode-dependent command
+schemas while preserving full catalog checks, and
+`tests/extension_compatibility.py` / `tests/native_downgrade.py` to use the
+retained, hash-pinned v1.2.0 executable rather than the live installed
+binary. Override path with `VEYL_V120_BASELINE_BIN`; original SHA-256
+`3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3`
+remains mandatory. All 13 corrected cases passed against exact v1.3.2;
+these are post-release regression results, not changes to historical
+acceptance counts or locked harnesses. No Rust, dependency, release tag,
+published binary or production service changes.
+
+Evidence: `~/.local/share/veyl-development/artifacts/release-1.3.2/`
+(AGY_FINAL_RELEASE_QUALIFICATION.json, DEPLOYED.json and
+BRIDGEDEV_MAINTENANCE_VERIFICATION.json). Rollback remains in
+`local-rollback/` with the separately retained root helper backup.
+External client reauthorization triggers and network failures remain
+unattributed; the bounded local command deadline fix does not guarantee
+all remote requests will succeed. Keep BridgeDev available as a fallback
+pending independently verified full parity. Windows development is a
+separate milestone/worktree.
+
+The sections below are historical checkpoints, not current production state.
+
+## Historical: Veyl v1.3.2 — final qualification & release preparation
 
 Canonical `~/Projects/veyl` `main` reconciled through `ccb4059` (Extension Manager
 + SSRF + bounded deadline diagnostics `v1.3.1`), `8f6f6f6` (`veyl goal handoff recover`),

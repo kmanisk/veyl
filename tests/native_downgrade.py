@@ -6,6 +6,7 @@ Reimport exact bytes disabled after upgrading again; grants never restored.
 """
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +18,8 @@ class NativeDowngrade(unittest.TestCase):
         f=fixture.NativeProviders()
         f.setUp()
         self.addCleanup(f.doCleanups)
-        old=Path.home()/".local/bin/veyl"
+        # Keep the historical reader pinned independently of production upgrades.
+        old=Path(os.environ.get("VEYL_V120_BASELINE_BIN", str(Path.home()/".local/share/veyl-development/artifacts/release-1.2.0/veyl"))).resolve()
         self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(),"3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3")
         candidate=fixture.pf.BIN
         v1,v2=f.plan(f.first),f.plan(f.second)

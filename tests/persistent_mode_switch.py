@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """One authenticated family and stable core discovery across explicit local mode changes."""
+import copy
 import http.client
 import json
 import os
@@ -24,6 +25,65 @@ class PersistentMode(c.ConnectionCode):
         st, _, body = self.rpc(self.mcp, c.HOST, access, "tools/list", session=session)
         self.assertEqual(st, 200, body)
         return body["result"]["tools"]
+
+    def expected_yolo_inventory(self, standard):
+        # Stable discovery means stable tool identities and unchanged schemas
+        # except for the documented mode-dependent command capabilities.
+        # Derive the *entire* expected YOLO catalog from Standard, not from
+        # observed YOLO output, so unexpected drift still fails the test.
+        expected = copy.deepcopy(standard)
+        commands = {t["name"]: t for t in expected
+                    if t["name"] in ("exec_command", "task_run")}
+        self.assertEqual(set(commands), {"exec_command", "task_run"})
+        for name, tool in commands.items():
+            props = tool["inputSchema"]["properties"]
+            self.assertNotIn("privileged", props)
+            tool["description"] = (
+                "Start a supervised host-user command, or submit explicit argv with "
+                "privileged=true for local OS authentication and per-command approval. "
+                "Poll the job ID for status, logs and cancellation. Availability and "
+                "execution scope depend on current local permissions; use system_info for effective mode."
+            )
+            props["argv"]["description"] = (
+                "Explicit program and arguments. Supply argv or command. Privileged jobs require argv."
+            )
+            props["command"]["description"] = (
+                "Shell command for ordinary host-user execution. Supply command or argv."
+            )
+            props["privileged"] = {
+                "type": "boolean", "default": False,
+                "description": (
+                    "Set true to request a locally approved host job. Use argv with an absolute "
+                    "executable under /usr. The working directory is /. Omit command, cmd, cmds, "
+                    "ephemeral_worktree and head_tail. The returned job waits for veyl host-job "
+                    "approve in a local terminal."
+                ),
+            }
+            if name == "task_run":
+                self.assertEqual(tool["inputSchema"].pop("oneOf"),
+                                 [{"required": ["command"]}, {"required": ["argv"]}])
+                self.assertEqual(props["cwd"], {"enum": ["."], "type": "string"})
+                self.assertEqual(props["ephemeral_worktree"],
+                                 {"const": False, "default": False, "type": "boolean"})
+                props["cwd"] = {"description": "Host path, absolute or relative to the approved default workspace",
+                                "type": "string"}
+                props["ephemeral_worktree"] = {
+                    "default": False, "description": "Run the task in a disposable isolated Git worktree",
+                    "type": "boolean",
+                }
+                self.assertEqual(props["cpu_percent"].pop("default"), 100)
+                self.assertEqual(props["cpu_percent"]["maximum"], 100)
+                self.assertEqual(props["memory_bytes"].pop("default"), 268435456)
+                self.assertEqual(props["memory_bytes"]["maximum"], 268435456)
+                for key, maximum in (("cpu_percent", 1600), ("memory_bytes", 17179869184)):
+                    props[key]["maximum"] = maximum
+                    props[key]["description"] = "Omit to use the native policy without this resource limit."
+                self.assertEqual(props["timeout_seconds"]["default"], 120)
+                self.assertEqual(props["timeout_seconds"]["maximum"], 300)
+                props["timeout_seconds"].update(default=86400, maximum=86400)
+                self.assertEqual(props["wait_seconds"],
+                                 {"default": 2, "maximum": 2, "minimum": 0, "type": "integer"})
+        return expected
 
     def result_json(self, token, session, name, args):
         r = self.call(token, session, name, args)
@@ -132,8 +192,10 @@ class PersistentMode(c.ConnectionCode):
         self.assertIn("YOLO activated",r.stdout)
         self.assertNotIn("reauthorization",r.stdout)
         self.assertNotEqual(self.connect_terminal(pending).returncode,0)
-        self.assertEqual(initial,self.inventory(access,session))
+        expected_yolo = self.expected_yolo_inventory(initial)
+        self.assertEqual(expected_yolo,self.inventory(access,session))
         mode(access,session,"yolo")
+        self.assertEqual(initial,self.inventory(other_access,other_session))
         mode(other_access,other_session,"standard")
         self.assertTrue(self.call(other_access,other_session,"run_command",denied)["isError"])
         outside=self.call(access,session,"read_file",{"path":str(self.outside)})
@@ -181,7 +243,7 @@ class PersistentMode(c.ConnectionCode):
         access=refreshed["access_token"]
         session=self.session(access)
         mode(access,session,"yolo")
-        self.assertEqual(initial,self.inventory(access,session))
+        self.assertEqual(expected_yolo,self.inventory(access,session))
         self.assertEqual(self.result_json(access,session,"job_status",{"job_id":job})["job_id"],job)
         self.assertEqual(self.result_json(access,session,"goal_get",gid)["revision"],checkpoint["revision"])
         completed=self.result_json(access,session,"goal_update",dict(gid,revision=checkpoint["revision"],roadmap=[{"id":"verify","description":"Verify output","completed":True}],acceptance_criteria=[{"description":"Verify native command output","evidence":"Native canary stdout and exit zero verified"}]))
