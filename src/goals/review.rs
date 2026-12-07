@@ -138,7 +138,7 @@ fn reviewer<'a>(settings: &'a Configuration, goal: &Goal, root: Option<&Path>, i
     }).ok_or("Choose a distinct, enabled Standard reviewer rooted at the authorized Git directory".into())
 }
 
-fn owner_guard(config: &Path, settings: &Configuration, goal: &Goal) -> Result<Option<OwnedFd>, String> {
+pub(super) fn owner_guard(config: &Path, settings: &Configuration, goal: &Goal) -> Result<Option<OwnedFd>, String> {
     if !crate::jobs::oauth_owner(&goal.owner) && settings.clients.iter().any(|client| {
         client.id == goal.owner && client.root == goal.workspace
             && !client.is_disabled() && client.expires_at > crate::http::unix_seconds()
