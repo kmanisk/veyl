@@ -418,6 +418,48 @@ impl AuditSink {
         }))
     }
 
+    pub fn record_managed_skill_change(
+        &self, operation: &str, name: &str, identity: (&str, Option<&str>, &str),
+        phase: AuditPhase, unix_seconds: u64,
+    ) -> io::Result<()> {
+        self.0.append(json!({
+            "principal": "local_operator", "tool": "skills_admin", "phase": phase.label(),
+            "unix_seconds": unix_seconds, "operation": operation, "skill": name,
+            "artifact_sha256": identity.0, "previous_sha256": identity.1, "source_sha256": identity.2,
+        }))
+    }
+
+    pub fn record_config_import(
+        &self,
+        ids: &std::collections::BTreeSet<String>,
+        digests: &[String],
+        phase: AuditPhase,
+        unix_seconds: u64,
+    ) -> io::Result<()> {
+        self.0.append(json!({
+            "principal":"local_operator","tool":"upstream_admin",
+            "phase":phase.label(),"unix_seconds":unix_seconds,
+            "operation":"config-import","servers":ids,"approval_sha256":digests,
+        }))
+    }
+
+    pub fn record_native_provider_change(
+        &self,
+        operation: &str,
+        server: &str,
+        previous_version: Option<&str>,
+        identity_sha256: &str,
+        phase: AuditPhase,
+        unix_seconds: u64,
+    ) -> io::Result<()> {
+        self.0.append(json!({
+            "principal":"local_operator", "tool":"upstream_admin",
+            "phase":phase.label(), "unix_seconds":unix_seconds,
+            "operation":operation, "server":server,
+            "previous_version":previous_version, "identity_sha256":identity_sha256,
+        }))
+    }
+
     pub fn record_upstream_change(
         &self,
         operation: &str,

@@ -86,7 +86,7 @@ fn private_file(fd: &OwnedFd, exact: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn read_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, String> {
+pub(super) fn read_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, String> {
     let dir = open_absolute_dir(dir).map_err(|_| "Unsafe marketplace records directory")?;
     let fd = match rfs::openat(
         &dir,
@@ -145,7 +145,7 @@ fn persist_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<(), St
     result.map_err(str::to_owned)
 }
 
-fn remove_record(dir: &Path, name: &str) -> Result<(), String> {
+pub(super) fn remove_record(dir: &Path, name: &str) -> Result<(), String> {
     let dir = open_absolute_dir(dir).map_err(|_| "Unsafe marketplace records directory")?;
     match rfs::unlinkat(&dir, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => (),
@@ -159,7 +159,7 @@ fn sync_dir(path: &Path) -> Result<(), String> {
     rfs::fsync(&dir).map_err(|_| "Cannot sync marketplace directory".into())
 }
 
-fn identity(path: &Path) -> Result<Option<Identity>, String> {
+pub(super) fn identity(path: &Path) -> Result<Option<Identity>, String> {
     let fd = match open_absolute_dir(path) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -190,7 +190,7 @@ fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(|_| "Cannot sync bundle move".into())
 }
 
-fn remove_tree(path: &Path, expected: Identity) -> Result<(), String> {
+pub(super) fn remove_tree(path: &Path, expected: Identity) -> Result<(), String> {
     if identity(path)? != Some(expected) {
         return Err("Marketplace bundle identity changed".into());
     }
@@ -554,14 +554,28 @@ pub(super) fn install(
         return Err("Server ID already configured; use update or choose a different ID".into());
     }
     let previous_bundle = identity(&paths.bundles.join(id))?;
+    let reviewed = prepared.bundle_sha256.is_some();
+    let previous_reviewed = previous_server.as_ref().is_some_and(|s| s.get("bundle_sha256").is_some());
+    if previous_reviewed && !reviewed {
+        return Err("Use the reviewed package lifecycle for this provider".into());
+    }
+    if reviewed {
+        match req.reviewed_previous.as_deref() {
+            None if previous_server.is_none() && previous_receipt.is_none() && previous_bundle.is_none() => (),
+            Some(old) if previous_reviewed && previous_bundle.is_some() && previous_receipt.as_ref().is_some_and(|r| r.digest == old && r.kind == prepared.kind.as_str() && r.provenance.as_deref().is_some_and(|p| p.starts_with("veyl-reviewed-package-v1:"))) => (),
+            _ => return Err("Reviewed package identity changed or ID already configured".into()),
+        }
+    }
     let staged_bundle = identity(stage)?.ok_or("Staged bundle missing")?;
     if identity(&paths.bundles.join(format!(".backup-{id}")))?.is_some() {
         return Err("Interrupted backup exists; run marketplace recover first".into());
     }
-    let next_server = json!({"transport":"stdio","command":prepared.command,
-        "args":prepared.args,"enabled":true,"runtime_bundle":true,
+    let mut next_server = json!({"transport":"stdio","command":prepared.command,
+        "args":prepared.args,"enabled":!reviewed,"runtime_bundle":true,
         "registration_id":super::super::new_registration_id()?});
+    if let Some(hash) = &prepared.bundle_sha256 { next_server["bundle_sha256"] = json!(hash); }
     servers.insert(id.clone(), next_server.clone());
+    if reviewed { super::super::remove_server_grants(&mut document, id); }
     let candidate = encode(config, &document)?;
     let receipt = InstallReceipt {
         id: id.clone(),
@@ -570,7 +584,7 @@ pub(super) fn install(
         source_url: prepared.source_url.clone(),
         digest: prepared.digest.clone(),
         installed_at: now_secs(),
-        enabled: true,
+        enabled: !reviewed,
         tool_families: prepared.tool_families.clone(),
         command: prepared.command.clone(),
         args: prepared.args.clone(),
@@ -632,8 +646,8 @@ pub(super) fn install(
         // Probe locally under the exclusive policy lease, without admitting
         // an external client or releasing the pending marker.
         let refreshed = parse_clients(config, &candidate)?;
-        let probe = refreshed.upstreams.probe(config, id)?;
-        if probe.get("health").and_then(Value::as_str) != Some("ready") {
+        let probe = if reviewed { json!({"health":"disabled","tools":[]}) } else { refreshed.upstreams.probe(config, id)? };
+        if !reviewed && probe.get("health").and_then(Value::as_str) != Some("ready") {
             return Err(format!(
                 "Provider health check returned '{}'",
                 probe
@@ -670,10 +684,10 @@ pub(super) fn install(
     paths.persist(&journal)?;
     pause(&marker, "after_commit")?;
     finalize(&policy, &paths, &journal)?;
-    Ok(
-        json!({"id":id,"installed":true,"version":prepared.version,"digest":prepared.digest,
-        "probe":probe,"message":format!("Installed and verified {id} ({})", prepared.version)}),
-    )
+    let mut result=json!({"id":id,"installed":true,"version":prepared.version,"digest":prepared.digest,
+        "probe":probe,"message":format!("Installed and verified {id} ({})", prepared.version)});
+    if reviewed {result["enabled"]=json!(false);result["bundle_sha256"]=json!(prepared.bundle_sha256);}
+    Ok(result)
 }
 
 pub(super) fn recover(config: &Path, explicit: bool) -> Result<Vec<String>, String> {

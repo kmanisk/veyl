@@ -58,18 +58,25 @@ impl Store {
     }
 
     pub fn goal_run_guard(&self, id: &str) -> Result<OwnedFd, String> {
-        if self.1 != "goals.json" || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if self.1 != "goals.json"
+            || id.len() != 32
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
             return Err("Invalid goal run lock".into());
         }
         let name = format!("runner-{id}.lock");
         let fd = fs::openat(
-            &self.0, name.as_str(),
+            &self.0,
+            name.as_str(),
             OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::CREATE,
             Mode::from_raw_mode(0o600),
-        ).map_err(|_| "Cannot open goal run lock")?;
+        )
+        .map_err(|_| "Cannot open goal run lock")?;
         let stat = fs::fstat(&fd).map_err(|_| "Cannot inspect goal run lock")?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-            || stat.st_mode & 0o7777 != 0o600 || stat.st_uid != geteuid().as_raw() || stat.st_nlink != 1
+            || stat.st_mode & 0o7777 != 0o600
+            || stat.st_uid != geteuid().as_raw()
+            || stat.st_nlink != 1
         {
             return Err("Unsafe goal run lock".into());
         }
@@ -254,9 +261,7 @@ impl Store {
 
     #[cfg(feature = "test-hooks")]
     fn goal_crash_hook(&self, stage: &str) -> Result<(), String> {
-        if self.1 == "goals.json"
-            && std::env::var("VEYL_TEST_GOAL_CRASH").as_deref() == Ok(stage)
-        {
+        if self.1 == "goals.json" && std::env::var("VEYL_TEST_GOAL_CRASH").as_deref() == Ok(stage) {
             rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
                 .map_err(|_| "Goal crash hook could not kill fixture process")?;
             return Err("Goal crash hook unexpectedly returned".into());

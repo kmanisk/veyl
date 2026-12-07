@@ -978,6 +978,7 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
         static_fields.remove("policy_version");
         static_fields.remove("protected_paths");
         static_fields.remove("skills_disabled");
+        static_fields.remove("skills_managed");
         static_fields.remove("mcp_servers");
         static_fields.remove("default_mode");
         static_fields.remove("migrated_from");

@@ -243,6 +243,23 @@
       <section aria-labelledby="servers" class="panel">
         <div class="section-toolbar"><h2 id="servers">Configured providers &amp; upstreams</h2><button id="open-custom" type="button">Add custom</button><button id="open-marketplace" type="button">Browse marketplace</button></div>
         <p class="muted">Probe registered providers to inspect actual tools, then grant individual tools to a client.</p>
+        <div class="section-card" id="extension-manager" hidden>
+          <div class="section-toolbar"><h3>Managed extensions</h3><button type="button" id="extension-refresh">Refresh inventory</button></div>
+          <p class="muted">Local operator only. Review exact content and approvals before applying. Imports never enable providers or grant access automatically.</p>
+          <ul id="extension-inventory" aria-label="Extension inventory"></ul>
+          <form id="extension-form" class="config-form">
+            <div class="field"><label for="extension-action">Operation</label><select id="extension-action"></select></div>
+            <div id="extension-fields" class="config-form"></div>
+            <button type="submit" id="extension-submit">Review operation</button>
+          </form>
+          <p id="extension-status" role="status" class="muted"></p>
+          <div id="extension-review" hidden>
+            <h4>Review exact result</h4>
+            <pre id="extension-result" tabindex="0"></pre>
+            <div id="extension-selection"></div>
+            <div class="row" id="extension-approval-actions"></div>
+          </div>
+        </div>
         <ul id="server-rows"></ul>
         <div class="section-card workspace-card" id="workspace-card">
           <div class="section-toolbar"><h3>Workspace folders</h3><span class="workspace-label">Read-only</span></div>

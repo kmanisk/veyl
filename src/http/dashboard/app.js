@@ -337,6 +337,7 @@ function selectTab(id, focus = false) {
       tab.scrollIntoView({block:"nearest", inline:"nearest"});
     }
   }
+  if (id === "servers" && !remote && !extensionInventoryLoaded) loadExtensionInventory().catch(extensionError);
   if (id === "diagnostics") loadDiagnostics();
   if (id === "goals" && changed) loadGoals().catch(goalError);
   if (id === "clients" && changed) loadOAuthClients().catch(error => byId("client-message").textContent = error.message);
@@ -361,6 +362,9 @@ for (const tab of tabs) {
 }
 
 async function request(path, body) {
+  if (remote && body !== undefined && (["servers","skills","clients/grants","extensions"].includes(path) || path.startsWith("marketplace/"))) {
+    throw new Error("Extension and permission changes require the paired local dashboard.");
+  }
   const response = await fetch(api + path, body === undefined ? {
     headers: csrf ? { "X-CSRF-Token": csrf } : {}
   } : {
@@ -416,6 +420,7 @@ function showPair() {
   traceEnabled = false;
   renderTraceControl();
   clearTracePreviews();
+  resetExtensionSession();
   csrf = undefined;
   if (remote) sessionStorage.removeItem(proofKey);
   byId("dashboard").hidden = true;
@@ -1444,15 +1449,27 @@ async function loadServers() {
     const actions = add(row,"div","");
     actions.className = "provider-actions";
     button(actions, "Details", async () => showDetails({...server, receipt: receipt || null, probed_tools: probedTools.get(server.id) || null}));
+    if (server.native_identity && !remote && !server.enabled) {
+      button(actions, "Review native tools", async () => extensionSelect("native probe", [server.id]));
+    }
     if (server.enabled) button(actions, "Probe health and tools", () => editServer("probe", { id: server.id }));
-    if (receipt) {
+    if (server.bundle_sha256) {
+      if (!remote) {
+        button(actions,"Review package tools",async()=>extensionSelect("package probe",[server.id]));
+        if (server.enabled) button(actions,"Disable",()=>editServer("disable",{id:server.id}));
+        button(actions,"Update / rollback",async()=>extensionSelect("package update",["","",receipt?.digest || ""]));
+        button(actions,"Uninstall",async()=>extensionSelect("package uninstall",[server.id,receipt?.digest || ""]));
+      }
+    } else if (receipt) {
       button(actions, "Update", () => runMarketplaceInstall({ id: server.id, update: true }));
       button(actions, "Configure", () => configureVerifiedProvider(server.id, receipt));
       button(actions, "Uninstall", () => runMarketplaceUninstall(server.id));
     } else {
-      const enabledAction = button(actions, server.enabled ? "Disable" : "Enable", () => editServer(server.enabled ? "disable" : "enable", { id: server.id }));
-      enabledAction.className = "toggle-action";
-      enabledAction.dataset.enabled = String(server.enabled);
+      if (!server.native_identity || server.enabled) {
+        const enabledAction = button(actions, server.enabled ? "Disable" : "Enable", () => editServer(server.enabled ? "disable" : "enable", { id: server.id }));
+        enabledAction.className = "toggle-action";
+        enabledAction.dataset.enabled = String(server.enabled);
+      }
       button(actions, "Remove", () => editServer("remove", { id: server.id }));
     }
   }

@@ -1,5 +1,490 @@
 # Gate 3d status
 
+## OAuth continuity — exact v1.3.1 verification
+
+Sanitized durable OAuth receipts show successful refresh at 22:50:37,
+22:50:40 and 22:50:42 IST on December 7, 2026, followed by authorize
+22:55:49, approve 22:55:57 and exchange 22:56:02 (all 200, same registered
+client), before the v1.3.1 restart. A new authorization, not a failed
+refresh or state loss on restart, explains the different family owner.
+Why the client initiated a new authorization remains unknown.
+
+The exact deployed release passed a disposable end-to-end regression:
+same-family refresh and restart retain the original goal, checkpoint and
+job receipt; fresh authorization under the same registered client cannot
+read another family's goal or job, even with the same workspace; original
+family retains access; local operator CLI recovery works; command executed
+exactly once. Two initial fixture errors corrected (unsupported argument
+and explicit native confirmation in the isolated fixture). No production
+source or permissions changed. Preserve grant-family isolation. Do not
+refresh/reconnect/reapprove a healthy connector unnecessarily. If a goal
+or job becomes unavailable, check local operator state before retrying
+any command. Use audited local goal get/update/checkpoint/complete for
+bookkeeping; transferring context to a new OAuth family requires explicit
+review and must not transfer grants, job control or review proof.
+Evidence: ../evidence/oauth-continuity/QUALIFICATION.json and
+continuity-probe-final.log. Original intermittent external OAuth 408
+remains unattributed; no matching deadline entries in the sampled
+post-deployment journal. Do not claim it is eliminated.
+
+
+## v1.3.1 post-deployment goal bookkeeping recovered
+
+Original HTTP 408 goal 5daff7cfb86d8074881eb57fd898fe1a remained intact at
+revision 12 but was inaccessible through the new OAuth authorization family.
+Documented family namespace separation, not missing data or a deployment failure.
+Exact cause of the new authorization family issuance not established. Audited
+local operator CLI update/checkpoint/complete verified revision 15 completed;
+owner, workspace, jobs and previous checkpoints preserved. No permission or
+source changes, restart or owner migration. See ../evidence/v1.3.1/GOAL_RECOVERY.json.
+
+
+## HTTP 408 — v1.3.1 deployed and verified (Linux)
+
+AGY b3 PASS, BridgeDev independent repeat 18/18. Version-only rebuild
+(Cargo.toml/Cargo.lock), 371 source entries, manifest SHA256
+c604075414d0f1925a0f3a84378db30d268b84b39d08694f284d8dbcccf07c86.
+Both Clippy, Rust 233+233, integrations 76+95 (637 total, no skips/failures),
+locked V7/M8 and 15 pins, isolated updater four controls passed. Final
+artifact SHA256 2afbd3ea4e354b2d2988eccbe3f941059dae5106e56eab77f19bb8aa2abca9ed.
+Operator conditionally approved local deployment. BridgeDev controller
+7e3d0c06-32fc-45fa-99e3-fbc5636f6670 exited 0; 155 idle leases verified,
+all three binaries replaced, existing configuration, aliases, native-sudo
+override and both historical uncertain receipts preserved. PID 310222
+active; zero automatic restarts. Exact running hash, audit, authenticated
+MCP, 17 extension inventory entries, live SHA256 upstream call and public
+401 verified. Rollback copies and root helper backup match v1.3.0.
+Original intermittent external OAuth 408 remains unattributed; warning
+diagnostics now deployed. No Git/publish or unrelated change.
+Receipt: ../evidence/v1.3.1/DEPLOYED.json.
+
+
+## HTTP 408 — AGY independent b3 requalification: PASS (awaiting operator v1.3.1 approval)
+
+AGY independently requalified sealed candidate `../evidence/http408-fix-b3/release/veyl`
+(`4314d5e7d0a5808bff8fee247032c2dfb52da29fc5403346abc4c8f403678c69`) and
+`../evidence/http408-fix-b3/hooks/veyl`
+(`a65e78f9399e6cfbbbaa45616c1e912f48a5428fe4929fa878b1cac2f8d0117b`) against all
+371 entries in `../evidence/http408-fix-b3/SOURCE_SHA256SUMS`
+(`80edfd24d57656ccb3268d901898bcd4a6fbde2d31222b9c68c80a64418ad9da`). Full
+receipt and probe logs are in `../evidence/agy-acceptance/http408-b3/`.
+Production `v1.3.0` (`6ddc0b1085273c81685990d861c1336584795ae9ce1ec7f9e5cec28da2250abe`,
+`veyl.service` MainPID `156750`, `NRestarts=0`), canonical repo, permissions, and
+locked harnesses remain untouched.
+
+Summary of independent AGY verification:
+1. **Confirmed previous blockers fixed vs rejected `6efa038f`:**
+   - Under `4096B` full stderr pipe, `6efa038f` froze (`anon_pipe_write.cold`, `12/12` lock-wave / `120` unauth / `90` auth `TimeoutError`), whereas `b3` stayed in `do_epoll_wait` (`12/12` HTTP 408 under lock), failed closed under `96/96` clean queue saturation (`503 Audit unavailable` within `0.002-1.018s`, RSS `10,104 -> 11,372 KiB`), failed closed at `1.002s` on single slow-sink ACK, and recovered to `HTTP 200` after drain.
+   - Under mid-flight `EPIPE`, `6efa038f` panicked (`RemoteDisconnected`), whereas `b3` returned `HTTP 408 Request timed out` (`5.003s`), failed closed subsequent valid auth (`503` in `0.001s`), and kept unauthenticated `401` responsive.
+   - `Tool::JobWait` (where `6efa038f` hit `408` at `5.002s` for `8s`) passed explicit `8s` (`8.004s`), omitted default (`10.008s`), negative fallback (`10.012s`), max clamp `120 -> 60s` (`60.002s`), concurrent `job_cancel` wakeup (`1.179s`), wrong-session (`403`), cross-client (`isError=true`), `35`-worker saturation (`20/20` + `12/15` `200`, `3` TCP accept-cap `ConnectionResetError` recovery `200`), and `60/60` stress (`post-stress initialize 200` in `0.001s`).
+2. **OAuth boundaries & `journald` warning diagnostics:** `OAUTH_WAIT_MAX=2`, `http/mod.rs:2058` (`oauth_identity.is_none()`), and OAuth `job_wait` `0..=2s` caps remain unchanged; `systemd-run --user` transient verification confirmed `<4>MCP_HTTP_DEADLINE budget_seconds=5 tracked_tool_call=false route=static` is retained under host `MaxLevelStore=notice` (`SyslogLevel=6`, `SyslogLevelPrefix=yes`) with `MCP_HTTP_EVENT` filtered and zero canary leakage. Live audit check (`21:25-22:22 IST`, `610/610` `oauth_admission`, `131/131` `oauth_worker_admission`) confirms live health; original intermittent OAuth HTTP 408 on `v1.3.0` remains unattributed.
+3. **Full matrix & isolated 30-pair AB/BA benchmark (CPU 6):** Warning-denied Clippy (release+hooks), Rust tests (`233+233=466/466`, `0` ignored), Locked V7 (`8/8`), Locked M8 (`29/29`, `15` pins verified before/after), and Python integration/OAuth/authorization/crash suites (`30/30` suites, `171/171` cases, `0` skips) all passed. Isolated benchmark delta (`-11,720` B binary): startup median `16.053` vs `16.236` ms, idle RSS median `13,064` vs `13,342` KiB, active RSS median `13,290` vs `13,600` KiB (`< 25,600` KiB), `0.0` idle CPU ticks, `read_file` p50 `0.268` vs `0.263` ms, p95 `0.315` vs `0.399` ms, throughput `3,398.0` vs `3,213.3` rps.
+
+Ready for explicit operator promotion approval to `v1.3.1` (plugin refresh not required now).
+
+## HTTP 408 — AGY blocker repair b3, local PASS
+
+Independent BridgeDev negative controls reproduced the previous patch's full
+stderr pipe hang, EPIPE dropped response, and JobWait(8) HTTP 408 at 5.002s.
+Replaced HTTP/OAuth synchronous stderr paths with one bounded 64-record writer,
+fallible writes and required actual delivery acknowledgement bounded to one
+second. Unavailable required admission sink fails closed promptly (503), not
+an event-loop hang. Optional diagnostics drop on backpressure. Static JobWait
+shares the existing 10s default/60s clamp with its response budget; OAuth
+two-second policy unchanged. Real 61s request returned running receipt after
+60.012s. Host SyslogLevel=6, SyslogLevelPrefix=yes, MaxLevelStore=notice:
+controlled info filtered, warning prefix retained. Deadline event now warning
+priority with fixed route classification; original intermittent external OAuth
+408 still unattributed. No host configuration change.
+
+Final source 371 entries SHA256
+80edfd24d57656ccb3268d901898bcd4a6fbde2d31222b9c68c80a64418ad9da.
+Release 4314d5e7d0a5808bff8fee247032c2dfb52da29fc5403346abc4c8f403678c69;
+hooks a65e78f9399e6cfbbbaa45616c1e912f48a5428fe4929fa878b1cac2f8d0117b.
+Both Clippy, 233+233 Rust, 71 release +95 hooks integrations, one 60s
+clamp =633 final test executions; no failures/skips. V7 8/M8 29 included,
+15 harness pins. Evidence-only runner incorrectly assigned helper checksum
+to reviewer script; authoritative pin reverified and last two tests passed.
+Intermediate build superseded; no original artifacts/locked tests modified.
+AGY original 3x20 stress replay adapted only client timeout 8s->15s to allow
+10s job wait: zero HTTP408/socket timeout, post-burst initialize 200 before
+draining stderr; separate genuine timeout full-pipe/EPIPE controls pass.
+30 matched pairs active RSS 12.98 MiB, zero sampled idle ticks, mean latency
+difference inconclusive (hooks tests concurrent). Final receipt
+../evidence/http408-fix-b3/QUALIFICATION.json.
+Await independent AGY review of these exact artifacts and operator approval
+for v1.3.1. Production PID 156750, unchanged. No version bump or deployment.
+
+
+## HTTP 408 deadline bugfix — AGY independent audit: HOLD / FAIL (blocking stderr & job_wait 408 regressions)
+
+AGY independently audited sealed candidate `../evidence/http408-fix/release/veyl`
+(`6efa038f72be41799b0faa20bcd81591e24aa9cfa2e3e0a848b0590292647e86`) and
+`../evidence/http408-fix/hooks/veyl`
+(`5084ee7f7a8aa04fa78b62474606c40ab28423c90fc88cdfffa13f5a9d82ea64`) against all
+369 entries in `../evidence/http408-fix/SOURCE_SHA256SUMS.final`
+(`335d29d3b95abe08ec7979c0b6998a7b1891fcc692cd0eb354564d5e45be847a`). Production
+`v1.3.0` (`6ddc0b1085273c81685990d861c1336584795ae9ce1ec7f9e5cec28da2250abe`,
+`veyl.service` MainPID `156750`, `NRestarts=0`) and canonical repo remain
+untouched. Full evidence in `../evidence/agy-acceptance/http408-audit/`.
+
+Summary verdict: **HOLD / DO NOT DEPLOY AS v1.3.1** until the blocking-stderr / `EPIPE` regression in `src/http/mod.rs:1342` (and ideally `Tool::JobWait` HTTP 408 parity) is repaired, rebuilt, and requalified:
+1. **Confirmed blocking-log & `EPIPE` panic regression (`src/http/mod.rs:1342`):** Synchronous `eprintln!("MCP_HTTP_DEADLINE ...")` executes directly inside `service_fn` on `tokio::runtime::Builder::new_current_thread()` (`src/http/mod.rs:935`). Under a `4096`-byte undrained `stderr` pipe (`adversarial_http408_probe.py`), `32` `MCP_HTTP_DEADLINE` writes (`5,037` bytes drained later) blocked the sole runtime thread in `write(2)` (`wchan=anon_pipe_write.cold`), hanging even `initialize` (`TimeoutError` at `3.003s`) until `stderr` was drained; matched `v1.3.0` control completed all 3 waves with `0` `MCP_HTTP_DEADLINE` writes (`3,329` bytes) and returned `initialize` HTTP 200 in `0.001s` (`wchan=do_epoll_wait`). Under broken `stderr` (`EPIPE` closed mid-request), `v1.3.0` returned `HTTP 408 Request timed out` (`5.002s`), whereas `6efa038f` panicked inside `eprintln!` and severed the TCP connection (`RemoteDisconnected`).
+2. **Remaining `Tool::JobWait` HTTP 408 (`src/jobs/api.rs:470-478` vs `src/http/mod.rs:2050-2056`):** `Tool::JobWait` defaults `timeout_seconds` to `10` (max `60`), yet HTTP deadline extension only covers `Tool::ExecCommand | Tool::TaskRun`; `job_wait(timeout_seconds=8)` on an active `sleep 10` job failed with `HTTP 408 Request timed out` at `5.002s` on `6efa038f`, emitting `MCP_HTTP_DEADLINE budget_seconds=5 tracked_tool_call=true`.
+3. **Intermittent ChatGPT OAuth HTTP 408 remains unattributed & unresolved:** `veyl.service` PID `156750` had `0` restarts, `-- No entries --` in Dec 07 journal (`journalctl --user -u veyl.service` / `_COMM=veyl` / `_PID=156750`), clean `1,235/1,235` `oauth_admission` and `270/270` `oauth_worker_admission` audit pairs since `20:00` IST, `33/33` completed jobs since `19:00` IST, and `0.0226s` HTTPS `401` probe on `https://veyl.tail646579.ts.net/mcp`. The `+20s` extension (`src/http/mod.rs:2050`) explicitly excludes `oauth_identity.is_some()`.
+4. **Verified passing checks:** Baseline `v1.3.0` reproduced `3/5` failures on `tests/request_deadline.py` (`task_run` 408 at `5.002s`, `exec_command` 408, missing `MCP_HTTP_DEADLINE`); `6efa038f` passed `5/5`, enforced cross-session `403`, ungranted fast error, duplicate `request_id` idempotency, `20s` clamp, and non-secret canary checks. Both guarded Clippy profiles passed (`-D warnings`), guarded Rust tests passed `233/233` (`release`) + `233/233` (`test-hooks`, `0` ignored), Locked V7 passed `8/8` (`0` skips), Locked M8 passed `29/29` (`15` pins verified before/after), `27/28` Python security/OAuth/authorization/crash suites passed `163/163` (`0` skips; extra `permission_modes.py` `3/5` pass + `2` expected `VEYL_BASELINE_BIN` skips), and balanced 30-pair AB/BA benchmark on CPU 6 showed `+864` B binary delta, startup median `16.311` vs `16.291` ms, idle RSS median `13,214` vs `13,486` KiB, active RSS median `13,648` vs `13,734` KiB (`< 25,600` KiB), `0.0` idle CPU ticks, and steady `read_file` throughput `3,222.3` vs `3,177.4` rps.
+
+## HTTP 408 deadline bugfix — final local verification
+
+BridgeDev independently reproduced both static task/exec HTTP 408 failures on
+sealed production v1.3.0. Exact patched release passes all five deadline
+controls. Both Rust matrices 233/233, both Clippy, 51 focused release
+integration cases, global authorization 35/35, locked M8 29/29 with 15 pins
+before/after; final jobs exited 0. Release SHA256 6efa038f72be41799b0faa20bcd81591e24aa9cfa2e3e0a848b0590292647e86; hooks
+5084ee7f7a8aa04fa78b62474606c40ab28423c90fc88cdfffa13f5a9d82ea64.
+369-entry final source manifest verified. Live public endpoint returned
+expected 401 in 153 ms; original intermittent OAuth 408 cause remains
+unproven. No version bump, deployment, production restart or publication.
+Independent AGY review and explicit patch release approval remain pending.
+See ../evidence/http408-fix/FINAL_BUGFIX_QUALIFICATION.json and BRIDGEDEV_DIFFERENTIAL.json.
+
+
+## HTTP 408 deadline bugfix — isolated qualification
+
+Investigated intermittent ChatGPT HTTP 408 after v1.3.0 deployment. No
+production restart or matching timed-out tracked tool activity was observed;
+OAuth admissions succeeded around the incident. Exact external timeout origin
+remains unproven. Reproduced a separate gateway defect on the sealed installed
+release: static task_run returned HTTP 408 at 5.002s while its six-second
+command completed exactly once and retained a successful durable receipt.
+
+Shared static command wait cap (20s) between jobs API and HTTP response
+budget, applied after authenticated session binding and tool grant check.
+Ordinary five-second deadline and OAuth command wait policy unchanged.
+Fixed metadata-only stderr diagnostic identifies actual handler deadline.
+Incomplete-body and busy-policy-lock negative controls retain rejection
+and bounded response; busy-lock recovery tested. No credentials or payloads
+in diagnostic. No dependency changes or production restart.
+
+Release candidate evidence/http408-fix/release/veyl, SHA256
+6efa038f72be41799b0faa20bcd81591e24aa9cfa2e3e0a848b0590292647e86.
+369-entry final source manifest verified. Rust 233/233, Clippy, new deadline
+5/5 and focused integration 51/51 (locked V7 8 included). Test fixture
+corrections and preliminary failing runs retained in evidence. Hooks and
+independent review not run for this fix. Local PASS for reproduced defect;
+not a claim that external ChatGPT/OAuth timeouts are eliminated. No version
+bump, deployment, commit, push or publication. See
+../evidence/http408-fix/BUGFIX_QUALIFICATION.json.
+
+
+## Universal Extension Manager — v1.3.0 deployed and verified (Linux)
+
+Operator explicitly approved local deployment only, including two user ELFs,
+root-owned host approval helper, both historical inactive uncertain receipts
+and existing native-sudo override. BridgeDev controller job
+49058afb-4d07-4967-b4a1-dbeecb554d50 exited 0; verified 152 idle leases.
+Production PID 156750, active, zero automatic restarts. All installed ELFs
+and running executable match sealed v1.3.0 SHA256
+6ddc0b1085273c81685990d861c1336584795ae9ce1ec7f9e5cec28da2250abe.
+Audit valid, authenticated MCP calls, unified inventory (14 skills, three
+providers), and live upstream SHA256 call passed. Both historical receipts
+preserved byte-for-byte. Three rollback binaries and separate root helper
+backup verified against exact v1.2.0 hash. No rollback required. No live
+extension grants or installations changed. Canonical Git tree untouched;
+no commit, push or publishing. All 368 source hashes remain verified.
+Existing strict broad-state socket/certificate layout rejection remains;
+no privilege or policy weakening. Windows/Android deferred.
+See ../evidence/v1.3.0/DEPLOYED.json for complete receipt.
+
+
+## Universal Extension Manager — v1.3.0 Linux deployment approval gate
+
+AGY PASS on repaired v1.2.0 candidate, independently repeated 23 cases by
+BridgeDev. Operator-requested minor bump changes only the package version
+in Cargo.toml and Cargo.lock. New sealed source 368 entries:
+3d11dacef119449c4269884ab0dd2c1916b84081aec2441e2f69d12f8a12829c.
+Release 6ddc0b1085273c81685990d861c1336584795ae9ce1ec7f9e5cec28da2250abe;
+hooks 948c7a9360d9fba6fdfbe95b1aecc74c6b1e86caab15f57d1f9e6e751f5067bdb9.
+Both Clippy, 233+233 Rust, 150+95 integration, no skips/failures,
+BridgeDev exact v1.3.0 repeat 21/21. Private systemd updater verified
+active-job refusal, override refusal, live upgrade and failed-start rollback.
+Active RSS 14206 KiB (<25 MiB); idle ticks zero. AGY's original independent
+result applies to its original hashes, not the version-only rebuilt hashes.
+
+Production remains v1.2.0, PID 6771, three installed ELFs unchanged.
+Read-only host-specific transaction preflight PASS: 153 idle job leases,
+valid audit, two prior-boot uncertain receipts retained unchanged. Standard
+updater deliberately refuses native-sudo.conf; strict broad-state inventory
+rejects the pre-existing live socket/public certificate layout on both
+versions. Do not remove the override or weaken broad-state protections.
+Explicit operator approval required for the three-binary manual transaction
+(including root-owned helper), preserving both inactive uncertain receipts,
+and restarting Veyl only. No live change yet. Windows/Android deferred.
+See ../evidence/v1.3.0/{OWNER_HANDOFF.md,DEPLOYMENT_QUALIFICATION.json}.
+
+
+## Universal Extension Manager — AGY independent Linux requalification: PASS (awaiting operator approval gate)
+
+Independently requalified the repaired Linux candidate `../veyl-ssrf-fixed-release`
+(`1ae5f11a9a1bb59b1e5f15a9ba29a587078a6ee91aa0f725b907c014ee170557`) and
+`../veyl-ssrf-fixed-hooks`
+(`46aafe0e34a6d4d405aac4573ec8746d7464ac2531afe68bd33009cbf02adc72`) against all
+368 entries in `../evidence/ssrf-fix/SOURCE_SHA256SUMS`
+(`17627272a5e0767dbb27b6ea6714e06363c0196561eb7ac3e6b34e9b8e2a6d02`). Windows
+and Android remain deferred. Production `veyl.service` (MainPID `6771`,
+`3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3`) and
+canonical `/home/onyx/Projects/veyl` (`dcde32c2c1f9164c32099134abdd7be7b656aabe`)
+remain untouched. Evidence in `../evidence/agy-acceptance/ssrf-requalification/`.
+
+Verified AGY counts (`732` passing test executions + `44` independent adversarial probes, zero failures, zero skips):
+- Guarded Clippy (`--release` & `--features test-hooks`, `--all-targets -- -D warnings`): PASS.
+- Guarded Rust tests: `233` release + `233` test-hooks = `466` passed, `0` failed, `0` ignored.
+- Locked V7: `8/8` PASS (`0` skips; release hash verified before and after).
+- Locked M8: `29/29` PASS (`0` skips; `15` harness pins verified before and after).
+- Python release/hooks suites: `48/48` suites (`36` release / `142` cases + `12` hooks / `87` cases = `229` cases, `0` skips, `0` failures), including real fresh `rea`, `rust-anything` (GitHub redirect), `sequential-thinking` and tool calls, Brave `marketplace` and `extension_operator` suites, `runtime_bundles`, `marketplace_download_boundary`, `installed_upstreams`, `reviewed_provider_paths`, OAuth, and all SIGKILL crash suites.
+- Differential SSRF & DNS challenge (`requalify_ssrf_challenge.py` + `localtest.me`): reproduced loopback TLS ClientHello hits on previous `veyl-final-release` (`e8854535...`) for `https://127.0.0.1:<port>`, `https://localhost:<port>`, and `https://localtest.me:<port>`; confirmed `veyl-ssrf-fixed-release` (`1ae5f11a...`) made `0` socket hits across all `36` private/metadata/alternate-IP/parser-confusion cases, `5` mirror cross-port/redirect escapes, proxy env overrides, and `localtest.me` DNS-to-loopback resolution.
+- Balanced 30-pair AB/BA unshared benchmark on CPU 6 (`agy-resource-benchmark-30pairs.json`, `rss-startup-rootcause.json`): unquantized pipe startup median `1.568` ms vs `1.593` ms (`-0.051 +- 0.113` ms; prior `+3.8` ms mean was a `15` ms polling-sleep artifact in `product_features.py:106`). Active RSS median `13,704` vs `12,910` KiB (`+803.2 +- 125.2` KiB, well under `25 MiB`), driven entirely by clean shareable `binary_file` ELF pages (`+804.1` KiB from `+495,848`-byte binary delta), with `anon_heap_stack` (`+4.8` KiB), `Private_Dirty` (`+8.8` KiB), idle CPU (`0.0` ticks), and steady `read_file` latency unchanged.
+
+Stopped at the operator promotion approval gate for ChatGPT's final independent BridgeDev verification. No deployment, commit, push, publish, or service restart performed.
+
+## Universal Extension Manager — downloader security repair (local qualification)
+
+AGY and BridgeDev independently reproduced the previous legacy marketplace
+SSRF blocker against the sealed preview-14 release. Fixed in
+`src/upstream/installer/download.rs` with the shared public IPv4 classifier
+from `remote_policy.rs`; installer call sites bind any explicitly selected
+loopback HTTP mirror to its exact port. Untrusted metadata cannot introduce a
+new loopback origin. Every HTTPS hop parses an unambiguous authority, rejects
+nonpublic IPv4 and unsafe/alternate literal forms, resolves bounded IPv4 DNS
+answers, rejects a mixed public/nonpublic answer set, and pins the approved
+addresses through curl --resolve. No automatic curl redirects, proxy, curl
+user config or glob expansion. Explicit bounded HTTPS redirect validation
+preserves GitHub release asset downloads. No IPv6-only download support;
+explicit local HTTP mirror access remains a local operator decision. TLS
+certificate verification remains enabled. Curl must support JSON write-out
+(tested 8.23.0). No dependency or service changes.
+
+New release `../veyl-ssrf-fixed-release` SHA256
+`1ae5f11a9a1bb59b1e5f15a9ba29a587078a6ee91aa0f725b907c014ee170557`;
+hooks `../veyl-ssrf-fixed-hooks` SHA256
+`46aafe0e34a6d4d405aac4573ec8746d7464ac2531afe68bd33009cbf02adc72`.
+Source seal `../evidence/ssrf-fix/SOURCE_SHA256SUMS` (368 entries,
+SHA256 `17627272a5e0767dbb27b6ea6714e06363c0196561eb7ac3e6b34e9b8e2a6d02`).
+
+New socket-level test `tests/marketplace_download_boundary.py` failed six
+forbidden-host controls on the old release; fixed release passes all three
+test methods (six host variants, cross-port metadata refusal and redirect
+refusal). Browser fixture checks actual native inventory (99 tools on this
+candidate), excludes the six sensitive tools by exact name, awaits CDP promise
+results and reaps the disposable browser. Alias fixture uses fresh disposable
+sessions and ready controls between symlink and hardlink denials. REA and
+Rust Anything real install polling budget increased to 150 seconds, matching
+bounded downloader and staging rather than masking a failed operation.
+
+Both warning-denied Clippy and Rust release/hooks 233/233 pass. Release
+regression 37 suites / 150 cases, zero skips, including locked V7 8/8,
+real REA/Rust Anything/Sequential Thinking and Brave browser. Hooks regression 13 suites / 95 cases, zero skips, locked M8 29/29 and
+15 pins verified. BridgeDev repeat 9/9. Balanced 30-pair unshared benchmark:
+active RSS 13.46 MiB (<25 MiB), idle ticks zero, median startup nearly
+unchanged, mean startup +3.8 ms, RSS roughly +1 MiB. Full receipts in
+`../evidence/ssrf-fix/SSRF_FIX_QUALIFICATION.json` and `OWNER_HANDOFF.md`.
+Goal revision 30, blocked only at new independent acceptance/operator approval. AGY must independently
+accept the **new** exact binaries; old acceptance does not transfer.
+No production upgrade, commit, push, version bump or restart.
+
+## Universal Extension Manager — AGY independent acceptance audit: FAIL (deployment blocked)
+
+Independently audited candidate `../veyl-final-release`
+(`e8854535207624fe34e553bd9812eba2dd5bd6610ad6db710239f0302966e6c0`),
+`../veyl-final-hooks`
+(`4c389fe1a2e609ededa68c320f7bb8a7a2cb7f7176bda9f2406ee0d9a73cd5b8`), and all
+366 sealed entries in `../evidence/final/SOURCE_SHA256SUMS.preflight`. Production
+`veyl.service` (MainPID 6771, `3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3`)
+and canonical `/home/onyx/Projects/veyl` (`dcde32c2c1f9164c32099134abdd7be7b656aabe`)
+remain untouched. Evidence saved under `../evidence/agy-acceptance/`.
+
+Verified passes:
+- Guarded Clippy (`--release` and `--features test-hooks`, all targets, `-D warnings`): PASS.
+- Guarded Rust tests: 231 release + 231 test-hooks = 462 passed, 0 failed, 0 ignored.
+- Locked V7: 8/8 PASS (0 skips, release SHA-256 verified before/after).
+- Locked M8: 29/29 PASS (0 skips, 15 harness pins verified before/after).
+- Python extension, OAuth, plugin, platform, crash-recovery, and real-provider suites: 38/38 passed cleanly (187/187 cases, 0 skips), including fresh `rea`, `rust-anything`, `sequential-thinking`, `extension_operator` under Brave (4/4 in 6.437s), all SIGKILL recovery suites, and `platform_probe` / `platform_runtime` fail-closed checks.
+- Balanced 30-pair AB/BA unshared resource benchmark on CPU 6 (`matched-resource-benchmark-30pairs.json`): binary delta `+377,496` bytes, median idle RSS `12,882` vs `12,544` KiB (`+378.1 +- 109.0` KiB), active RSS `13,104` vs `12,924` KiB, idle Private_Dirty `472` vs `468` KiB, idle CPU ticks `0.0`, startup `16.30` vs `16.33` ms, `read_file` p50 `0.381` vs `0.396` ms. (Prior `matched-resources.json` baseline PSS was skewed downward by shared text pages with live PID 6771.)
+
+Confirmed product defect blocking deployment:
+- Legacy downloader SSRF/redirect gap in `src/upstream/installer.rs` (`validate_download_url`, `fetch_bytes`, lines 677-830): `validate_download_url` accepts arbitrary `https://` loopback, private, link-local, and metadata IPs (`127.0.0.1`, `[::1]`, `169.254.169.254`, `10.0.0.0/8`, etc.) and `https://localhost:<port>/...` (only exact host `"localhost"` without port is blocked), while `fetch_bytes` passes `--location --max-redirs 5 --proto =https --proto-redir =https` to `/usr/bin/curl` without `--noproxy *`, DNS IP validation, `--resolve` pinning, or redirect-target re-validation. Empirically reproduced via `adversarial_audit_probe.py`: both `https://127.0.0.1:<port>` and `https://localhost:<port>` sent TLS ClientHello packets to a local listener during `marketplace/install`. Must be hardened to match `remote_policy.rs` / `repository.rs` and the fixed release/hooks binaries rebuilt and requalified.
+
+Resolved non-defect / fixture findings (no product defect):
+- Fresh REA 90s timeout: transient CDN download variance for the 42.26 MB package within the 90s test timeout; AGY observed REA install complete in 10.04s (8.53s download + 1.51s verify/extract/probe) and full `marketplace_real_recipes` (2/2) pass in 16.567s.
+- Legacy marketplace browser assertion (`tests/marketplace_install.py:612-614` expecting `84` checkboxes / `78` checked): stale fixture constant; both `v1.2.0` (`3d3470af...`) and candidate (`e8854535...`) render 99 native tool checkboxes and check 93 safe tools (excluding the 6 sensitive batch/review/rewind tools).
+- `extension_operator_browser.mjs` under Helium 158: Helium triggered an unsolicited `GET /dashboard#servers` reload at ~2.6s; under Brave (`/home/onyx/.local/bin/brave`) the exact suite passed 4/4 in 6.437s.
+- `tests/runtime_bundles.py:91`: fails on immediate re-probe after two intentional probe rejections due to 30s cooldown backoff (`src/upstream/backoff.rs`), not symlink/hardlink enforcement failure.
+
+## Universal Extension Manager — final local qualification / owner handoff
+
+Final release `../veyl-final-release` SHA256
+`e8854535207624fe34e553bd9812eba2dd5bd6610ad6db710239f0302966e6c0`
+(byte-identical to preview-14); hooks `../veyl-final-hooks` SHA256
+`4c389fe1a2e609ededa68c320f7bb8a7a2cb7f7176bda9f2406ee0d9a73cd5b8`.
+Exact source manifest `../evidence/final/SOURCE_SHA256SUMS.preflight`, 366
+entries verified. Receipt and raw logs in `../evidence/final/`.
+
+Local scoped PASS: 231 release + 231 hooks Rust tests, both Clippy
+warning-denied and release builds, 106 selected release cases, 49 selected
+hooks cases (includes repeated package cases), locked V7 8/8, M8 reviewer
+29/29 (15 pins verified before/after). BridgeDev unprivileged process
+repeated 12 cases and measured 10 matched resource pairs: median active
+RSS 13.25 MiB (25 MiB soft tripwire), sampled idle CPU ticks zero.
+Reviewed package lock lifecycle, six package kill boundaries, OAuth
+publication crash/recovery, real installed REA/Rust Anything, extension
+browser and fresh Sequential Thinking passed. No production mutation.
+
+**PARTIAL / independent review candidate, not approved for deployment.**
+Fresh marketplace REA install timed out at 90 seconds; root cause not
+established. Legacy marketplace browser fixed-count assertion fails on
+both published baseline and final candidate after correcting cleanup
+in an evidence-only fixture copy; extension browser passed retry.
+Original alias test fails on baseline/candidate due immediate cooldown;
+separate copied fixture with fresh sessions passes distinct symlink and
+hardlink denials and recovery. Original tests and locked pins unchanged.
+New package admission uses offline reviewed archives, not general registry
+resolver execution; remote approval uses pinned address/trust and one
+OAuth authority. Legacy downloader redirect/address policy still merits
+independent audit. Non-Linux execution remains unsupported/unaccepted.
+No full historical M8 performance suite or independent owner/AGY pass.
+Production PID 6771, published hash unchanged; canonical main untouched.
+
+Next: owner independently tests exact release/hooks; investigate fresh REA
+installation timeout and legacy browser assertion before promotion.
+See `../evidence/final/FINAL_QUALIFICATION.json`.
+
+## Universal Extension Manager — A4 unified CLI/dashboard scoped PASS
+
+Same isolated candidate. Preview-11 release
+63252f200fa512f957ad2246174bde2ac43e53b9fc041cd7ee7a08ae054015ef,
+test-hooks a93cd3ed13ea31c502915956c407d140b5dd44228f5796b399a397aa7c30ecec.
+Shared local operator dispatcher under extensions list/skill/native/config/provider.
+Existing transaction owners retained, no new installer or daemon. New dashboard
+console offers inventory, exact previews, selective config import, reviewed
+native tool approval, updates/rollback/removal/purge and grants. Paired local
+session, exact origin/CSRF/confirmation, strict bounded JSON, forwarded
+requests rejected. Browser uses immutable review results and clears review
+on field/session changes, no new polling. Actual isolated headless Helium
+browser and MCP calls passed; 54 selected tests PASS, no skips (including
+8 process-death cases, 8 locked V7). Both release/hooks builds and
+warning-denied Clippy PASS. Evidence A4_QUALIFICATION.json and
+A4_SOURCE_SHA256SUMS. Production unchanged. Next: milestone A exact
+qualification, including previous REA failure, full Rust/M8 and resource
+measurements, downgrade and independent owner acceptance; milestone B
+npm/PyPI and remote OAuth remain subsequent work.
+
+## Universal Extension Manager — A3 configuration import scoped PASS
+
+Same candidate, preview-10 release f741e142afe755596ee533e3dd40a3db10d668bea1d4ea7d09450ea18aeebd98,
+test-hooks a88fe3c211100895f448d12ec46a60edbcc4e866722e2154495b5bd9326258f8.
+Bounded inert JSON configuration inspection, canonical per-entry approval SHA256,
+selective atomic batch import, disabled/ungranted registration, descriptor-pinned
+native executable staging, credential-free explicit loopback HTTP. Native
+argv supports no arguments or one literal stdio selector. Exact command recovery
+works after source config and source executables are removed. 5 import E2E,
+2 import SIGKILL, 4 native E2E, 2 native SIGKILL, 21 legacy/core, locked V7 8
+= 42 selected PASS, no skips. Both builds and all-target warning-denied Clippy
+PASS. No new dependencies, production changes or publication.
+Evidence A3_QUALIFICATION.json and A3_SOURCE_SHA256SUMS.
+Next A4 common dashboard/CLI. Remote HTTP/OAuth, package runners, arbitrary argv,
+TOML/YAML, previous REA installed-bundle failure, full native-state downgrade,
+full Rust/M8 and independent owner acceptance remain outside this scoped pass.
+
+## Universal Extension Manager — A2 native providers scoped PASS
+
+Same candidate, preview-09 release e082626aecbd452978e9dfe43ef397e38034f7dab9ee3bd054d78d70cae8e0da,
+test-hooks a1671c025424b23fb2642c3853a9928933cf087d3833e48bdebf8ba5cc35e003.
+Native ELF x86-64 managed versions, disabled registration, explicit sandboxed probe and
+exact inventory approval, fresh grants on version change, update/rollback/remove,
+inactive purge and orphan-stage cleanup. SHA-256 checked on the descriptor used for
+the read-only sandbox bind. 4 native integration, 2 actual SIGKILL recovery,
+21 legacy/core, 8 locked V7 = 35 selected passes, no skips. Both release and
+test-hooks build and all-target warning-denied Clippy pass.
+Additional installed-bundle test fails REA discovery identically on preview-07
+control and preview-09; rust-anything probe ready; full installed-bundle calls
+not reached. Published 1.2.0 rejects native config and accepts after native
+entry removal (CLI reader only; retained-store migration not qualified).
+Evidence A2_QUALIFICATION.json and A2_SOURCE_SHA256SUMS.
+No new runtime dependencies, production change or publication. Next A3 safe
+config import; native downgrade migration, actual bundled-provider acceptance,
+full Rust/M8 and independent owner qualification remain release gates.
+
+## Universal Extension Manager — Phase 1 / A1.4 verified
+
+Same isolated candidate source. Resource-index diff local/retained/GitHub/Git,
+explicit reversible skill policy migration. Published 1.2.0 disposable
+gateway accepted downgrade and denied detached skill; restore required
+fresh grants. Preview-07 release bc16a6da..., hooks c5b5364b...,
+34 selected PASS, release Clippy PASS. Veyl build
+ba51e2a734c4d29816c2b20fa844f4f0. Evidence A1_4_QUALIFICATION.json,
+candidate UNIVERSAL_EXTENSION_MANAGER.md. Next A2 pinned native provider
+descriptor-bound launch, approved probe and lifecycle. Final full regression
+and owner qualification pending. Production unchanged. Goal
+316c15190f9710dd59df2aea0c1e66df.
+
+## Universal Extension Manager — A1.3 repository/cleanup verified
+
+Isolated candidate ~/.local/share/veyl-development/candidates/extension-manager-A-20261207/source.
+Pinned GitHub and sandboxed local Git ZIP acquisition, format-2 provenance,
+selective import/update, verified inactive purge, explicit abandoned-stage
+and quarantine cleanup. Real public repo 15 skills, selected skill
+installed/read over isolated MCP/removed/purged. 518 automated cases
+passed (229 release +229 hooks Rust, 23 Python, V7 8, M8 reviewer 29),
+Clippy both pass; actual mounted cleanup refusal verified. Exact
+preview-06 release e1b4bd45..., hooks 2981dd8d..., Veyl build
+4b238d3bb522c59856d84dbde6342e48. See candidate design and
+evidence/A1_3_QUALIFICATION.json. Phase1 explicit diff/downgrade test
+remain before native/config/UI and final independent owner qualification.
+Production 1.2.0 unchanged; no publication. Goal
+316c15190f9710dd59df2aea0c1e66df.
+
+## Universal Extension Manager — A1.2 local lifecycle verified
+
+Isolated source remains ~/.local/share/veyl-development/candidates/extension-manager-A-20261207/source.
+Managed local skills: exact plan digest, bounded inert resources, install,
+update, rollback, remove/retain; new version disabled and prior static
+grants revoked. Exact pending command recovery from staged bytes passed
+SIGKILL before/after publication. Release preview-05 dcec3c37...,
+hooks f3091e7a..., 27 selected cases and release Clippy PASS.
+Veyl build job 1b417eab9d86d535a49b70ec8fb40030; BridgeDev tests.
+See candidate docs/development/UNIVERSAL_EXTENSION_MANAGER.md and
+evidence/A1_2_QUALIFICATION.json. Next pinned Git acquisition and
+verified purge/orphan recovery; native/config/UI and full qualification
+open. No production deployment or publication. Persistent goal
+316c15190f9710dd59df2aea0c1e66df; owner independently tests at end.
+
+## Universal Extension Manager — A1.1 verified preview
+
+Owner approved the phased plan. Isolated source snapshot:
+~/.local/share/veyl-development/candidates/extension-manager-A-20261207/source.
+Read its docs/development/UNIVERSAL_EXTENSION_MANAGER.md before resuming.
+The inert local skill inspection CLI is implemented and tested (4 Rust,
+8 new Python, 5 existing Python, V7 8/8). Exact preview-02 ELF SHA
+9a491bf9d0bfeec5227a1a2c312c85ddbd157974ec008b17bc25a6b0c789703e.
+Milestone A remains open; next selective import/resources/provenance
+and pinned Git acquisition, then native providers, config import and UI.
+Production 1.2.0 unchanged. No deployment or publication approved.
+Persistent goal 316c15190f9710dd59df2aea0c1e66df.
+
+## Local discovery and validation — PASS (2026-12-07)
+
+Veyl 1.2.0 unchanged. Registered managed project alias, imported 13
+managed skills plus installed-reference index (14 valid catalog entries),
+live discovery/read PASS, existing policy unchanged. Restored documented
+NTFS build-cache bind and existing locked Cargo dependencies; agent-check
+veyl PASS. Eight fresh reliability/transport/skill isolation tests passed.
+Two prior-boot uncertain receipts retained without replay; original remote
+connector failure remains unattributed. See CORE_RELIABILITY_20261206.md.
+
+## 1.2.0 — local deployment verified (2026-12-07)
+
+Published Linux ELF 3d3470af... installed, PID 6771. BridgeDev maintenance/readiness and actual ChatGPT command/recovery/replay PASS. Rollback retained, policy unchanged; see CORE_RELIABILITY_20261206.md. Windows unchanged.
+
 ## 1.2.0 — qualified Linux release
 
 Version-only rebuild of the accepted Linux core reliability milestone. See [core reliability release evidence](CORE_RELIABILITY_20261206.md#120--linux-core-reliability-release). Production remains on the approved 1.1.0 ELF; no local upgrade or Windows promotion included. Earlier pending approval entries are historical.

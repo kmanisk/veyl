@@ -51,7 +51,7 @@ class RuntimeBundle(unittest.TestCase):
         f.doc["clients"][0]["allowed_servers"]=["custom"]
         f.doc["clients"][0]["allowed_server_tools"]={"custom":["sum"]}
         f.write_config()
-        f.start()
+        self.process=f.start()
         self.session=f.connect()
 
     def probe(self):
@@ -82,12 +82,20 @@ class RuntimeBundle(unittest.TestCase):
         sentinel.write_text("not part of extension")
         sentinel.chmod(0o600)
         alias=self.bundle/"alias"
+        self.assertEqual(self.probe()["health"],"ready")
         alias.symlink_to(sentinel)
         self.assertEqual(self.probe()["health"],"unavailable")
         alias.unlink()
+        # Each negative control needs a fresh disposable process: otherwise
+        # lazy startup cooldown can mask the hardlink containment assertion.
+        self.f.stop(self.process)
+        self.process=self.f.start(); self.session=self.f.connect()
+        self.assertEqual(self.probe()["health"],"ready")
         os.link(sentinel,alias)
         self.assertEqual(self.probe()["health"],"unavailable")
         alias.unlink()
+        self.f.stop(self.process)
+        self.process=self.f.start(); self.session=self.f.connect()
         self.assertEqual(self.probe()["health"],"ready")
         self.assertEqual(sentinel.read_text(),"not part of extension")
 

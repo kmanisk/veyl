@@ -54,7 +54,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
 
-use mcp_gateway::http_common::{one, one_value};
+use mcp_gateway::http_common::{event_log, one, one_value};
 use mcp_gateway::security::policy::{self, Action, ExecutionMode, Grant, PolicyInput};
 
 use crate::file_access::FileAccess;
@@ -1167,6 +1167,7 @@ fn run_loop(
         let admin_permits = Arc::new(Semaphore::new(8));
         #[cfg(target_os = "linux")]
         let transport_diag = state.oauth.as_ref().and_then(|_| TransportDiagnostics::from_env());
+        event_log::init();
         let (shutdown, _) = watch::channel(false);
         let (control_shutdown_tx, mut control_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         let mut connections = JoinSet::new();
@@ -1287,6 +1288,14 @@ fn run_loop(
                         #[cfg(target_os = "linux")]
                         let mut call = None;
                         let extend = std::sync::atomic::AtomicU64::new(0);
+                        #[cfg(target_os = "linux")]
+                        let deadline_route = if is_admin {
+                            "admin"
+                        } else if state.oauth.as_ref().is_some_and(|oauth| !oauth.unified || is_oauth_or_tunnel_request(&request, oauth)) {
+                            "oauth"
+                        } else {
+                            "static"
+                        };
                         let deadline = tokio::time::Instant::now() + HTTP_TIMEOUT;
                         let result = {
                             let mut work = std::pin::pin!(async {
@@ -1336,6 +1345,15 @@ fn run_loop(
                                 result => result,
                             }
                         };
+                        // Metadata only: a timed-out durable worker may still finish.
+                        if result.is_err() {
+                            #[cfg(target_os = "linux")]
+                            event_log::optional(format!("<4>MCP_HTTP_DEADLINE budget_seconds={} tracked_tool_call={} route={deadline_route}",
+                                HTTP_TIMEOUT.as_secs() + extend.load(std::sync::atomic::Ordering::Relaxed),
+                                call.is_some()));
+                            #[cfg(not(target_os = "linux"))]
+                            event_log::optional(format!("<4>MCP_HTTP_DEADLINE budget_seconds={}", HTTP_TIMEOUT.as_secs()));
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some(call) = call {
                             call.finish(match &result {
@@ -1627,12 +1645,11 @@ async fn serve_public(
     }
     // Only fixed classifications and an HTTP status. In particular, the
     // request target, raw Origin and client-supplied identity are sensitive.
-    let _ = writeln!(
-        std::io::stderr().lock(),
+    event_log::optional(format!(
         "MCP_HTTP_EVENT=funnel.response method={method} origin={} status={}",
         origin.label(),
         response.status().as_u16()
-    );
+    ));
     response
 }
 
@@ -1653,7 +1670,7 @@ async fn serve_admitted(
         && one(request.headers(), "MCP-Protocol-Version") != Some(MCP_VERSION)
     {
         if marker {
-            let _ = audit("funnel.unsupported_protocol");
+            event_log::optional("MCP_HTTP_EVENT=funnel.unsupported_protocol".into());
         }
         return simple(StatusCode::BAD_REQUEST, "Unsupported protocol version");
     }
@@ -1779,7 +1796,7 @@ async fn serve_admitted(
                         .activity
                         .funnel_admission(None, activity::Status::Failure);
                 }
-                let _ = audit("funnel.denied");
+                event_log::optional("MCP_HTTP_EVENT=funnel.denied".into());
                 return simple(StatusCode::NOT_FOUND, "Not found");
             }
             let mut locks = state.failures.lock().await;
@@ -1792,7 +1809,7 @@ async fn serve_admitted(
             }
             failure.count = failure.count.saturating_add(1);
             failure.until = Instant::now() + Duration::from_secs(60);
-            let _ = audit("auth.denied");
+            event_log::optional("MCP_HTTP_EVENT=auth.denied".into());
             return simple(
                 if failure.count > 5 {
                     StatusCode::TOO_MANY_REQUESTS
@@ -1817,7 +1834,7 @@ async fn serve_admitted(
             }
             failure.count = failure.count.saturating_add(1);
             failure.until = Instant::now() + Duration::from_secs(60);
-            let _ = audit("auth.denied");
+            event_log::optional("MCP_HTTP_EVENT=auth.denied".into());
             return simple(
                 if failure.count > 5 {
                     StatusCode::TOO_MANY_REQUESTS
@@ -1861,7 +1878,7 @@ async fn serve_admitted(
             .activity
             .funnel_admission(Some(&client.id), activity::Status::Success);
     }
-    let accepted = audit("auth.accepted");
+    let accepted = event_log::required_async("MCP_HTTP_EVENT=auth.accepted".into()).await;
     if !accepted {
         return simple(StatusCode::SERVICE_UNAVAILABLE, "Audit unavailable");
     }
@@ -1917,10 +1934,10 @@ async fn serve_admitted(
     if marker {
         match method {
             Some("initialize") => {
-                let _ = audit("funnel.rpc_initialize");
+                event_log::optional("MCP_HTTP_EVENT=funnel.rpc_initialize".into());
             }
             Some("tools/list") => {
-                let _ = audit("funnel.rpc_tools_list");
+                event_log::optional("MCP_HTTP_EVENT=funnel.rpc_tools_list".into());
             }
             _ => {}
         }
@@ -2033,6 +2050,21 @@ async fn serve_admitted(
             ) || name == "exec_command" && client.tools.contains(&Tool::CosExecCommand)
         }) {
             extend.fetch_max(35, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Static commands may wait up to STATIC_COMMAND_WAIT_MAX for their
+        // durable receipt. Reserve that existing bounded wait after authentication
+        // and session binding, rather than discard a valid response at five seconds.
+        // OAuth retains its shorter command wait and existing response policy.
+        if method == Some("tools/call") && oauth_identity.is_none()
+            && let Some(tool) = payload["params"]["name"].as_str().and_then(Tool::parse)
+            && client.tools.contains(&tool)
+        {
+            let extra = match tool {
+                Tool::ExecCommand | Tool::TaskRun => crate::jobs::STATIC_COMMAND_WAIT_MAX,
+                Tool::JobWait => crate::jobs::job_wait_seconds(payload["params"]["arguments"].get("timeout_seconds")),
+                _ => 0,
+            };
+            extend.fetch_max(extra, std::sync::atomic::Ordering::Relaxed);
         }
         // Tool requests leave protocol phase unchanged. Release session state
         // before waiting on storage, a short command, or crash instrumentation.
@@ -4114,5 +4146,5 @@ pub(crate) fn unix_seconds() -> u64 {
 }
 
 fn audit(event: &'static str) -> bool {
-    writeln!(std::io::stderr().lock(), "MCP_HTTP_EVENT={event}").is_ok()
+    event_log::required(format!("MCP_HTTP_EVENT={event}"))
 }

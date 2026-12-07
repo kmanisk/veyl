@@ -1,6 +1,6 @@
 //! Bounded, non-executable instruction packages under an operator-owned root.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ const MAX_SKILLS: usize = 128;
 pub(crate) struct Skills {
     root: MutationRoot,
     pub(crate) disabled: BTreeSet<String>,
+    managed: BTreeMap<String, String>,
 }
 
 impl Skills {
@@ -24,7 +25,7 @@ impl Skills {
         settings: &Configuration,
     ) -> Result<Option<Self>, String> {
         let Some(path) = document.get("skills_dir") else {
-            if document.get("skills_disabled").is_some()
+            if document.get("skills_disabled").is_some() || document.get("skills_managed").is_some()
                 || settings
                     .clients
                     .iter()
@@ -54,6 +55,7 @@ impl Skills {
         Ok(Some(Self {
             root,
             disabled: parse_names(document.get("skills_disabled"))?,
+            managed: crate::extensions::managed_map(document.get("skills_managed"))?,
         }))
     }
 
@@ -61,9 +63,28 @@ impl Skills {
         self.root.path()
     }
 
+    pub(crate) fn managed_root(&self) -> &rustix::fd::OwnedFd {
+        self.root.directory()
+    }
+
+    pub(crate) fn is_managed(&self, name: &str) -> bool {
+        self.managed.contains_key(name)
+    }
+
+    pub(crate) fn read_resource(&self, name: &str, path: &str) -> Result<String, &'static str> {
+        let digest = self.managed.get(name).ok_or("Skill has no managed resources")?;
+        crate::extensions::managed_read(self.root.directory(), name, digest, path)
+    }
+
     pub(crate) fn read(&self, name: &str) -> Result<Skill, &'static str> {
         if !valid_name(name) {
             return Err("Invalid skill name");
+        }
+        if self.is_managed(name) {
+            let document = self.read_resource(name, "SKILL.md")?;
+            let meta = crate::extensions::metadata::parse(&document)?;
+            if meta.name != name { return Err("Managed skill name changed"); }
+            return Ok(Skill { document, description: meta.description, version: meta.version });
         }
         let document = self
             .root
@@ -74,6 +95,7 @@ impl Skills {
 
     pub(crate) fn catalog(&self) -> Result<Vec<Value>, String> {
         let mut catalog = Vec::new();
+        let mut names: BTreeSet<String> = self.managed.keys().cloned().collect();
         for entry in rustix::fs::Dir::read_from(self.root.directory())
             .map_err(|_| "Skills directory unavailable")?
         {
@@ -84,17 +106,25 @@ impl Skills {
             if !valid_name(name) {
                 continue;
             }
-            if catalog.len() == MAX_SKILLS {
+            names.insert(name.to_owned());
+            if names.len() > MAX_SKILLS {
                 return Err("Skills directory exceeds the discovery limit".into());
             }
+        }
+        for name in &names {
             let enabled = !self.disabled.contains(name);
-            catalog.push(match self.read(name) {
+            let mut row = match self.read(name) {
                 Ok(skill) => json!({
                     "name": name, "enabled": enabled, "description": skill.description,
                     "version": skill.version, "validation_error": null
                 }),
                 Err(error) => json!({"name": name, "enabled": enabled, "validation_error": error}),
-            });
+            };
+            if let Some(digest) = self.managed.get(name) {
+                row["managed"] = json!(true);
+                row["sha256"] = json!(digest);
+            }
+            catalog.push(row);
         }
         catalog.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok(catalog)
@@ -110,6 +140,7 @@ impl Skills {
     }
 
     pub(crate) fn present(&self, name: &str) -> std::io::Result<bool> {
+        if self.is_managed(name) { return Ok(true); }
         match rustix::fs::statat(
             self.root.directory(),
             name,
@@ -126,6 +157,7 @@ impl Skills {
     }
 
     pub(crate) fn upsert(&self, name: &str, document: &str) -> std::io::Result<()> {
+        if self.is_managed(name) { return Err(std::io::Error::other("Use extensions lifecycle for managed skills")); }
         if self.present(name)? {
             use mcp_gateway::security::linux_fs::{open_beneath_dir, publish_new};
             use rustix::fs::{self, AtFlags};
@@ -140,6 +172,7 @@ impl Skills {
     }
 
     pub(crate) fn remove(&self, name: &str) -> std::io::Result<()> {
+        if self.is_managed(name) { return Err(std::io::Error::other("Use extensions lifecycle for managed skills")); }
         use mcp_gateway::security::linux_fs::open_beneath_dir;
         use rustix::fs::{self, AtFlags};
         if !valid_name(name) {
@@ -157,6 +190,7 @@ impl Skills {
     }
 
     pub(crate) fn import(&self, name: &str, document: &str) -> std::io::Result<()> {
+        if self.is_managed(name) { return Err(std::io::Error::other("Use extensions lifecycle for managed skills")); }
         use mcp_gateway::security::linux_fs::{open_beneath_dir, publish_new};
         use rustix::fs::{self, AtFlags, Mode, RenameFlags};
         use std::ffi::OsStr;
@@ -257,15 +291,19 @@ impl Skills {
                 }}).to_string())
             }
             Tool::SkillsRead => {
-                let name = args
-                    .filter(|args| args.len() == 1)
-                    .and_then(|args| args.get("name"))
-                    .and_then(Value::as_str);
+                let args = args.filter(|a| a.keys().all(|k| matches!(k.as_str(), "name" | "path")));
+                let name = args.and_then(|a| a.get("name")).and_then(Value::as_str);
                 let Some(name) = name.filter(|name| {
                     valid_name(name) && (native || grants.contains(*name)) && !self.disabled.contains(*name)
                 }) else {
                     return tool_text(true, "Skill unavailable or not granted");
                 };
+                if let Some(path) = args.and_then(|a| a.get("path")) {
+                    return match path.as_str().ok_or("Invalid resource path").and_then(|p| self.read_resource(name,p)) {
+                        Ok(text) => tool_text(false, &text),
+                        Err(error) => tool_text(true, error),
+                    };
+                }
                 match self.read(name) {
                     Ok(skill) => tool_text(false, &skill.document),
                     Err(error) => tool_text(true, error),

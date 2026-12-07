@@ -176,6 +176,8 @@ struct JobDocument {
     _skills_dir: Option<PathBuf>,
     #[serde(default, rename = "skills_disabled")]
     _skills_disabled: Option<Vec<String>>,
+    #[serde(default, rename = "skills_managed")]
+    _skills_managed: Option<BTreeMap<String, String>>,
     #[serde(default, rename = "admin_listen")]
     _admin_listen: Option<String>,
     #[serde(default, rename = "tailscale_serve")]

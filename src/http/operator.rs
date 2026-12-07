@@ -31,7 +31,7 @@ const CREATE: OFlags = OFlags::WRONLY
 pub(crate) fn pause_upstream_policy_edit(marker: &str, phase: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    if !(marker.starts_with("upstream:") || marker.starts_with("marketplace:"))
+    if !(marker.starts_with("upstream:") || marker.starts_with("marketplace:") || marker.starts_with("managed-skill:"))
         || std::env::var("VEYL_TEST_UPSTREAM_POLICY_PHASE")
             .ok()
             .as_deref()
@@ -711,6 +711,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "protected_paths",
         "skills_dir",
         "skills_disabled",
+        "skills_managed",
         "admin_listen",
         "tailscale_serve",
         "cloudflare_tunnel",

@@ -27,7 +27,7 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 const HELP: &str = "usage: veyl dashboard open [--remote] [--config PATH] | veyl dashboard <pair|servers> [--config PATH]";
 const INDEX: &str = include_str!("dashboard/index.html");
 const STYLE: &str = include_str!("dashboard/style.css");
-const SCRIPT: &str = include_str!("dashboard/app.js");
+const SCRIPT: &str = concat!(include_str!("dashboard/app.js"), "\n", include_str!("dashboard/extensions.js"));
 const ICON: &str = include_str!("../../assets/veyl.svg");
 
 pub(super) struct Admin {
@@ -369,6 +369,14 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         return cookie(ok(json!({"signed_out": true})), "", 0);
     }
     if method == Method::POST && !csrf_matches {
+        return forbidden();
+    }
+    // All extension mutations, including compatibility routes, are local operator actions.
+    if method == Method::POST && (matches!(path.as_str(), "/api/dashboard/servers" | "/api/dashboard/skills" | "/api/dashboard/clients/grants") || path.starts_with("/api/dashboard/marketplace/"))
+        && (remote || request.uri().query().is_some() || request.headers().get_all(header::COOKIE).iter().count()!=1
+        || mcp_gateway::http_common::one(request.headers(), "origin") != Some(format!("http://{local}").as_str())
+        || mcp_gateway::http_common::one(request.headers(), "content-type") != Some("application/json")
+        || ["forwarded","x-forwarded-host","x-forwarded-proto","x-forwarded-for"].iter().any(|h| request.headers().contains_key(*h))) {
         return forbidden();
     }
     if path == "/api/dashboard/workspace" {
@@ -787,6 +795,49 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
             Ok(Err(_)) => bad(),
             Err(_) => unavailable(),
         };
+    }
+    if path == "/api/dashboard/extensions" {
+        // New lifecycle routes never admit a remote dashboard or a request
+        // without exact session proof. No generic shell or arbitrary CLI route.
+        if remote || !csrf_matches || request.uri().query().is_some()
+            || request.headers().get_all(header::COOKIE).iter().count() != 1
+            || ["forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"]
+                .iter().any(|h| request.headers().contains_key(*h))
+        {
+            return forbidden();
+        }
+        if method == Method::GET {
+            return manage(admin, vec!["list".into()], crate::extensions::operator::manage).await;
+        }
+        if method != Method::POST {
+            return bad();
+        }
+        if mcp_gateway::http_common::one(request.headers(), "origin")
+            != Some(format!("http://{local}").as_str())
+            || mcp_gateway::http_common::one(request.headers(), "content-type") != Some("application/json")
+        {
+            return forbidden();
+        }
+        let Ok(bytes) = super::bounded_body(request.into_body(), 8192).await else {
+            return bad();
+        };
+        let Ok(body) = crate::http::operator::parse_unique_json(&bytes) else {
+            return bad();
+        };
+        if body["confirm"] != true {
+            return forbidden();
+        }
+        if !body.as_object().is_some_and(|o| o.len() == 2 && o.contains_key("args")) {
+            return bad();
+        }
+        let Some(args) = body["args"].as_array().filter(|a| (2..=18).contains(&a.len())) else {
+            return bad();
+        };
+        let Some(args) = args.iter().map(|v| v.as_str().filter(|s| !s.is_empty()
+            && s.len() <= 4096 && !s.contains('\0')).map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+            return bad();
+        };
+        return manage(admin, args, crate::extensions::operator::manage).await;
     }
     if method == Method::POST && path == "/api/dashboard/servers" {
         let Ok(body) = body(request).await else {

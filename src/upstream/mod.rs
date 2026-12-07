@@ -1,12 +1,16 @@
 //! Operator-configured MCP upstreams. Upstreams never inherit client credentials.
 pub(crate) mod admin;
 mod backoff;
+pub(crate) mod bundle_identity;
+mod config_import;
 mod cancellation;
 pub(crate) use cancellation::Cancellation;
 mod http;
 mod oauth;
+mod remote_policy;
 pub(crate) use oauth::Principal as OAuthPrincipal;
 pub(crate) mod installer;
+pub(crate) mod native;
 mod stdio;
 mod workspace;
 
@@ -27,6 +31,9 @@ const MAX_TOOLS: usize = 48;
 const MAX_FRAME: usize = 65_536;
 const REA_COLD_START_SECONDS: u64 = 10;
 const REA_DISCOVERY_FRAME: usize = 128 * 1024;
+// The reviewed artifact/session REA bundle exposes 51 tools in 6.10.1.
+// Bound only its internal inventory; public projection and grants stay at MAX_TOOLS.
+const REA_DISCOVERY_TOOLS: usize = 64;
 const VERSION: &str = "2025-11-25";
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,6 +42,7 @@ pub(crate) struct Grants {
     pub servers: BTreeSet<String>,
     pub tools: Option<BTreeMap<String, BTreeSet<String>>>,
     workspaces: BTreeMap<String, workspace::Grant>,
+    native_mode: bool,
 }
 
 impl Grants {
@@ -85,6 +93,7 @@ impl Grants {
             servers,
             tools,
             workspaces,
+            native_mode: false,
         })
     }
 
@@ -199,6 +208,10 @@ struct Server {
     disabled: bool,
     oauth: Option<oauth::Config>,
     registration_id: Option<String>,
+    native_identity: Option<native::Identity>,
+    bundle_sha256: Option<String>,
+    native_tools_sha256: Option<String>,
+    remote_trust: Option<String>,
 }
 
 // Durable incarnation of a locally registered provider, not a credential.
@@ -236,6 +249,7 @@ impl Catalog {
         Grants {
             servers: self.0.iter().filter(|(_, server)| !server.disabled)
                 .map(|(id, _)| id.clone()).collect(),
+            native_mode: true,
             ..Grants::default()
         }
     }
@@ -301,6 +315,9 @@ impl Catalog {
             let granted=tools.get(id).filter(|t|!t.is_empty() && t.len()<=16 && grants.servers.contains(id))
                 .ok_or("Missing exact upstream tool grant")?;
             if server.disabled && !unified {return Err("OAuth upstream provider is disabled".into());}
+            if server.managed() {
+                return Err("Managed providers require a separately reviewed client-grant binding".into());
+            }
             let definition=match &server.transport {
                 Transport::Stdio{command,args,bundle:false}=>{
                     let canonical=Path::new(command).canonicalize().map_err(|_|"Upstream executable unavailable")?;
@@ -386,6 +403,15 @@ impl Catalog {
             }),
         };
         let mut canonical = canonical;
+        if let Some(trust) = &server.remote_trust { canonical["remote_trust"] = json!(trust); }
+        if let Some(identity) = &server.native_identity {
+            canonical["native_identity"] = json!(identity);
+            canonical["native_tools_sha256"] = json!(server.native_tools_sha256);
+        }
+        if let Some(hash) = &server.bundle_sha256 {
+            canonical["bundle_sha256"] = json!(hash);
+            canonical["bundle_tools_sha256"] = json!(server.native_tools_sha256);
+        }
         if let Some(registration_id) = &server.registration_id {
             canonical["registration_id"] = json!(registration_id);
         }
@@ -459,7 +485,8 @@ impl Catalog {
         for (id, server) in self
             .0
             .iter()
-            .filter(|(id, server)| !server.disabled && grants.has_tools(id))
+            .filter(|(id, server)| !server.disabled && grants.has_tools(id)
+                && (!server.managed() || grants.tools.is_some() || grants.native_mode))
         {
             if Instant::now() >= overall {
                 break;
@@ -471,6 +498,7 @@ impl Catalog {
                 with_link(config, id, server, overall, principal, |link| link.discover())
             };
             if let Ok(tools) = discovered {
+                if server.verify_native_tools(&tools).is_err() { continue; }
                 let resource_open = rea && grants.allows(id, "open_bundle_resources") && tools.contains_key("open_bundle_resources");
                 for (name, mut value) in tools {
                     if grants.allows(id, &name) {
@@ -538,7 +566,7 @@ impl Catalog {
                 for (id, server) in self
                     .0
                     .iter()
-                    .filter(|(id, server)| !server.disabled && grants.allows(id, requested))
+                    .filter(|(id, server)| !server.disabled && !server.managed() && grants.allows(id, requested))
                 {
                     let inputs = LinkInputs { cancellation, principal, ..LinkInputs::default() };
                     let tools = with_link_budget(config, id, server, overall, Duration::from_millis(1700), inputs, |link| link.discover())
@@ -564,6 +592,9 @@ impl Catalog {
             .get(&id)
             .filter(|server| !server.disabled)
             .ok_or("Upstream server unavailable")?;
+        if server.managed() && grants.tools.is_none() && !grants.native_mode {
+            return Err("Managed native provider requires explicit per-tool grants");
+        }
         let public = qualified(&id, name);
         if !audit(&public, true, false) {
             return Err("Upstream audit intent unavailable");
@@ -648,6 +679,7 @@ impl Catalog {
                 },
                 |link| {
                     let discovered = link.discover()?;
+                    server.verify_native_tools(&discovered)?;
                     if !discovered.contains_key(name) {
                         return Err(io::Error::other("Tool not discovered"));
                     }
@@ -700,6 +732,19 @@ impl Catalog {
         })
     }
 
+    pub(super) fn managed_probe(&self, config: &Path, id: &str, bundle: bool) -> Result<Value, String> {
+        let server = self.0.get(id).filter(|server| if bundle {server.bundle_sha256.is_some()}else{server.native_identity.is_some()})
+            .ok_or("Unknown managed provider")?;
+        let _slot = Slot::acquire().map_err(|_| "Upstream capacity reached")?;
+        let budget = if bundle {Duration::from_secs(4)} else {Duration::from_millis(1700)};
+        let deadline = Instant::now() + budget;
+        let tools = open_link(config, id, server, deadline, budget,
+            LinkInputs::default(), |link| link.discover())
+            .map_err(|_| "Native executable or isolated tool probe rejected")?;
+        let hash = native_tool_fingerprint(&tools).map_err(|_| "Native fingerprint unavailable")?;
+        Ok(json!({"id":id,"health":"ready","tools_sha256":hash,"tools":tools}))
+    }
+
     pub(crate) fn probe(&self, config: &Path, id: &str) -> Result<Value, String> {
         let server = self.0.get(id).ok_or("Unknown upstream server")?;
         if server.disabled {
@@ -717,9 +762,10 @@ impl Catalog {
         let deadline = Instant::now() + budget;
         Ok(
             match with_link_budget(config, id, server, deadline, budget, LinkInputs::default(), |link| link.discover()) {
-                Ok(discovered) => {
+                Ok(discovered) if server.verify_native_tools(&discovered).is_ok() => {
                     json!({"id":id,"health":"ready","tools":discovered.keys().collect::<Vec<_>>()})
                 }
+                Ok(_) => json!({"id":id,"health":"unavailable","tools":[],"reason":"native tool inventory changed"}),
                 Err(error) => {
                     // The operator probe reports a bounded reason; never echo provider frames.
                     let reason = match error.to_string().as_str() {
@@ -743,6 +789,11 @@ impl Catalog {
             },
         )
     }
+}
+
+fn native_tool_fingerprint(tools: &BTreeMap<String, Value>) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(tools)?)))
 }
 
 fn rea_bundle_input(args: &Value) -> bool {
@@ -771,8 +822,18 @@ pub(crate) fn oauth_manifest(bytes:&[u8])->Result<Value,String>{
 }
 
 impl Server {
+    fn managed(&self) -> bool { self.native_identity.is_some() || self.bundle_sha256.is_some() }
+    fn verify_native_tools(&self, tools: &BTreeMap<String, Value>) -> io::Result<()> {
+        if self.managed()
+            && self.native_tools_sha256.as_deref() != Some(native_tool_fingerprint(tools)?.as_str())
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "native tool inventory changed"));
+        }
+        Ok(())
+    }
+
     fn status(&self, id: &str) -> Value {
-        json!({
+        let mut status = json!({
             "id": id,
             "enabled": !self.disabled,
             "transport": match &self.transport {
@@ -781,7 +842,18 @@ impl Server {
             },
             "credentials": self.oauth.is_some()
                 || matches!(self.transport, Transport::Http { use_token: true, .. }),
-        })
+        });
+        if let Some(identity) = &self.native_identity {
+            status["native_identity"] = json!(identity);
+            status["native_version"] = json!(identity.version());
+            status["native_tools_sha256"] = json!(self.native_tools_sha256);
+        }
+        if let Some(hash) = &self.bundle_sha256 {
+            status["bundle_sha256"] = json!(hash);
+            status["bundle_tools_sha256"] = json!(self.native_tools_sha256);
+        }
+        if let Some(trust) = &self.remote_trust { status["remote_trust"] = json!(trust); }
+        status
     }
 
     fn parse(raw: &Value) -> Result<Self, String> {
@@ -801,7 +873,7 @@ impl Server {
                 if fields.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "transport" | "command" | "args" | "env" | "enabled" | "runtime_bundle" | "registration_id"
+                        "transport" | "command" | "args" | "env" | "enabled" | "runtime_bundle" | "registration_id" | "native_identity" | "native_tools_sha256" | "bundle_sha256" | "bundle_tools_sha256"
                     )
                 }) =>
             {
@@ -845,7 +917,7 @@ impl Server {
                 if fields.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca" | "oauth" | "registration_id"
+                        "transport" | "url" | "enabled" | "use_token" | "connect_ip" | "private_ca" | "oauth" | "registration_id" | "remote_trust"
                     )
                 }) =>
             {
@@ -880,11 +952,45 @@ impl Server {
             }
             _ => return Err("Invalid or unsupported upstream transport configuration".into()),
         };
+        let remote_trust = fields.get("remote_trust").map(|v| {
+            let trust=v.as_str().ok_or("Invalid reviewed remote trust")?;
+            let url=fields.get("url").and_then(Value::as_str).ok_or("Missing reviewed URL")?;
+            let ip=fields.get("connect_ip").and_then(Value::as_str).ok_or("Missing reviewed IP")?;
+            if registration_id.is_none() || fields.get("use_token").is_some_and(|v|v!=&json!(false)) || !remote_policy::valid(url,ip,trust,fields.get("private_ca")==Some(&json!(true)),fields.get("oauth")) {return Err("Invalid reviewed remote policy");}
+            Ok(trust.to_owned())
+        }).transpose()?;
         let oauth = fields.get("oauth").map(oauth::Config::parse).transpose()?;
         if oauth.is_some() && !matches!(&transport, Transport::Http {uri,use_token:false,..} if uri.scheme_str()==Some("https")) {
             return Err("Outbound OAuth requires HTTPS without a static bearer".into());
         }
-        Ok(Self { transport, disabled, oauth, registration_id })
+        let native_identity = fields.get("native_identity").map(|raw| {
+            let identity: native::Identity = serde_json::from_value(raw.clone())
+                .map_err(|_| "Invalid native executable identity")?;
+            if !identity.validate() { return Err("Invalid native executable identity"); }
+            Ok(identity)
+        }).transpose()?;
+        let bundle_sha256 = fields.get("bundle_sha256").map(|raw| raw.as_str().filter(|h|native::valid_hash(h)).map(str::to_owned).ok_or("Invalid reviewed bundle digest")).transpose()?;
+        if fields.contains_key("native_tools_sha256") && bundle_sha256.is_some() || fields.contains_key("bundle_tools_sha256") && bundle_sha256.is_none() || bundle_sha256.is_some() && native_identity.is_some() {return Err("Ambiguous managed provider identity".into());}
+        let native_tools_sha256 = fields.get(if bundle_sha256.is_some(){"bundle_tools_sha256"}else{"native_tools_sha256"}).map(|raw| {
+            raw.as_str().filter(|hash| native::valid_hash(hash)).map(str::to_owned)
+                .ok_or("Invalid native tool inventory fingerprint")
+        }).transpose()?;
+        if native_identity.is_some() {
+            if !matches!(&transport, Transport::Stdio { bundle: false, args, .. } if native::safe_args(args))
+                || registration_id.is_none() || (!disabled && native_tools_sha256.is_none()) {
+                return Err("Managed native provider requires an isolated binary, registration identity and explicit tool approval before activation".into());
+            }
+        } else if bundle_sha256.is_some() {
+            let safe = match &transport {
+                Transport::Stdio{command,args,bundle:true} if command=="/usr/bin/node" => args.split_first().is_some_and(|(path,rest)|Path::new(path).strip_prefix("/upstream/bundle").is_ok_and(safe_relative) && native::safe_args(rest)),
+                Transport::Stdio{command,args,bundle:true} if command=="/usr/bin/python3" => args.as_slice().starts_with(&["-I".into(),"-S".into(),"/upstream/bundle/entrypoint.py".into()]) && native::safe_args(&args[3..]),
+                _=>false,
+            };
+            if !safe || registration_id.is_none() || (!disabled && native_tools_sha256.is_none()) {return Err("Reviewed bundle requires exact runtime and tool approval".into());}
+        } else if native_tools_sha256.is_some() {
+            return Err("Native tool fingerprint requires executable identity".into());
+        }
+        Ok(Self { transport, disabled, oauth, registration_id, native_identity, bundle_sha256, native_tools_sha256, remote_trust })
     }
 }
 
@@ -965,6 +1071,7 @@ struct Link<'a> {
     next: u32,
     remaining: usize,
     rea_bundle: bool,
+    native: bool,
 }
 
 enum Connection {
@@ -1061,12 +1168,15 @@ fn open_link<T>(
             } else {
                 None
             };
+            if server.bundle_sha256.is_some() && (inputs.workspace.is_some() || inputs.scratch.is_some()) {return Err(io::ErrorKind::PermissionDenied.into());}
             Connection::Stdio(stdio::Process::start(
                 command,
                 args,
                 root.as_deref(),
                 inputs.workspace,
                 inputs.scratch,
+                server.native_identity.as_ref(),
+                server.bundle_sha256.as_deref(),
             )?)
         }
         Transport::Http {
@@ -1098,6 +1208,7 @@ fn open_link<T>(
         next: 1,
         remaining: if rea_bundle { MAX_FRAME * 4 } else { MAX_FRAME * 2 },
         rea_bundle,
+        native: server.managed(),
     };
     let result = (|| {
         let result = link.request(
@@ -1218,10 +1329,17 @@ impl Link<'_> {
                     || tool["inputSchema"].to_string().len() > 4096
                     || !bounded_schema(&tool["inputSchema"], 32)
                 {
+                    if self.native { return Err(io::Error::other("Invalid native tool definition")); }
                     continue;
                 }
-                if tools.len() >= MAX_TOOLS {
+                let tool_limit = if self.rea_bundle { REA_DISCOVERY_TOOLS } else { MAX_TOOLS };
+                if tools.len() >= tool_limit {
                     return Err(io::Error::other("Upstream tool limit exceeded"));
+                }
+                if self.native && tool.get("description").is_some_and(|value| {
+                    !value.as_str().is_some_and(|text| text.chars().count() <= 512)
+                }) {
+                    return Err(io::Error::other("Invalid native tool description"));
                 }
                 let description = tool["description"]
                     .as_str()

@@ -407,3 +407,99 @@ version-only rebuild. Historical intermittent remote connector failure remains
 unattributed. No Windows preview functionality is part of this release.
 This GitHub-only release does not install a new production binary or change
 existing permissions. Local rollback and complete development evidence retained.
+
+## Local 1.2.0 deployment (2026-12-07)
+
+Operator requested local installation of published release 1.2.0 following
+independent live regression report. BridgeDev controller transaction
+3cd82cc2-bb9d-434b-a7a4-b65e9ff4bb07 passed. Exact published ELF SHA-256:
+3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3.
+Prior eff18f12... 1.1.0 binaries and private state snapshots preserved at
+~/.local/share/veyl-development/artifacts/release-1.2.0/local-rollback/.
+All 152 pre-update leases idle; two historical uncertain receipts retained
+with no matching live processes. Update/policy/active OAuth admission locks
+held during replacement. All three executable copies updated atomically
+per file; previous files available for automatic readiness rollback.
+Only Veyl restarted, PID 1031 -> 6771, UID 1000, NoNewPrivileges=1.
+Client policy, service unit, native-sudo override and pre-checkpoint goal
+store hashes unchanged. Public OAuth metadata HTTP 200, anonymous MCP 401,
+audit valid. Existing OAuth client used actual ChatGPT connection to recover
+completed reliability goal (revision 19), execute an 8 KiB read-only script
+reporting veyl 1.2.0 (job d3eba3c552b0872ead1a36a7d652e402, exit 0, 184 ms),
+look up by request ID, replay same job, and reject conflicting payload
+with structured INVALID_ARGUMENT. No new credentials, permissions or
+network changes. Independent user's report observes empty operator skill
+catalog, missing agent-context veyl alias and historical intermittent
+connector error remains unattributed. No implicit skill import or alias
+change authorized; use agent-context with repository path. No further
+publication, source implementation changes, or Windows modifications.
+
+## Local discovery and recovery follow-up (2026-12-07)
+
+The independent live report observed empty operator skill discovery and an
+unregistered project alias. These were local configuration gaps, not a new
+gateway implementation defect.
+
+- Registered the veyl project in the canonical chezmoi template
+  dot_local/share/agent/projects.json.tmpl and deployed the exact rendered
+  target ~/.local/share/agent/projects.json. Existing registry entries
+  preserved; agent-context veyl resolves ~/Projects/veyl from the home
+  directory. Registered agent-check veyl runs git diff --check and
+  python3 -B tests/guarded_cargo.py check --release --all-targets.
+  Alias change Veyl job ccdb9b09ac2339d801295014586a4a06; independent
+  verification dff8f90f-bd56-4922-84e8-c2668de88ded.
+- Imported all 13 current chezmoi-managed SKILL.md manifests through the
+  existing audited operator CLI, plus one installed-skill-collections
+  reference index for seven additional home skill directories. Nine
+  manifests byte-identical to source; four require bounded single-line
+  metadata adaptation (Bluetooth, Global Speed, non-Steam games and REA),
+  with their Markdown bodies preserved. Original sources unchanged.
+  No auxiliary executable, recursive third-party import, or new skill/tool
+  grant. Existing native YOLO may read the enabled operator catalog;
+  Standard retains explicit grants. The catalog is a reviewed snapshot,
+  not an automatic mirror; linked references remain in the original
+  directories. Import manifests, source and imported hashes and index are
+  under ~/.local/share/veyl-development/artifacts/local-discovery-20261207/.
+  Catalog CLI verified 14/14 reads, all enabled/valid. Actual ChatGPT
+  skills_list returned 14 entries with zero invalid/disabled; skills_read
+  verified Rust engineering, documentation style and reference index.
+  Project list_skills remains workspace-scoped by design.
+  Import job 7b390908-9577-4fc3-bfed-0c2e820e1dab; independent grant/revoke
+  regression and all-content validation dff8f90f-bd56-4922-84e8-c2668de88ded.
+- The newly registered validation exposed missing post-boot NTFS target
+  bind and missing local Cargo registry cache. The storage guard refused
+  the invalid mount (75) and offline check refused missing adler2 (101).
+  Restored only the existing documented bind after checking UUID
+  26D298A8D2987DAD, NTFS3, filesystem root and exclusive build lock.
+  Re-fetched existing locked Linux target dependencies (14 MiB archives,
+  84 MiB unpacked), Cargo.toml and Cargo.lock byte-identical before/after.
+  No dependency change, package installation, new service, boot mount or
+  guard relaxation. Guarded agent-check veyl then passed both checks
+  (BridgeDev durable job d91ddbbb5fe8424f, exit 0). On-demand mount restore
+  after reboot and locked fetch after intentional cache removal remain
+  deliberate preflight operations, not persistent background work.
+- Exact installed 1.2.0 ELF 3d3470af5a93ade883c57b1e8a4d9be3346ea80d6eafac38e0e5196f780f48a3
+  passed 4 core reliability, 1 transport lifecycle and 2 diagnostic
+  backpressure tests (including actual interrupted OAuth reply, expired
+  request receipt, bounded stalled-body handling, concurrent discovery
+  and blocked/failing trace writer). Separate skill grant/revoke test
+  passed: eight fresh Python cases total, no skips or failures.
+  BridgeDev test job 956c640d-7ce4-48ae-805b-d4b49cb51432.
+- Both historical uncertain receipts record cancel_requested, no exit
+  result, empty stdout/stderr and uncertain job_start/job_cancel audit
+  outcomes. Their prior-boot process identities cannot refer to any live
+  process now; both leases idle. Receipt hashes retained in
+  uncertain-receipts.json. No replay, deletion, cancellation or forced
+  terminal-state rewrite: loss of the original outcome cannot be repaired
+  retrospectively. If a current request loses its response, query the
+  retained owner-scoped request_id before considering identical replay.
+  A missing/expired receipt is not proof of nonexecution; inspect effects
+  first. For a future reproducible transport failure, preserve the audit
+  sequence and exact client error and use existing bounded, redacted
+  opt-in lifecycle diagnostics. A historical cloud connector failure
+  remains unattributed; a successful regression is not proof of permanent
+  absence. No new trace configuration or service restart needed.
+
+No Veyl implementation, dependency, policy, credentials, service
+configuration, Windows worktree or published release changed. Local 1.2.0
+remains active PID 6771, zero unexpected restarts; audit validated.

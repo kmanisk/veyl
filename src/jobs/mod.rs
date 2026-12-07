@@ -55,6 +55,13 @@ use store::Store;
 
 const SHORT_TIMEOUT: u64 = 2;
 pub(crate) const OAUTH_WAIT_MAX: u64 = 2;
+/// Maximum synchronous wait for a static dynamic-command response.
+pub(crate) const STATIC_COMMAND_WAIT_MAX: u64 = 20;
+pub(crate) fn job_wait_seconds(timeout: Option<&serde_json::Value>) -> u64 {
+    timeout.and_then(serde_json::Value::as_u64)
+        .unwrap_or(10)
+        .min(60)
+}
 pub(crate) const TASK_TIMEOUT_DEFAULT: u64 = 120;
 pub(crate) const TASK_OUTPUT_DEFAULT: u64 = config::MAX_OUTPUT as u64;
 pub(crate) const TASK_MEMORY_DEFAULT: u64 = config::default_memory();

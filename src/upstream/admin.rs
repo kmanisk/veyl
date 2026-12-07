@@ -17,7 +17,7 @@ use crate::http::operator::{PolicyFile, policy_sha256, verify_approvals};
 
 pub(crate) const OAUTH_SCOPE_REBIND_MARKER: &str = "@oauth-scope-rebind";
 
-const HELP: &str = "usage: veyl mcp-servers list | status ID | credential-paths ID | probe ID | register-stdio ID /absolute/COMMAND [ARGS...] | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | register-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-recover ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
+const HELP: &str = "usage: veyl mcp-servers list | status ID | credential-paths ID | probe ID | config-plan /absolute/FILE | config-import APPROVAL_JSON SHA256 [APPROVAL_JSON SHA256 ...] | native-plan /absolute/BINARY | register-native ID /absolute/BINARY VERSION | probe-native ID | approve-native ID TOOLS_SHA256 | update-native ID CURRENT_VERSION /absolute/BINARY VERSION | rollback-native ID CURRENT_VERSION RETAINED_VERSION | purge-native ID VERSION | discard-native-stage NAME | register-stdio ID /absolute/COMMAND [ARGS...] | add-stdio ID /absolute/COMMAND [ARGS...] | add-bundle ID /absolute/COMMAND [ARGS...] | add-http ID URL [CONNECT_IP] | register-http ID URL [CONNECT_IP] | enable ID | disable ID | remove ID | restrict CLIENT | grant CLIENT ID TOOL | revoke CLIENT ID TOOL | workspace CLIENT ID ROOT | workspace-folder CLIENT ID ROOT | unworkspace CLIENT ID | oauth-workspace-folder ID ROOT [metadata (REA only)] [--reauthorize [--yes]] | oauth-unworkspace ID [--reauthorize [--yes]] | oauth-signin ID CLIENT | oauth-refresh ID CLIENT | oauth-recover ID CLIENT | oauth-timeshift COUNT|off [--reauthorize [--yes]] [--config PATH]";
 
 pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     if args == ["--help"] {
@@ -65,10 +65,22 @@ pub(crate) fn run(args: &[OsString]) -> Result<(), String> {
     }) {
         configure_oauth_scope(&config, &params)?
     } else {
-        manage(&config, &params)?
+        extension_manage(&config, &params)?
     };
     println!("{result}");
     Ok(())
+}
+
+pub(crate) fn extension_manage(config: &Path, params: &[&str]) -> Result<Value, String> {
+    match params {
+        ["config-plan", source] => super::config_import::plan(Path::new(source)),
+        ["native-plan", source] => {
+            let (identity, _) = super::native::inspect(Path::new(source)).map_err(|_| "Native executable rejected")?;
+            let managed = identity.clone().into_managed();
+            Ok(json!({"source":source,"identity":identity,"managed_identity":managed,"version":managed.version()}))
+        }
+        _ => manage(config, params),
+    }
 }
 
 /// Local CLI only: report provisionable paths, never read or display secrets.
@@ -516,7 +528,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
     if rustix::process::geteuid().is_root() {
         return Err("Use the local unprivileged operator identity".into());
     }
-    let exclusive = !matches!(params, ["list"] | ["status", _] | ["probe", _]);
+    let exclusive = !matches!(params, ["list"] | ["status", _] | ["probe", _] | ["probe-native" | "probe-package", _]);
     let policy = PolicyFile::lock(path, exclusive)?;
     let bytes = policy.bytes()?;
     let settings = parse_clients(path, &bytes)?;
@@ -547,6 +559,15 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             .unwrap_or_default()
             .as_secs()
     };
+    if let [op @ ("probe-native" | "probe-package"), id] = params {
+        if !server_name(id) { return Err("Invalid upstream server identifier".into()); }
+        let record = |phase| audit.record_upstream_change(op, id, None, None, phase, now());
+        record(AuditPhase::Intent).map_err(|_| "Cannot audit native probe")?;
+        let result = settings.upstreams.managed_probe(path, id, *op == "probe-package");
+        record(if result.is_ok() { AuditPhase::Success } else { AuditPhase::Failure })
+            .map_err(|_| "Cannot audit native probe outcome")?;
+        return result;
+    }
     if let ["probe", id] = params {
         if !server_name(id) {
             return Err("Invalid upstream server identifier".into());
@@ -566,6 +587,37 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
         return result;
     }
     let mut document = parse_document(&bytes)?;
+    if let ["config-import", pairs @ ..] = params {
+        return super::config_import::apply(path, &policy, document, (&marker, pending.is_some()), pairs, &audit, now());
+    }
+    if let ["purge-native", id, version] = params {
+        if pending.is_some() { return Err("Recover pending policy before purging".into()); }
+        let (file, _) = super::native::retained(path, id, version).map_err(|_| "Retained native version rejected")?;
+        if document["mcp_servers"].as_object().is_some_and(|servers| servers.values().any(|s|
+            s["command"].as_str().is_some_and(|command| Path::new(command) == file))) {
+            return Err("Cannot purge a registered native version".into());
+        }
+        let record = |phase| audit.record_native_provider_change("purge-native", id, None, version, phase, now());
+        record(AuditPhase::Intent).map_err(|_| "Cannot audit native purge")?;
+        let result = super::native::purge(path, id, version);
+        record(if result.is_ok() { AuditPhase::Success } else { AuditPhase::Failure })
+            .map_err(|_| "Cannot audit native purge outcome")?;
+        result.map_err(|_| "Native purge refused or outcome uncertain")?;
+        return Ok(json!({"id":id,"operation":"purge-native","version":version}));
+    }
+    if let ["discard-native-stage", name] = params {
+        if pending.is_some() { return Err("Recover pending policy before discarding a stage".into()); }
+        if !name.strip_prefix(".mcp-publish-").is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+            return Err("Invalid native stage name".into());
+        }
+        let record = |phase| audit.record_upstream_change("discard-native-stage", "", None, Some(name), phase, now());
+        record(AuditPhase::Intent).map_err(|_| "Cannot audit stage cleanup")?;
+        let result = super::native::discard_stage(path, name);
+        record(if result.is_ok() { AuditPhase::Success } else { AuditPhase::Failure })
+            .map_err(|_| "Cannot audit stage cleanup outcome")?;
+        result.map_err(|_| "Native stage cleanup refused or outcome uncertain")?;
+        return Ok(json!({"operation":"discard-native-stage","stage":name}));
+    }
     if document.get("mcp_servers").is_none() {
         document["mcp_servers"] = json!({});
     }
@@ -581,6 +633,69 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             }
             entry["allowed_server_tools"] = json!({});
             ("restrict", "", Some(*principal), None)
+        }
+        ["register-native", id, source, version] => {
+            if !server_name(id) || !super::native::valid_hash(version) { return Err("Invalid native provider identity".into()); }
+            if servers.contains_key(*id) && pending.is_none() { return Err("Upstream server already exists".into()); }
+            let (command, identity) = super::native::stage(path, id, Path::new(source), version, pending.is_some())
+                .map_err(|_| "Native version staging rejected")?;
+            let mut candidate = json!({"transport":"stdio","command":command,"enabled":false,"native_identity":identity});
+            if let Some(previous) = servers.get(*id) {
+                candidate["registration_id"] = previous["registration_id"].clone();
+                if *previous != candidate { return Err("Native registration recovery mismatch".into()); }
+            } else {
+                candidate["registration_id"] = json!(super::new_registration_id()?);
+            }
+            servers.insert((*id).into(), candidate);
+            ("register-native", *id, None, None)
+        }
+        ["update-native", id, old, source, version] => {
+            if !server_name(id) || !super::native::valid_hash(old) || !super::native::valid_hash(version) || old == version {
+                return Err("Invalid native version transition".into());
+            }
+            let current = settings.upstreams.0.get(*id).and_then(|s| s.native_identity.as_ref()).ok_or("Unknown native provider")?;
+            let published = pending.is_some() && current.version() == *version;
+            if !published && current.version() != *old { return Err("Native current version changed".into()); }
+            let (command, identity) = super::native::stage(path, id, Path::new(source), version, pending.is_some())
+                .map_err(|_| "Native version staging rejected")?;
+            let registration = if published { servers[*id]["registration_id"].clone() } else { json!(super::new_registration_id()?) };
+            let args = servers[*id].get("args").cloned().unwrap_or_else(|| json!([]));
+            servers.insert((*id).into(), json!({"transport":"stdio","command":command,"args":args,"enabled":false,"native_identity":identity,"registration_id":registration}));
+            super::remove_server_grants(&mut document, id);
+            ("update-native", *id, None, None)
+        }
+        ["rollback-native", id, old, version] => {
+            if !server_name(id) || !super::native::valid_hash(old) || !super::native::valid_hash(version) || old == version {
+                return Err("Invalid native version transition".into());
+            }
+            let current = settings.upstreams.0.get(*id).and_then(|s| s.native_identity.as_ref()).ok_or("Unknown native provider")?;
+            let published = pending.is_some() && current.version() == *version;
+            if !published && current.version() != *old { return Err("Native current version changed".into()); }
+            let (command, identity) = super::native::retained(path, id, version).map_err(|_| "Retained native version rejected")?;
+            let registration = if published { servers[*id]["registration_id"].clone() } else { json!(super::new_registration_id()?) };
+            let args = servers[*id].get("args").cloned().unwrap_or_else(|| json!([]));
+            servers.insert((*id).into(), json!({"transport":"stdio","command":command,"args":args,"enabled":false,"native_identity":identity,"registration_id":registration}));
+            super::remove_server_grants(&mut document, id);
+            ("rollback-native", *id, None, None)
+        }
+        [op @ ("approve-native" | "approve-package"), id, digest] => {
+            if !server_name(id) || !super::native::valid_hash(digest) { return Err("Invalid native approval identity".into()); }
+            let bundle = *op == "approve-package";
+            let server = settings.upstreams.0.get(*id).filter(|s| if bundle {s.bundle_sha256.is_some()}else{s.native_identity.is_some()}).ok_or("Unknown managed provider")?;
+            let published = pending.is_some() && !server.disabled && server.native_tools_sha256.as_deref() == Some(*digest);
+            if !published {
+                if !server.disabled { return Err("Disable native provider before reapproval".into()); }
+                let record = |phase| audit.record_upstream_change(if bundle {"probe-package"}else{"probe-native"}, id, None, None, phase, now());
+                record(AuditPhase::Intent).map_err(|_| "Cannot audit native approval probe")?;
+                let probe = settings.upstreams.managed_probe(path, id, bundle);
+                let matches = probe.as_ref().is_ok_and(|result| result["tools_sha256"] == *digest);
+                record(if matches { AuditPhase::Success } else { AuditPhase::Failure }).map_err(|_| "Cannot audit native approval probe outcome")?;
+                if !matches { return Err("Native tool inventory approval mismatch".into()); }
+            }
+            let candidate = servers.get_mut(*id).ok_or("Unknown native provider")?;
+            candidate[if bundle {"bundle_tools_sha256"}else{"native_tools_sha256"}] = json!(digest);
+            candidate["enabled"] = json!(true);
+            (*op, *id, None, None)
         }
         [
             op @ ("register-stdio" | "register-http" | "add-stdio" | "add-bundle" | "add-http"),
@@ -628,8 +743,15 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             (*op, *id, None, None)
         }
         [op @ ("enable" | "disable"), id] => {
-            servers.get_mut(*id).ok_or("Unknown upstream server")?["enabled"] =
-                json!(*op == "enable");
+            let server = servers.get_mut(*id).ok_or("Unknown upstream server")?;
+            let native = server.get("native_identity").is_some();
+            let bundle = server.get("bundle_sha256").is_some();
+            if (native || bundle) && *op == "enable" { return Err("Explicit managed tool inventory approval required".into()); }
+            server["enabled"] = json!(*op == "enable");
+            if native || bundle {
+                server.as_object_mut().ok_or("Invalid managed provider")?.remove(if bundle {"bundle_tools_sha256"}else{"native_tools_sha256"});
+                super::remove_server_grants(&mut document, id);
+            }
             (*op, *id, None, None)
         }
         [op @ ("workspace" | "workspace-folder"), principal, id, root] => {
@@ -676,6 +798,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
             ("unworkspace", *id, Some(*principal), None)
         }
         ["remove", id] => {
+            if servers.get(*id).is_some_and(|s|s.get("bundle_sha256").is_some()) {return Err("Use reviewed package uninstall".into());}
             if servers.remove(*id).is_none() && policy.pending_client()?.is_none() {
                 return Err("Unknown upstream server".into());
             }
@@ -725,7 +848,13 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
         return Err("Invalid upstream server identifier".into());
     }
     policy.commit_edit(&document, &marker, |phase| {
-        audit.record_upstream_change(op, id, client, tool, phase, now())
+        match params {
+            ["register-native", _, _, version] => audit.record_native_provider_change(op, id, None, version, phase, now()),
+            ["update-native", _, old, _, version] | ["rollback-native", _, old, version] =>
+                audit.record_native_provider_change(op, id, Some(old), version, phase, now()),
+            ["approve-native", _, digest] => audit.record_native_provider_change(op, id, None, digest, phase, now()),
+            _ => audit.record_upstream_change(op, id, client, tool, phase, now()),
+        }
     })?;
     Ok(json!({"id":id,"operation":op,"client":client,"tool":tool}))
 }

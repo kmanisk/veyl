@@ -454,12 +454,12 @@ class MarketplaceInstallerTests(unittest.TestCase):
         # Install real Rust Anything v4.1.0 from official GitHub release + real REA 6.10.1 from npm!
         st1, _, b1 = self.f.request(self.f.admin, "POST", "/api/dashboard/marketplace/install", {"id": "rust-anything", "confirm": True}, **self.headers)
         self.assertEqual(st1, 200, b1)
-        op_rust = self.wait_op(json.loads(b1)["op_id"], timeout=60.0)
+        op_rust = self.wait_op(json.loads(b1)["op_id"], timeout=150.0)
         self.assertEqual(op_rust["phase"], "ready", op_rust)
 
         st2, _, b2 = self.f.request(self.f.admin, "POST", "/api/dashboard/marketplace/install", {"id": "rea", "confirm": True}, **self.headers)
         self.assertEqual(st2, 200, b2)
-        op_rea = self.wait_op(json.loads(b2)["op_id"], timeout=90.0)
+        op_rea = self.wait_op(json.loads(b2)["op_id"], timeout=150.0)
         self.assertEqual(op_rea["phase"], "ready", op_rea)
 
         # Grant explicit tools on both real providers + verify Broad YOLO state layout passes!
@@ -596,7 +596,7 @@ try {
     pending.set(id, {res, rej, t}); ws.send(JSON.stringify({id, method, params}));
   });
   const ev = async expr => {
-    const r = await send("Runtime.evaluate", {expression: expr, returnByValue: true});
+    const r = await send("Runtime.evaluate", {expression: expr, returnByValue: true, awaitPromise: true});
     if (r.exceptionDetails) throw Error("JS error: " + JSON.stringify(r.exceptionDetails));
     return r.result.value;
   };
@@ -609,9 +609,14 @@ try {
   assert.ok(await ev("Array.from(document.querySelectorAll('#verified-providers article[data-recipe=rust-anything] button')).some(b => b.textContent === 'Install')"));
   assert.ok(await ev("Array.from(document.querySelectorAll('#catalog-cards article[data-entry=rea] button')).some(b => b.textContent === 'Install')"));
   await ev("document.querySelector('nav a[href=\"#clients\"]').click()");
-  await until(() => ev("document.querySelectorAll('#native-grant-grid input[type=checkbox]').length === 84"));
+  const inventory = await ev("request('status').then(s=>s.all_tools.map(t=>typeof t==='string'?t:t.name).sort())");
+  assert.ok(inventory.length >= 99, "native catalog unexpectedly shrank");
+  const sensitive = ["batch_read","worker_inbox","review_run","rewind","rewind_restore","rewind_clear"].sort();
+  assert.deepEqual(inventory.filter(n=>sensitive.includes(n)),sensitive);
+  await until(() => ev("document.querySelectorAll('#native-grant-grid input[type=checkbox]').length") .then(n=>n===inventory.length));
+  assert.deepEqual(await ev("Array.from(document.querySelectorAll('#native-grant-grid input[type=checkbox]'),b=>b.value).sort()"),inventory);
   await ev("document.querySelector('#grant-all-safe').click()");
-  assert.equal(await ev("document.querySelectorAll('#native-grant-grid input[type=checkbox]:checked').length"), 78);
+  assert.deepEqual(await ev("Array.from(document.querySelectorAll('#native-grant-grid input[type=checkbox]:checked'),b=>b.value).sort()"),inventory.filter(n=>!sensitive.includes(n)));
   assert.equal(await ev("Array.from(document.querySelectorAll('#native-grant-grid input[type=checkbox]')).filter(b=>(b.value.startsWith('rewind') || ['worker_inbox','review_run','batch_read'].includes(b.value)) && b.checked).length"),0);
   await ev("document.querySelector('nav a[href=\"#servers\"]').click()");
   assert.ok(await ev("!!document.querySelector('#upstream-bulk-card') && !!document.querySelector('#server-add')"));
@@ -619,7 +624,8 @@ try {
 } finally {
   if (ws) ws.close();
   child.kill("SIGTERM");
-  await rm(profile, {recursive: true, force: true});
+  if (child.exitCode === null && child.signalCode === null) await Promise.race([new Promise(r=>child.once("exit",r)),delay(3000)]);
+  await rm(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
 }
 """
         cdp = subprocess.run(

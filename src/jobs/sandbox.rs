@@ -531,6 +531,12 @@ pub(crate) fn upstream_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
     } else {
         (None, args)
     };
+    let (reviewed_bundle, args) = if args.first().is_some_and(|v| v == "--bundle-sha256") {
+        let hash = args.get(1).and_then(|v|v.to_str()).ok_or_else(unsupported)?;
+        let handle = bundle.as_ref().ok_or_else(unsupported)?;
+        if hash.len()!=64 || crate::upstream::bundle_identity::digest(handle)? != hash {return Err(unsupported());}
+        (true,&args[2..])
+    } else {(false,args)};
     let (workspace, args) = if args.first().is_some_and(|v| v == "--workspace-input") {
         if bundle.is_none() || args.len() < 7 {
             return Err(unsupported());
@@ -557,8 +563,22 @@ pub(crate) fn upstream_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
     } else {
         (None, args)
     };
+    let (native, args) = if args.first().is_some_and(|v| v == "--native-identity") {
+        let raw = args.get(1).and_then(|value| value.to_str()).ok_or_else(unsupported)?;
+        if raw.len() > 256 || bundle.is_some() || workspace.is_some() || scratch.is_some() {
+            return Err(unsupported());
+        }
+        let identity: crate::upstream::native::Identity = serde_json::from_str(raw)?;
+        (Some(identity), &args[2..])
+    } else {
+        (None, args)
+    };
+    if reviewed_bundle && (workspace.is_some() || scratch.is_some() || native.is_some()) {return Err(unsupported());}
     let (program, args) = args.split_first().ok_or_else(unsupported)?;
     let program = Path::new(program);
+    if native.is_some() && !crate::upstream::native::safe_args(args) {
+        return Err(unsupported());
+    }
     let canonical = program.canonicalize()?;
     check_inherited_fds()?;
     rustix::thread::set_no_new_privs(true)?;
@@ -579,7 +599,12 @@ pub(crate) fn upstream_worker(args: &[std::ffi::OsString]) -> io::Result<()> {
     if let Some(workspace) = workspace {
         super::upstream_workspace::mount(&mut sandbox, workspace)?;
     }
-    let executable = if canonical.starts_with(BIN) {
+    let executable = if let Some(identity) = native {
+        let verified = identity.verify(program)?;
+        sandbox.pass("--ro-bind-fd", &verified)?;
+        sandbox.command.arg("/upstream/server");
+        OsStr::new("/upstream/server")
+    } else if canonical.starts_with(BIN) {
         canonical.as_os_str()
     } else {
         if program != canonical {

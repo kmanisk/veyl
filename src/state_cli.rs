@@ -292,6 +292,10 @@ impl Inventory {
                                 && path[2] == "bin"))
                             && metadata.st_mode & 0o7077 == 0
                             && metadata.st_nlink == 1
+                            && verified_elf(dir, name, &child))
+                        || (!self.bundle_root && path.len() == 1 && path[0] == "native-versions"
+                            && name.to_str().is_ok_and(crate::upstream::native::valid_version_name)
+                            && metadata.st_mode & 0o7777 == 0o500 && metadata.st_nlink == 1
                             && verified_elf(dir, name, &child)) =>
                 {
                     if let Some(objects) = &mut self.objects {

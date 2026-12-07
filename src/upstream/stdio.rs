@@ -23,12 +23,15 @@ impl Process {
         bundle: Option<&std::path::Path>,
         workspace: Option<&super::workspace::Input>,
         scratch: Option<&str>,
+        native: Option<&super::native::Identity>,
+        bundle_sha256: Option<&str>,
     ) -> io::Result<Self> {
         let mut worker = Command::new(std::env::current_exe()?);
         worker.arg("--mcp-upstream-worker");
         if let Some(bundle) = bundle {
             worker.arg("--runtime-bundle").arg(bundle);
         }
+        if let Some(hash) = bundle_sha256 { worker.arg("--bundle-sha256").arg(hash); }
         if let Some(input) = workspace {
             worker
                 .arg("--workspace-input")
@@ -40,6 +43,9 @@ impl Process {
         }
         if let Some(path) = scratch {
             worker.arg("--crate-scratch").arg(path);
+        }
+        if let Some(identity) = native {
+            worker.arg("--native-identity").arg(serde_json::to_string(identity)?);
         }
         let mut child = worker
             .arg(command)

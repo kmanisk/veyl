@@ -267,8 +267,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::SkillsRead => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"Read an authorized instruction package without executing it",
-  "inputSchema":{"additionalProperties":false,"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"},
+  "description":"Read an authorized instruction package or a pinned managed text resource without executing it",
+  "inputSchema":{"additionalProperties":false,"properties":{"name":{"type":"string"},"path":{"type":"string","maxLength":1024}},"required":["name"],"type":"object"},
   "name":"skills_read"
 }"#
         }

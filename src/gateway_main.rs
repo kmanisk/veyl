@@ -6,6 +6,8 @@ mod boot_clock;
 mod cloudflare;
 mod connector;
 #[cfg(target_os = "linux")]
+mod extensions;
+#[cfg(target_os = "linux")]
 mod file_access;
 #[cfg(target_os = "linux")]
 mod goals;
@@ -94,7 +96,7 @@ const HELP: &str = "Veyl — local-first MCP gateway
 
 Use veyl help <command> for options, or veyl help advanced.";
 const ADVANCED_HELP: &str = "Advanced commands (existing aliases remain supported):
-  mode, service, update, skills, mcp-servers, marketplace
+  mode, service, update, skills, mcp-servers, marketplace, extensions
   audit, diagnostics, state, protected-paths
   serve, login, logout, oauth, setup, init, run, portable
   dashboard, monitor, connector, platform, platform-probe, http
@@ -174,6 +176,7 @@ fn main() {
                     | "skills"
                     | "mcp-servers"
                     | "marketplace"
+                    | "extensions"
                     | "state"
                     | "serve"
                     | "protected-paths"

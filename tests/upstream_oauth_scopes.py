@@ -126,7 +126,32 @@ class OAuthScopes(pf.ProductFeatures):
         # Preserve exact per-tool grants for the secondary client; exercise the
         # compatibility alias resolver only with an explicitly server-wide grant.
         del self.doc["clients"][0]["allowed_server_tools"]
-        self.write_config()
+        if os.environ.get("VEYL_TEST_REVIEWED_REMOTE")=="1":
+            definition=self.doc.pop("mcp_servers")["oauth"]
+            clients=json.loads(json.dumps(self.doc["clients"]))
+            for client in self.doc["clients"]:
+                client.pop("allowed_servers",None);client.pop("allowed_server_tools",None)
+            self.write_config()
+            manifest=self.base/"remote-import.json"
+            definition.update(trust="private")
+            manifest.write_text(json.dumps({"mcpServers":{"oauth":definition}}));manifest.chmod(0o600)
+            plan=json.loads(self.cli("mcp-servers","config-plan",str(manifest)))["entries"][0]
+            self.assertEqual(plan["status"],"ready",plan)
+            self.cli("mcp-servers","config-import",plan["approval"],plan["sha256"])
+            stored=json.loads(self.config.read_text())
+            self.assertFalse(stored["mcp_servers"]["oauth"]["enabled"])
+            self.assertEqual(stored["mcp_servers"]["oauth"]["remote_trust"],"private")
+            self.assertEqual(exchanges,[]);self.assertEqual(seen,[])
+            paths=json.loads(self.cli("mcp-servers","credential-paths","oauth"))
+            self.assertIsNone(paths["token"])
+            scoped=type(self.base)(paths["ca"]);scoped.write_bytes(ca.read_bytes());scoped.chmod(0o600)
+            # Explicit fixture operator grants preserve the original test's
+            # legacy alias coverage. No imported client grants are reused.
+            self.doc=stored;self.doc["clients"]=clients;self.write_config()
+            self.cli("mcp-servers","enable","oauth")
+            self.doc=json.loads(self.config.read_text())
+        else:
+            self.write_config()
         def invoke(op):
             return [pf.BIN,"mcp-servers",op,"oauth","primary","--config",self.config]
         def signin(expected, cancel=False, bad_state=False, bad_issuer=False, bad_pkce=False,

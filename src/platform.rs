@@ -20,6 +20,12 @@ pub fn report() -> Value {
             "sandbox_jobs": linux, "pty": linux, "systemd": linux,
             "dashboard": linux, "timeshift": linux, "upstream_mcp": linux
         },
+        "extensions": {
+            "local_skills":linux,"native_provider":linux,"reviewed_npm":linux,
+            "reviewed_pypi":linux,"pinned_https":linux,"operator_dashboard":linux,
+            "windows_standard_execution":false,
+            "native_nonlinux_acceptance_required":!linux
+        },
         "note":"Compiled feature inventory, not a runtime security or parity certification."
     })
 }
@@ -38,11 +44,30 @@ mod tests {
         let report = report();
         let features = report["linux_features"].as_object().unwrap();
         assert_eq!(features.len(), 8);
-        assert!(features.values().all(|v| v.as_bool() == Some(LINUX_BASELINE)));
-        assert_eq!(report["stage"], if LINUX_BASELINE {
-            "linux_baseline"
-        } else {
-            "experimental_port_bootstrap"
-        });
+        let extensions = report["extensions"].as_object().unwrap();
+        for key in [
+            "local_skills",
+            "native_provider",
+            "reviewed_npm",
+            "reviewed_pypi",
+            "pinned_https",
+            "operator_dashboard",
+        ] {
+            assert_eq!(extensions[key], json!(LINUX_BASELINE));
+        }
+        assert_eq!(extensions["windows_standard_execution"], json!(false));
+        assert!(
+            features
+                .values()
+                .all(|v| v.as_bool() == Some(LINUX_BASELINE))
+        );
+        assert_eq!(
+            report["stage"],
+            if LINUX_BASELINE {
+                "linux_baseline"
+            } else {
+                "experimental_port_bootstrap"
+            }
+        );
     }
 }

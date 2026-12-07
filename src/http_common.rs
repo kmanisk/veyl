@@ -2,6 +2,7 @@
 use crate::core::credential::token_digest;
 use hyper::header::{HeaderMap, HeaderValue};
 
+pub mod event_log;
 pub mod oauth;
 #[cfg(target_os = "linux")]
 pub mod oauth_http;

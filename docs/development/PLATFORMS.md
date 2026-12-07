@@ -1,5 +1,13 @@
 # Windows and Android platform foundation
 
+## Future TODO — optional Termux MCP fallback (2026-12-06)
+
+- [ ] After the current Windows milestone, evaluate [TecnicalBot/termux-mcp](https://github.com/TecnicalBot/termux-mcp) as an optional external MCP adapter for Android/Termux if native Veyl functionality is impractical or insufficient.
+- Prefer the existing Rust Android adapter where feasible: earlier native Rust/Cargo builds worked on Termux/Bionic under Waydroid. Current release compatibility and real ARM64 Android support still require verification; do not assume Linux sandboxing or root authority on Android.
+- Before adopting the fallback, review its source, license, maintenance, command and device permissions, authentication, process cleanup and resource usage. Reuse Veyl's upstream MCP integration with explicit grants, rather than fork or replace the shared Rust core. Verify on a real non-root Android device and fail closed on unsupported capabilities.
+
+Deferred research only. No dependency, installation, integration or change to the active Windows roadmap is authorized by this TODO.
+
 ## Android HTTP preview
 
 Use the native5 debug binary in Termux. Create fresh private state with android-init veyl-android-preview, then android-add-client veyl-android-preview local platform_info,read_file,list_directory,file_info, and android-serve veyl-android-preview 7339. Keep the generated local bearer token private. Place test text files in ~/veyl-android-preview/workspaces/local. Server binds 127.0.0.1 only. Stop with Ctrl-C. No ChatGPT cloud connector or public route configured. For reproducible disposable acceptance run tests/android_http.py with the native gateway path. See STATUS.md for scope and limitations.

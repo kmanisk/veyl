@@ -43,6 +43,12 @@ class PlatformProbe(unittest.TestCase):
         info=run("platform")
         self.assertEqual(info.returncode,0,info.stderr)
         data=json.loads(info.stdout)
+        extensions=data["extensions"]
+        enabled=data["os"]=="linux" and data["arch"]=="x86_64"
+        for name in ("local_skills","native_provider","reviewed_npm","reviewed_pypi","pinned_https","operator_dashboard"):
+            self.assertEqual(extensions[name],enabled)
+        self.assertFalse(extensions["windows_standard_execution"])
+        self.assertEqual(extensions["native_nonlinux_acceptance_required"],not enabled)
         r=rpc()
         self.assertEqual(r[0]["error"]["code"],-32000)
         self.assertEqual(r[1]["result"]["protocolVersion"],"2025-11-25")

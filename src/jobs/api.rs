@@ -468,11 +468,7 @@ impl Jobs {
                 }
             }
             Tool::JobWait => {
-                let timeout_secs = args
-                    .get("timeout_seconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(10)
-                    .min(60);
+                let timeout_secs = super::job_wait_seconds(args.get("timeout_seconds"));
                 drop(_transaction);
                 let final_receipt =
                     self.wait_for_end(owner, id, Duration::from_secs(timeout_secs))?;
@@ -686,9 +682,9 @@ impl Jobs {
         } else if task && policy.oauth_family {
             number("wait_seconds", super::OAUTH_WAIT_MAX, 0, super::OAUTH_WAIT_MAX)?
         } else if task {
-            number("wait_seconds", 15, 0, 60)?.min(20)
+            number("wait_seconds", 15, 0, 60)?.min(super::STATIC_COMMAND_WAIT_MAX)
         } else if policy.oauth_family { timeout.saturating_add(2).min(2) } else {
-            timeout.saturating_add(2).min(20)
+            timeout.saturating_add(2).min(super::STATIC_COMMAND_WAIT_MAX)
         };
         let cwd = match args.get("cwd") {
             None => None,

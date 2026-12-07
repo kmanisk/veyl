@@ -591,7 +591,7 @@ impl State {
             .is_some_and(|d| d.clock(Instant::now()).is_err())
         {
             audit("clock_discontinuity");
-            eprintln!("Veyl OAuth: host clock changed unexpectedly; synchronize the clock and restart Veyl. Existing security checks remain enforced.");
+            crate::http_common::event_log::optional("Veyl OAuth: host clock changed unexpectedly; synchronize the clock and restart Veyl. Existing security checks remain enforced.".into());
             self.fail_storage();
             return false;
         }
@@ -718,7 +718,7 @@ fn tokens(t: Tokens) -> Reply {
 }
 fn audit(event: &'static str) {
     // Preview diagnostics only. Never log raw inputs, redirect, handle, or token.
-    eprintln!("OAUTH_PREVIEW_EVENT={event}");
+    crate::http_common::event_log::optional(format!("OAUTH_PREVIEW_EVENT={event}"));
 }
 
 fn decode_component(raw: &str) -> Option<String> {

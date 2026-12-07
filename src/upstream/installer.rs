@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 mod transaction;
+mod download;
+pub(crate) mod locked_packages;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -253,6 +255,8 @@ pub(crate) struct InstallRequest {
     pub args: Option<Vec<String>>,
     #[serde(default)]
     pub update: bool,
+    #[serde(skip)]
+    reviewed_previous: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -672,159 +676,10 @@ fn validate_version(ver: &str) -> Result<(), String> {
 }
 
 fn validate_download_url(raw: &str) -> Result<bool, String> {
-    // Scoped npm artifacts legitimately contain '@' in the registry path.
-    // Retain the original rejection everywhere else, including userinfo.
-    let scoped_registry_path = raw
-        .strip_prefix("https://registry.npmjs.org/@")
-        .is_some_and(|path| !path.contains('@') && !path.contains('\\'));
-    if raw.len() > 1024
-        || raw.is_empty()
-        || raw.chars().any(char::is_control)
-        || raw.contains(char::is_whitespace)
-        || (raw.contains('@') && !scoped_registry_path)
-    {
-        return Err("Invalid artifact URL".into());
-    }
-    if let Some(rest) = raw.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() || host == "localhost" {
-            return Err("Invalid HTTPS host".into());
-        }
-        return Ok(false);
-    }
-    if let Some(rest) = raw.strip_prefix("http://127.0.0.1:") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let port: u16 = authority
-            .parse()
-            .map_err(|_| "Loopback test URL requires numeric port")?;
-        if port == 0 {
-            return Err("Invalid loopback port".into());
-        }
-        return Ok(true);
-    }
-    Err(
-        "Artifact URLs must use HTTPS (or isolated http://127.0.0.1:<port> loopback for tests)"
-            .into(),
-    )
+    download::validate(raw)
 }
 
-fn fetch_bytes(
-    url: &str,
-    limit: usize,
-    cancelled: &AtomicBool,
-    child_pid: &AtomicI32,
-    bytes_counter: &AtomicU64,
-    total_counter: &AtomicU64,
-) -> Result<Vec<u8>, String> {
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("Operation cancelled".into());
-    }
-    let loopback = validate_download_url(url)?;
-    if !loopback && total_counter.load(Ordering::Relaxed) == 0 {
-        // Unknown total size until headers/transfer complete cleanly.
-        total_counter.store(0, Ordering::Relaxed);
-    }
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_clear();
-    if loopback {
-        cmd.args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--noproxy",
-            "*",
-            "--max-redirs",
-            "0",
-            "--proto",
-            "=http",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "60",
-            "--user-agent",
-            "Veyl-installer",
-            "--url",
-            url,
-        ]);
-    } else {
-        cmd.args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "120",
-            "--user-agent",
-            "Veyl-installer",
-            "--url",
-            url,
-        ]);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| "Failed to execute curl downloader (/usr/bin/curl required)".to_owned())?;
-    child_pid.store(child.id() as i32, Ordering::Relaxed);
-    let mut stdout = child.stdout.take().ok_or("Missing curl stdout")?;
-    let mut stderr = child.stderr.take();
-
-    let mut out = Vec::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            child_pid.store(0, Ordering::Relaxed);
-            return Err("Operation cancelled".into());
-        }
-        let n = stdout
-            .read(&mut buf)
-            .map_err(|_| "Download interrupted while reading response")?;
-        if n == 0 {
-            break;
-        }
-        if out.len() + n > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            child_pid.store(0, Ordering::Relaxed);
-            return Err("Artifact exceeded maximum allowed download size".into());
-        }
-        out.extend_from_slice(&buf[..n]);
-        bytes_counter.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    let status = child
-        .wait()
-        .map_err(|_| "Failed waiting for downloader exit")?;
-    child_pid.store(0, Ordering::Relaxed);
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("Operation cancelled".into());
-    }
-    if !status.success() {
-        let mut err_buf = Vec::new();
-        if let Some(se) = stderr.take() {
-            let _ = se.take(512).read_to_end(&mut err_buf);
-        }
-        let msg = String::from_utf8_lossy(&err_buf).trim().to_owned();
-        return Err(if msg.is_empty() {
-            "Download failed".into()
-        } else {
-            format!("Download failed: {msg}")
-        });
-    }
-    Ok(out)
-}
+use download::fetch as fetch_bytes;
 
 fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<String, String> {
     let norm = expected_hex.trim().to_ascii_lowercase();
@@ -1623,6 +1478,7 @@ struct PreparedBundle {
     is_skill: bool,
     skill_name: Option<String>,
     skill_document: Option<String>,
+    bundle_sha256: Option<String>,
 }
 
 fn parse_req_kind_and_package(
@@ -1774,6 +1630,7 @@ fn stage_npm(
             }
             let meta_bytes = fetch_bytes(
                 &format!("{base}/{encoded}/{version}"),
+                req.registry_url.as_deref(),
                 8 * 1024 * 1024,
                 cancelled,
                 child_pid,
@@ -1809,6 +1666,7 @@ fn stage_npm(
     }
     let root_tgz = fetch_bytes(
         &tarball_url,
+        if root_is_direct { req.url.as_deref() } else { req.registry_url.as_deref() },
         MAX_DOWNLOAD_BYTES,
         cancelled,
         child_pid,
@@ -1881,6 +1739,7 @@ fn stage_npm(
             let enc = dep_name.replace('/', "%2f");
             let dep_doc_bytes = fetch_bytes(
                 &format!("{base}/{enc}"),
+                req.registry_url.as_deref(),
                 16 * 1024 * 1024,
                 cancelled,
                 child_pid,
@@ -1905,6 +1764,7 @@ fn stage_npm(
                 .ok_or_else(|| format!("Missing integrity SRI for {dep_name}@{chosen}"))?;
             let dep_tgz = fetch_bytes(
                 dep_url,
+                req.registry_url.as_deref(),
                 MAX_DOWNLOAD_BYTES,
                 cancelled,
                 child_pid,
@@ -1985,6 +1845,7 @@ fn stage_npm(
         is_skill: false,
         skill_name: None,
         skill_document: None,
+        bundle_sha256: None,
     })
 }
 
@@ -2095,6 +1956,7 @@ fn stage_pypi(
         };
         let meta_bytes = fetch_bytes(
             &meta_url,
+            req.registry_url.as_deref(),
             8 * 1024 * 1024,
             cancelled,
             child_pid,
@@ -2128,6 +1990,7 @@ fn stage_pypi(
         }
         let whl_bytes = fetch_bytes(
             whl_url,
+            req.registry_url.as_deref(),
             MAX_DOWNLOAD_BYTES,
             cancelled,
             child_pid,
@@ -2214,6 +2077,7 @@ fn stage_pypi(
         is_skill: false,
         skill_name: None,
         skill_document: None,
+        bundle_sha256: None,
     })
 }
 
@@ -2257,6 +2121,7 @@ fn stage_binary(
     }
     let raw = fetch_bytes(
         url,
+        req.url.as_deref(),
         MAX_DOWNLOAD_BYTES,
         cancelled,
         child_pid,
@@ -2353,6 +2218,7 @@ fn stage_binary(
         is_skill: false,
         skill_name: None,
         skill_document: None,
+        bundle_sha256: None,
     })
 }
 
@@ -2395,6 +2261,7 @@ fn stage_skill(
     }
     let raw = fetch_bytes(
         url,
+        req.url.as_deref(),
         MAX_DOWNLOAD_BYTES,
         cancelled,
         child_pid,
@@ -2478,6 +2345,7 @@ fn stage_skill(
         is_skill: true,
         skill_name: Some(skill_name),
         skill_document: Some(parsed.document),
+        bundle_sha256: None,
     })
 }
 
@@ -2632,6 +2500,9 @@ fn commit_skill_install(
         .skills
         .as_ref()
         .ok_or("Skills store (skills_dir) is not configured in clients.json")?;
+    if policy.pending_client()?.is_some() || skills.is_managed(skill_name) {
+        return Err("Resolve pending policy or use managed skill lifecycle".into());
+    }
     let ledger = settings
         .audit_log
         .as_deref()
@@ -2721,6 +2592,9 @@ pub(crate) fn configure(
         .and_then(|s| s.get_mut(&target_id))
         .ok_or("Provider is not registered in mcp_servers")?;
 
+    if server.get("bundle_sha256").is_some() {
+        return Err("Use the reviewed package lifecycle for this provider".into());
+    }
     if let Some(fam_raw) = families {
         if target_id != "rea" {
             return Err("Tool families configuration applies to REA".into());
@@ -2770,7 +2644,9 @@ pub(crate) fn configure(
     }))
 }
 
-pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
+pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> { uninstall_inner(config,raw_id,None) }
+
+fn uninstall_inner(config: &Path, raw_id: &str, reviewed: Option<&str>) -> Result<Value, String> {
     let target_id = if server_name(raw_id) {
         raw_id.to_owned()
     } else {
@@ -2781,9 +2657,9 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
     transaction::require_no_journal(&state_root)?;
     let installs_root = state_root.join("upstream-installs");
     let receipt_path = installs_root.join(format!("{target_id}.json"));
-    let receipt = fs::read(&receipt_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<InstallReceipt>(&b).ok());
+    let receipt = if reviewed.is_some() {
+        transaction::read_json::<InstallReceipt>(&installs_root,&format!("{target_id}.json"))?
+    } else { fs::read(&receipt_path).ok().and_then(|b| serde_json::from_slice::<InstallReceipt>(&b).ok()) };
 
     let policy = PolicyFile::lock(config, true)?;
     let bytes = policy.bytes()?;
@@ -2796,6 +2672,24 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
     let audit = AuditSink::open_with_limits(ledger, settings.audit_limits)
         .map_err(|_| "Uninstall requires a healthy audit ledger")?;
 
+    let mut document = parse_document(&bytes)?;
+    let current = document["mcp_servers"].get(&target_id);
+    let managed_receipt = receipt.as_ref().filter(|r|r.provenance.as_deref().is_some_and(|p|p.starts_with("veyl-reviewed-package-v1:")));
+    let managed = managed_receipt.is_some() || current.is_some_and(|s|s.get("bundle_sha256").is_some());
+    let mut reviewed_identity = None;
+    if managed || reviewed.is_some() {
+        let old=reviewed.ok_or("Use reviewed package uninstall with exact lock digest")?;
+        let r=managed_receipt.filter(|r|r.digest==old).ok_or("Reviewed package receipt changed")?;
+        let bundle=state_root.join("upstream-bundles").join(&target_id);
+        if current.is_some_and(|s|s["bundle_sha256"].as_str()!=r.provenance.as_deref().and_then(|p|p.strip_prefix("veyl-reviewed-package-v1:"))) {return Err("Reviewed registration identity changed".into());}
+        if transaction::identity(&state_root.join("upstream-bundles").join(format!(".backup-{target_id}")))?.is_some() {return Err("Unexpected backup; recover before uninstall".into());}
+        reviewed_identity=transaction::identity(&bundle)?;
+        if reviewed_identity.is_some() {
+            let fd=open_absolute_dir(&bundle).map_err(|_|"Unsafe reviewed bundle")?;
+            let hash=super::bundle_identity::digest(&fd).map_err(|_|"Unsafe reviewed bundle")?;
+            if r.provenance.as_deref()!=Some(format!("veyl-reviewed-package-v1:{hash}").as_str()){return Err("Reviewed bundle content changed".into());}
+        } else if current.is_some(){return Err("Reviewed bundle missing".into());}
+    }
     if let Some(ref r) = receipt
         && r.kind == "skill"
     {
@@ -2813,6 +2707,9 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
                     now_secs(),
                 )
                 .map_err(|_| "Cannot audit skill uninstall")?;
+            if skills.is_managed(skill_name) {
+                return Err("Use managed skill lifecycle".into());
+            }
             let _ = skills.remove(skill_name);
             audit
                 .record_skill_change(
@@ -2827,7 +2724,6 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
         return Ok(json!({"id": target_id, "uninstalled": true}));
     }
 
-    let mut document = parse_document(&bytes)?;
     if let Some(servers) = document
         .get_mut("mcp_servers")
         .and_then(Value::as_object_mut)
@@ -2846,6 +2742,11 @@ pub(crate) fn uninstall(config: &Path, raw_id: &str) -> Result<Value, String> {
             now_secs(),
         )
     })?;
+    if reviewed.is_some() {
+        if let Some(identity)=reviewed_identity {transaction::remove_tree(&state_root.join("upstream-bundles").join(&target_id),identity)?;}
+        transaction::remove_record(&installs_root,&format!("{target_id}.json"))?;
+        return Ok(json!({"id":target_id,"uninstalled":true}));
+    }
     remove_dir_tree_safe(&state_root.join("upstream-bundles").join(&target_id));
     remove_dir_tree_safe(
         &state_root

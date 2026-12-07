@@ -42,7 +42,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
     if rustix::process::geteuid().is_root() {
         return Err("Use the local unprivileged operator identity".into());
     }
-    let exclusive = !matches!(params, ["list"] | ["read", _]);
+    let exclusive = !matches!(params, ["list"] | ["read", _] | ["read", _, _]);
     let policy = PolicyFile::lock(path, exclusive)?;
     let bytes = policy.bytes()?;
     let settings = parse_clients(path, &bytes)?;
@@ -59,6 +59,7 @@ pub(crate) fn manage(path: &Path, params: &[&str]) -> Result<Value, String> {
     match params {
         ["list"] => return Ok(json!({"skills": skills.catalog()?})),
         ["read", name] => return Ok(json!({"name":name,"document":skills.read(name)?.document})),
+        ["read", name, resource] => return Ok(json!({"name":name,"document":skills.read_resource(name,resource)?})),
         _ => {}
     }
     let ledger = settings

@@ -268,6 +268,9 @@ pub(super) fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "skills") {
         return skills_cli::run(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "extensions") {
+        return crate::extensions::run(&args[1..]);
+    }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|arg| arg == "--broad-exec") {
         return jobs::broad::exec(&args[1..])
