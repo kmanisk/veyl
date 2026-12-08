@@ -1,5 +1,35 @@
 # Gate 3d status
 
+## Veyl 1.3.4 — Linux maintenance release (2026-12-08)
+
+Qualified release source/tag: `6c969fb86ca40e21d90cd1dd2640c126e5592dff`.
+Version-only increment after accepted maintenance commit `bcc3cd6`; no
+Rust implementation or dependency changes. Both guarded release builds,
+235 + 235 Rust tests, both warning-denied Clippy profiles, and 327
+integration cases across 69 suites passed with zero skips; all 15 locked
+M8 pins and 475 source-file hashes verified. Fresh maintenance regression
+50/50 and packaged activity 4/4 passed. Previous AGY review covered the
+maintenance changes; no new independent AGY execution or dependency scan.
+
+Transactionally installed v1.3.4 to both user binaries and the root
+helper. Active PID 41374, NRestarts=0 after the intentional upgrade
+restart; all four executable hashes match
+`daccd1d06c804a33f807dfe678f3c78aee2fbcfdf7d1bab5399159566408b1a2`.
+Existing unit, aliases, policy, jobs and OAuth preserved; 188 job leases
+checked idle, public OAuth metadata HTTP 200 and anonymous MCP HTTP 401,
+live authenticated MCP and audit sequence 88173 verified. BridgeDev
+verified all four v1.3.3 rollback copies (protected directory retained).
+
+GitHub release v1.3.4 and crates.io veyl 1.3.4 published and verified by
+fresh byte-identical downloads. Crate SHA-256
+`80e91413f09b3149d1117dd9f08306122a52d597c5a48b32c868c1907f56fee7`.
+Evidence: `~/.local/share/veyl-development/artifacts/6c969fb86ca40e21d90cd1dd2640c126e5592dff/`;
+full logs and root-protected rollback at
+`~/.local/share/veyl-development/candidates/linux-maintenance-release-1.3.4/evidence/`.
+BridgeDev deployment transaction e5b5012b-f880-4d4b-90b1-7fda949e01ed.
+The documented temporary NTFS target bind was restored, not made
+persistent. Linux remains in maintenance; Windows and Termux unchanged.
+
 ## Linux maintenance closure (2026-12-08)
 
 Operator requested a stricter Linux hardening gate before maintenance mode.
