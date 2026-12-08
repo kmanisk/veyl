@@ -707,6 +707,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "job_profiles",
         "max_audit_file_bytes",
         "max_audit_dir_bytes",
+        "audit_retain_history",
         "policy_version",
         "protected_paths",
         "skills_dir",

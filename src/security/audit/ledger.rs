@@ -29,6 +29,21 @@ const NEW_FILE: OFlags = OFlags::CREATE
     .union(OFlags::CLOEXEC);
 const MAX_SEGMENTS: usize = 4096;
 const MAX_HEAD_BYTES: u64 = 4096;
+// Retained-history mode never deletes a record. Protect host free space
+// before allocating new records/checkpoints; physical exhaustion remains
+// a fail-closed condition, including exhaustion by another process.
+const RETAINED_FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+const RETAINED_WRITE_HEADROOM: u64 = 1024 * 1024;
+const MAX_VERIFIED_SEGMENT_BYTES: u64 = 256 * 1024 * 1024 + chain::MAX_RECORD as u64;
+
+fn retained_space_available(available: u64, length: u64, files: u64, free_files: u64) -> bool {
+    RETAINED_FREE_RESERVE
+        .checked_add(RETAINED_WRITE_HEADROOM)
+        .and_then(|reserve| reserve.checked_add(length))
+        .is_some_and(|required| available >= required)
+        // Some filesystems (e.g. Btrfs) report no fixed inode limit.
+        && (files == 0 || free_files >= 16)
+}
 
 #[derive(Debug)]
 pub(super) struct Ledger {
@@ -641,13 +656,13 @@ impl Ledger {
         let (line, tip) = chain::seal(record, &verified.head.tip)?;
         let length = line.len() as u64;
         if length > self.limits.segment_bytes
-            || verified
-                .bytes
-                .checked_add(length)
-                .is_none_or(|bytes| bytes > self.limits.total_bytes)
+            || verified.bytes.checked_add(length).is_none_or(|bytes| {
+                !self.limits.retain_history && bytes > self.limits.total_bytes
+            })
         {
             return Err(io::Error::other("audit capacity limit reached"));
         }
+        self.check_retained_space(length)?;
         let active = verified.segments.last().ok_or_else(invalid_audit)?;
         if active.len() != 0 && active.len() + length > self.limits.segment_bytes {
             self.rotate_locked(&verified)?;
@@ -680,6 +695,18 @@ impl Ledger {
         Ok(())
     }
 
+    fn check_retained_space(&self, length: u64) -> io::Result<()> {
+        if self.limits.retain_history {
+            let stats = fs::fstatvfs(&self.directory)?;
+            let available = stats.f_bavail.checked_mul(stats.f_frsize)
+                .ok_or_else(invalid_audit)?;
+            if !retained_space_available(available, length, stats.f_files, stats.f_favail) {
+                return Err(io::Error::other("audit retained-history filesystem reserve reached"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn rotate(&self) -> io::Result<()> {
         self.transaction(|ledger| {
             let head = ledger.read_head()?.ok_or_else(invalid_audit)?;
@@ -696,6 +723,7 @@ impl Ledger {
         if verified.segments.len() >= MAX_SEGMENTS {
             return Err(io::Error::other("audit segment count limit reached"));
         }
+        self.check_retained_space(0)?;
         let archive = companion(
             &self.name,
             &format!(".segment-{:020}.jsonl", verified.head.tip.sequence),
@@ -792,13 +820,15 @@ impl Ledger {
         let mut checked = expected.is_none_or(|head| head.tip == tip);
         let mut total = 0_u64;
         let mut torn_bytes = 0;
-        if segments
-            .iter()
-            .try_fold(0_u64, |sum, segment| sum.checked_add(segment.len()))
-            .is_none_or(|bytes| bytes > 256 * 1024 * 1024 + chain::MAX_RECORD as u64)
+        // Verification reads the complete chain with bounded per-record
+        // storage, regardless of the writer's total quota. Keep the legacy
+        // maximum readable segment size and metadata-count ceiling; retained
+        // history may span more than 256 MiB without changing the format.
+        if segments.len() > MAX_SEGMENTS
+            || segments.iter().any(|segment| segment.len() > MAX_VERIFIED_SEGMENT_BYTES)
         {
             return Err(io::Error::other(
-                "Audit history exceeds verification size limit",
+                "Audit history exceeds verification segment limits",
             ));
         }
         let mut observed = segments.to_vec();
@@ -1121,6 +1151,40 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    #[test]
+    fn retained_history_reserve_boundaries() {
+        let limit = RETAINED_FREE_RESERVE + RETAINED_WRITE_HEADROOM + 512;
+        assert!(retained_space_available(limit, 512, 0, 0));
+        assert!(!retained_space_available(limit - 1, 512, 0, 0));
+        assert!(!retained_space_available(u64::MAX, u64::MAX, 0, 0));
+        assert!(!retained_space_available(limit, 512, 100, 15));
+        assert!(retained_space_available(limit, 512, 100, 16));
+    }
+
+    #[test]
+    fn retained_history_config_is_explicit_and_legacy_wire_compatible() {
+        let old: AuditLimits = serde_json::from_value(serde_json::json!({
+            "segment_bytes": 4096, "total_bytes": 32768
+        })).unwrap();
+        assert!(!old.retain_history);
+        assert_eq!(serde_json::to_value(old).unwrap(), serde_json::json!({
+            "segment_bytes": 4096, "total_bytes": 32768
+        }));
+        let retained = AuditLimits::from_config(&serde_json::json!({
+            "audit_retain_history": true, "max_audit_dir_bytes": 32768
+        })).unwrap();
+        assert!(retained.retain_history);
+        assert_eq!(retained.segment_bytes, 64 * 1024 * 1024);
+        assert!(serde_json::from_value::<AuditLimits>(serde_json::to_value(retained).unwrap())
+            .unwrap().retain_history);
+        for invalid in [serde_json::json!(null), serde_json::json!(1), serde_json::json!("true")] {
+            assert!(AuditLimits::from_config(&serde_json::json!({
+                "audit_retain_history": invalid
+            })).is_err());
+        }
+        assert!(!AuditLimits::from_config(&serde_json::json!({})).unwrap().retain_history);
     }
 
     #[test]

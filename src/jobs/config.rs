@@ -170,6 +170,8 @@ struct JobDocument {
     _max_audit_file_bytes: Option<u64>,
     #[serde(default, rename = "max_audit_dir_bytes")]
     _max_audit_dir_bytes: Option<u64>,
+    #[serde(default, rename = "audit_retain_history")]
+    _audit_retain_history: Option<bool>,
     #[serde(default, rename = "protected_paths")]
     _protected_paths: Option<serde_json::Value>,
     #[serde(default, rename = "skills_dir")]

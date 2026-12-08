@@ -39,6 +39,8 @@ pub struct JobAuditInfo<'a> {
 pub struct AuditLimits {
     segment_bytes: u64,
     total_bytes: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retain_history: bool,
 }
 
 impl Default for AuditLimits {
@@ -46,6 +48,7 @@ impl Default for AuditLimits {
         Self {
             segment_bytes: 4 * 1024 * 1024,
             total_bytes: 32 * 1024 * 1024,
+            retain_history: false,
         }
     }
 }
@@ -53,6 +56,15 @@ impl Default for AuditLimits {
 impl AuditLimits {
     pub fn from_config(document: &Value) -> io::Result<Self> {
         let defaults = Self::default();
+        // Explicit local opt-in only. Legacy configurations and serialized
+        // worker launch specifications retain their existing hard quota.
+        let retain_history = document
+            .get("audit_retain_history")
+            .map_or(Ok(false), |value| {
+                value.as_bool().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid audit retention mode")
+                })
+            })?;
         let field = |name: &str, default, minimum, maximum| {
             document.get(name).map_or(Ok(default), |value| {
                 value
@@ -71,13 +83,14 @@ impl AuditLimits {
         )?;
         let segment_bytes = field(
             "max_audit_file_bytes",
-            defaults.segment_bytes,
+            if retain_history { 64 * 1024 * 1024 } else { defaults.segment_bytes },
             512,
             64 * 1024 * 1024,
         )?;
         Ok(Self {
-            segment_bytes: segment_bytes.min(total_bytes),
+            segment_bytes: if retain_history { segment_bytes } else { segment_bytes.min(total_bytes) },
             total_bytes,
+            retain_history,
         })
     }
 }

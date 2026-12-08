@@ -995,6 +995,10 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
     let oauth_binding_digest: [u8; 32] = {
         let mut stable = runtime_settings.clone();
         if let Some(obj) = stable.as_object_mut() {
+            // Storage retention is not authorization. Retain the field in
+            // runtime_settings (a live change still requires restart), while
+            // preserving existing persisted OAuth grant-family bindings.
+            obj.remove("audit_retain_history");
             if let Some(protected_rules) = document.get("protected_paths") {
                 obj.insert("protected_paths".into(), protected_rules.clone());
             }
