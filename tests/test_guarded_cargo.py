@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Guard verification uses tiny disposable processes, never Cargo."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import sys
@@ -81,6 +82,101 @@ class GuardTests(unittest.TestCase):
             self.assertNotEqual(first, guard.source_fingerprint(b))
             (a / "src/lib.rs").write_text("const N: u8 = 2;")
             self.assertNotEqual(first, guard.source_fingerprint(a))
+
+    def test_build_storage_version_must_be_integer_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            target = home / "Projects/veyl/target"
+            state = home / ".local/share/veyl-development"
+            volume = home / "volume"
+            backing = volume / "build-cache"
+            for path in (target, state, backing):
+                path.mkdir(parents=True)
+            for version in (True, False, 1.0, "1", 2, None):
+                with self.subTest(version=version), \
+                     patch.object(guard.Path, "home", return_value=home), \
+                     patch.object(guard.subprocess, "check_output") as findmnt, \
+                     patch.object(guard, "supervise") as spawn:
+                    (state / "build-storage.json").write_text(json.dumps({
+                        "version": version, "volume": str(volume),
+                        "uuid": "fixture-uuid", "backing": str(backing),
+                    }))
+                    self.assertEqual(guard.main(["check"]), 75)
+                    findmnt.assert_not_called()
+                    spawn.assert_not_called()
+
+    def test_configured_cache_missing_or_wrong_bind_refuses_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            target = home / "Projects/veyl/target"
+            state = home / ".local/share/veyl-development"
+            volume = home / "volume"
+            backing = volume / "build-cache"
+            for path in (target, state, backing):
+                path.mkdir(parents=True)
+            (state / "build-storage.json").write_text(json.dumps({
+                "version": 1, "volume": str(volume), "uuid": "fixture-uuid",
+                "backing": str(backing),
+            }))
+            physical = {"target": str(volume), "fstype": "ntfs3",
+                        "uuid": "fixture-uuid", "fsroot": "/", "id": 123}
+            correct = {"target": str(target), "fstype": "ntfs3",
+                       "uuid": "fixture-uuid", "fsroot": "/build-cache", "id": 124}
+            # Isolate each metadata predicate: matching directory identity
+            # must not mask a missing mount, filesystem, UUID or root check.
+            bad = [
+                ("physical target", dict(physical, target=str(home)), correct),
+                ("physical filesystem", dict(physical, fstype="btrfs"), correct),
+                ("physical UUID", dict(physical, uuid="wrong-uuid"), correct),
+                ("physical root", dict(physical, fsroot="/other"), correct),
+                ("logical target", physical, dict(correct, target=str(home))),
+                ("logical filesystem", physical, dict(correct, fstype="btrfs")),
+                ("logical UUID", physical, dict(correct, uuid="wrong-uuid")),
+                ("logical root", physical, dict(correct, fsroot="/other")),
+            ]
+
+            def mount_results(physical_entry, logical_entry):
+                return [json.dumps({"filesystems": [entry]})
+                        for entry in (physical_entry, logical_entry)]
+
+            for label, physical_entry, logical_entry in bad:
+                with self.subTest(check=label), \
+                     patch.object(guard.Path, "home", return_value=home), \
+                     patch.object(guard.subprocess, "check_output", side_effect=
+                                  mount_results(physical_entry, logical_entry)), \
+                     patch.object(guard.os.path, "samefile", return_value=True), \
+                     patch.object(guard, "supervise") as spawn:
+                    self.assertEqual(guard.main(["check"]), 75)
+                    spawn.assert_not_called()
+
+            # Correct metadata is not sufficient when the actual directories
+            # differ. Here samefile is deliberately not mocked.
+            with patch.object(guard.Path, "home", return_value=home), \
+                 patch.object(guard.subprocess, "check_output", side_effect=
+                              mount_results(physical, correct)), \
+                 patch.object(guard, "supervise") as spawn:
+                self.assertFalse(os.path.samefile(target, backing))
+                self.assertEqual(guard.main(["check"]), 75)
+                spawn.assert_not_called()
+
+            # Positive control: the fully valid synthetic mount is admitted
+            # exactly once, without running Cargo or mounting anything.
+            with patch.object(guard.Path, "home", return_value=home), \
+                 patch.object(guard.subprocess, "check_output", side_effect=
+                              mount_results(physical, correct)), \
+                 patch.object(guard.os.path, "samefile", return_value=True), \
+                 patch.object(guard, "supervise", return_value=0) as spawn:
+                self.assertEqual(guard.main(["check"]), 0)
+                spawn.assert_called_once()
+                self.assertEqual(spawn.call_args.args[0],
+                                 ["cargo", "check", "--offline", "--locked", "-j", "1"])
+                with patch.object(guard, "free_bytes", return_value=guard.STOP_FREE):
+                    self.assertEqual(spawn.call_args.kwargs["measure"]((target,)),
+                                     guard.STOP_FREE)
+
+            # A change of the verified mount identity also fails closed.
+            with patch.object(guard, "free_bytes", return_value=guard.STOP_FREE):
+                self.assertEqual(guard.measure_storage((target,), target, (-1, -1)), 0)
 
     def test_override_denied(self):
         for flag in ("-j4", "--jobs=4", "--target-dir=/tmp", "--config=foo"):

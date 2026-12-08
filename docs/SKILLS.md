@@ -40,6 +40,23 @@ repeating the same command. Skills never execute, alter the authorization
 mode, or grant new tools. A configured `skills_run` declaration has no
 runtime capability.
 
+## Legacy manifests and managed resource packages
+
+The instructions above describe the legacy single-manifest store. Managed
+packages additionally support explicitly reviewed, bounded, hash-pinned
+text resources. Use `extensions inspect ABSOLUTE_COLLECTION` for inert
+discovery and `extensions plan ABSOLUTE_SKILL_FOLDER` to review the exact
+package digest and resource inventory. The local operator can install an
+approved digest, then explicitly enable the package and grant access;
+see [managed skill lifecycle](development/UNIVERSAL_EXTENSION_MANAGER.md#a12--managed-local-skill-lifecycle-implementation).
+For an enabled and granted managed package, `skills_read` accepts
+`name` and optional relative `path`; resource bytes must match their
+pinned hashes. Legacy imports do not copy referenced files or
+automatically enroll nested skills. Native YOLO may read separately
+authorized local references through ordinary file tools; Standard
+clients remain scoped to their explicit grants. Never scan or activate
+an entire third-party collection implicitly.
+
 ## Operator management
 
 ```sh

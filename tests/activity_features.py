@@ -2,6 +2,8 @@
 """Actual concurrent HTTP calls and transport cleanup against a disposable gateway."""
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import http.client
 import json
 import socket
 import struct
@@ -62,11 +64,20 @@ class ActivityFeatures(unittest.TestCase):
         return job
 
     def wait_http(self, job):
-        return self.f.request(self.f.mcp, "POST", "/mcp", {
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "job_wait", "arguments": {"job_id": job, "timeout_seconds": 9},
-            },
-        }, Authorization="Bearer " + product.TOKEN, **{"Mcp-Session-Id": self.session})
+        # The static wait adds its bounded nine seconds to the five-second
+        # HTTP budget. The generic six-second client timeout is too short.
+        connection = http.client.HTTPConnection("127.0.0.1", self.f.mcp, timeout=17)
+        try:
+            connection.request("POST", "/mcp", json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "job_wait", "arguments": {"job_id": job, "timeout_seconds": 9},
+                },
+            }), {"Authorization": "Bearer " + product.TOKEN,
+                 "Mcp-Session-Id": self.session, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            connection.close()
 
     def test_identical_active_calls_and_other_operations_on_the_same_job(self):
         job = self.start_job()
@@ -116,11 +127,65 @@ class ActivityFeatures(unittest.TestCase):
         disconnected = self.await_view(lambda v: v["active_calls"] == 0)
         row = next(row for row in disconnected["events"] if row["call_id"] == call_id)
         self.assertEqual(row["status"], "canceled")
-        self.assertEqual(self.wait_http(job)[0], 408)
+        start = time.monotonic()
+        status, _, body = self.wait_http(job)
+        elapsed = time.monotonic() - start
+        self.assertEqual(status, 200, body)
+        self.assertGreaterEqual(elapsed, 8.5)
+        self.assertLess(elapsed, 14)
+        result = json.loads(body)["result"]
+        self.assertFalse(result["isError"], result)
+        waited = json.loads(result["content"][0]["text"])
+        self.assertEqual(waited["job_id"], job)
+        self.assertEqual(waited["state"], "running")
+        completed = self.await_view(lambda v: not v["active_calls"])
+        successful = [row for row in completed["events"]
+                      if row["tool"] == "job_wait" and row["status"] == "success"]
+        self.assertEqual(len(successful), 1)
+        self.assertGreaterEqual(successful[0]["duration_ms"], 8500)
+        self.assertFalse(any(row["status"] == "timed_out" for row in completed["events"]))
+        receipt = self.call("job_status", {"job_id": job})
+        self.assertEqual(json.loads(receipt["content"][0]["text"])["state"], "running")
+
+    def test_tracked_deadline_clears_activity_without_canceling_job(self):
+        job = self.start_job()
+        log = self.f.base / "gateway.log"
+        marker = "MCP_HTTP_EVENT=auth.accepted"
+        before = log.read_text().count(marker)
+        body = json.dumps({"jsonrpc": "2.0", "id": 91, "method": "tools/call",
+                           "params": {"name": "system_info", "arguments": {}}}).encode()
+        connection = http.client.HTTPConnection("127.0.0.1", self.f.mcp, timeout=8)
+        try:
+            connection.putrequest("POST", "/mcp")
+            for key, value in {"Authorization": "Bearer " + product.TOKEN,
+                               "Mcp-Session-Id": self.session,
+                               "Content-Type": "application/json",
+                               "Content-Length": str(len(body))}.items():
+                connection.putheader(key, value)
+            start = time.monotonic()
+            connection.endheaders()
+            until = start + 3
+            while log.read_text().count(marker) == before:
+                self.assertLess(time.monotonic(), until, "No admission acknowledgement")
+                time.sleep(.02)
+            # Hold only the disposable ledger lock, after authentication and
+            # before dispatch. A non-command call retains the ordinary budget.
+            with open(str(self.f.audit) + ".lock", "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                connection.send(body)
+                response = connection.getresponse()
+                data = response.read()
+                elapsed = time.monotonic() - start
+                self.assertEqual(response.status, 408, data)
+                self.assertGreaterEqual(elapsed, 4.5)
+                self.assertLess(elapsed, 7)
+        finally:
+            connection.close()
         completed = self.await_view(lambda v: not v["active_calls"])
         timed_out = [row for row in completed["events"] if row["status"] == "timed_out"]
         self.assertEqual(len(timed_out), 1)
-        self.assertGreaterEqual(timed_out[0]["duration_ms"], 4800)
+        self.assertEqual(timed_out[0]["tool"], "system_info")
+        self.assertGreaterEqual(timed_out[0]["duration_ms"], 4000)
         receipt = self.call("job_status", {"job_id": job})
         self.assertEqual(json.loads(receipt["content"][0]["text"])["state"], "running")
 

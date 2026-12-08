@@ -47,6 +47,7 @@ def storage_identity(target, state):
     spec = json.loads(raw)
     if (not isinstance(spec, dict)
             or set(spec) != {"version", "volume", "uuid", "backing"}
+            or type(spec["version"]) is not int
             or spec["version"] != 1
             or not all(isinstance(spec[key], str) and spec[key]
                        for key in ("volume", "uuid", "backing"))):

@@ -1,5 +1,82 @@
 # Gate 3d status
 
+## Linux maintenance closure (2026-12-08)
+
+Operator requested a stricter Linux hardening gate before maintenance mode.
+Base main `c8849ba4a0334e93827d279cf71cdd235136a182`, exact deployed
+v1.3.3 executable SHA-256
+`8d8e5455ca552270da5ae9ec0d5375326744166ea10d1a51046f7a6bab69fbef`.
+Physical reboot at 12:18:58 IST, automatic service startup 12:19:05,
+PID 1103 with zero restarts; authenticated MCP job
+`633fab9d4b0ef47a0c637f7120c42f5e` completed. No reauthorization.
+
+Corrected only local, non-locked test fixtures. Activity test now asserts
+disconnect cancellation, a successful nine-second wait and a matching
+running durable receipt; separate real audit contention verifies an
+ordinary tracked HTTP 408, activity cleanup and preservation of the job.
+Build guard tests add missing/wrong bind, wrong UUID/root, mismatched
+directory identity and runtime mount-identity change negative controls.
+No product Rust code or Cargo changes; no rebuild needed. Fresh
+BridgeDev results: activity 4/4 and request deadline 6/6
+(`mxed44l9-hc9e90`); managed skills 4/4, remote dashboard 1/1,
+TUI 1/1, exact release Tailnet 3/3 and hooks crash/migration 2/2
+(`mxed88rj-pbjhl3`); guard 8/8 (`mxeda0jm-u5zzwz`), 29 cases
+total, all 15 M8 pins intact. The first managed-skill invocation
+`mxed7fq5-i1lkc0` used -v as the binary argument; corrected invocation
+passed. No production test processes were killed or restarted.
+
+Live MCP validates all 14 catalog skills and reads the original
+`~/.agents/skills/rust-engineering/references/domain-routing.md` and
+`~/.agents/skills/rewrite-rs-skills/skills/workflow/rust-testing/SKILL.md`
+via existing native YOLO file access. Nested collections intentionally
+are not auto-enrolled; review and digest-pin managed resources when
+operator enrollment is desired. No new skills/grants activated.
+Temporary NTFS build-cache bind remains intentionally absent after boot;
+production does not depend on it. Restore on demand using
+SYSTEM-REPRODUCIBILITY.md before building; no new boot dependency.
+
+Follow-up hardening review: isolated each of the eight physical/logical
+mount metadata predicates from directory identity; added a valid synthetic
+admission control (mocked supervisor, no actual Cargo or mount operation).
+The real mismatched-directory and simulated runtime identity controls remain.
+Veyl native unprivileged jobs repeated activity 4/4
+(`f911b7f3e9e7df020745e94e08c651a6`) and strengthened guard 8/8
+(`4c4d50ca69ed3f80326a786637a4820b`). All ten single-predicate deletions
+in disposable copies of the guard produced assertion failures
+(`249cfc9365706023ee4c12488fb80cc8`); the original guard was unchanged.
+Trusted M8 verifier returned 15/15 (`99e05a6139af4c4191c02765cd8eb126`).
+No full release requalification or actual mount mutation performed.
+Two corrected invocation errors (activity positional argument and M8
+integer return value) are retained in job receipts
+`0c6a2c628ee0a4317cac358879079764` and
+`18d1c7ed1d84c970ffa2fe85489a2bbd`.
+Live service remains PID 1103, zero restarts, exact release digest.
+Final qualification (2026-12-08): AGY supplied-code review PASS and
+follow-up PASS; its version-type finding was reproduced and corrected in
+the development-only guard. Veyl and BridgeDev separately passed the
+final activity (4/4), guard (9/9), guard mutations (11/11), locked V7
+(8/8) and M8 (29/29), with zero skips and 15 intact M8 pins. BridgeDev
+verified all four protected rollback binary copies, the original
+475-file release seal, installed/running executable identity and live
+audit chain through sequence 85641. BridgeDev execution receipts:
+activity mxeeww0j-8tzqig, locked mxeexru8-wgjfgu, guard
+6cbc5d46-13fe-44c3-92fa-9847bb09860b, mutations
+96a07b08-fc58-40c9-b734-5c6645f37a1b.
+Evidence: `../evidence/bridgedev-locked-Ge2QQzn3/` and
+`../evidence/final-maintenance-locked-review/`. The prior full
+exact-release qualification (470 Rust cases, 327 integration cases
+across 69 suites and both Clippy profiles) is retained, not rerun.
+AGY reviewed supplied code, not fresh independent executions; real
+mount changes, forced power loss and a new dependency scan were not
+performed. No runtime source/dependency changes or version bump.
+
+Operator conditionally authorized final closure and deployment after
+passing checks. Linux maintenance phase approved on this verified
+v1.3.3 baseline; subsequent changes require normal isolated regression
+and operator acceptance. No new binary installation or restart needed:
+published executable already active. Windows development remains separate.
+
+
 ## Veyl v1.3.3 managed Tailnet boot recovery (2026-12-08)
 
 Tailscale 1.106.4 stores a Base64 active preference key such as
