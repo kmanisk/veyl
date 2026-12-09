@@ -85,6 +85,42 @@ impl Store {
         Ok(fd)
     }
 
+    /// Observe the existing controller's kernel lifetime lease without
+    /// creating a lock file or taking ownership of the goal. A crash releases
+    /// the lease even if the durable turn is still awaiting reconciliation.
+    pub fn goal_controller_live(&self, id: &str) -> Result<bool, String> {
+        if self.1 != "goals.json"
+            || id.len() != 32
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("Invalid goal run lock".into());
+        }
+        let name = format!("runner-{id}.lock");
+        let fd = match fs::openat(
+            &self.0,
+            name.as_str(),
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(_) => return Err("Cannot inspect goal run lock".into()),
+        };
+        let stat = fs::fstat(&fd).map_err(|_| "Cannot inspect goal run lock")?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_mode & 0o7777 != 0o600
+            || stat.st_uid != geteuid().as_raw()
+            || stat.st_nlink != 1
+        {
+            return Err("Unsafe goal run lock".into());
+        }
+        match fs::flock(&fd, fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(false),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+            Err(_) => Err("Goal controller liveness unavailable".into()),
+        }
+    }
+
     fn open_named(
         path: &Path,
         name: &'static str,

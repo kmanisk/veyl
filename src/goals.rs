@@ -266,12 +266,57 @@ impl Goal {
             && self.blockers.is_empty()
     }
 
-    fn summary(&self) -> Value {
+    // Stored state expresses intent and remains wire-compatible with manual
+    // MCP clients. Live state is an observation, never a dispatch grant.
+    // A remote model turn is not observable from the gateway.
+    fn with_liveness(&self, store: &Store, mut value: Value) -> Value {
+        if self.state != State::Running {
+            return value;
+        }
+        let deadline = self.execution.controller_deadline();
+        let generation = self.execution.controller_generation();
+        match store.goal_controller_live(&self.id) {
+            Ok(true) if deadline.is_some_and(|end| end > crate::http::unix_seconds()) => {
+                value["live_state"] = json!("running");
+                value["controller"] = json!({
+                    "kind": "local_runner",
+                    "generation": generation,
+                    "deadline": deadline,
+                });
+            }
+            Ok(true) => {
+                value["live_state"] = json!("stalled");
+                value["controller"] = json!({
+                    "kind": "local_runner",
+                    "generation": generation,
+                    "deadline": deadline,
+                });
+                value["continuation_hint"] = json!("Controller budget unavailable or expired; inspect the existing run before resuming");
+            }
+            Ok(false) => {
+                value["live_state"] = json!("stalled");
+                value["controller"] = Value::Null;
+                value["continuation_hint"] = json!(if self.execution.is_active() {
+                    "No live controller; reconcile the existing turn with goal run, never replay it"
+                } else {
+                    "No managed controller; continue through MCP or an explicitly approved goal runner"
+                });
+            }
+            Err(_) => {
+                value["live_state"] = json!("unknown");
+                value["controller"] = Value::Null;
+                value["continuation_hint"] = json!("Controller ownership could not be verified; inspect before resuming");
+            }
+        }
+        value
+    }
+
+    fn summary(&self, store: &Store) -> Value {
         let done = self.roadmap.iter().filter(|task| task.completed).count();
-        json!({"id":self.id,"owner":self.owner,"workspace":self.workspace,"state":self.state,
+        self.with_liveness(store, json!({"id":self.id,"owner":self.owner,"workspace":self.workspace,"state":self.state,
                "description":self.description.chars().take(256).collect::<String>(),"revision":self.revision,"active_task":self.active_task,
                "completed_milestones":done,"milestones":self.roadmap.len(),"updated_at":self.updated_at,
-               "iterations":self.execution.count(),"stop_reason":self.execution.stop_reason()})
+               "iterations":self.execution.count(),"stop_reason":self.execution.stop_reason()}))
     }
 }
 
@@ -375,7 +420,7 @@ fn publish(
             "Goal audit outcome unavailable. Read its current revision before retrying".into(),
         );
     }
-    Ok(response)
+    Ok(goal.with_liveness(store, response))
 }
 
 fn get<'a>(
@@ -442,7 +487,7 @@ fn create_goal(
     let digest = format!("{:x}", Sha256::digest(json!(create).to_string().as_bytes()));
     if let Some(goal) = registry.goals.get(&id) {
         return if goal.owned_by(Some(owner)) && goal.request_digest == digest {
-            Ok(json!(goal))
+            Ok(goal.with_liveness(store, json!(goal)))
         } else {
             Err("Request ID already used for another goal".into())
         };
@@ -516,14 +561,14 @@ pub(crate) fn execute(
                 None
             };
             return Ok(
-                json!({"goals":entries.into_iter().map(Goal::summary).collect::<Vec<_>>(),
+                json!({"goals":entries.into_iter().map(|goal| goal.summary(&store)).collect::<Vec<_>>(),
                              "next_cursor":next_cursor}),
             );
         }
         Tool::GoalGet | Tool::GoalNext => {
             let id = decode::<Reference>(args)?.goal_id;
             let goal = get(&registry, &id, owner)?;
-            return Ok(if tool == Tool::GoalGet {
+            return Ok(goal.with_liveness(&store, if tool == Tool::GoalGet {
                 json!(goal)
             } else {
                 let task = matches!(goal.state, State::Pending | State::Running)
@@ -537,7 +582,7 @@ pub(crate) fn execute(
                 json!({"goal_id":goal.id,"objective":goal.description,"state":goal.state,
                     "revision":goal.revision,"task":task,"checkpoint":goal.checkpoints.last(),
                     "blockers":goal.blockers,"jobs":goal.jobs,"progress":goal.progress})
-            });
+            }));
         }
         Tool::GoalCreate => {
             let create: Create = decode(args)?;
@@ -780,12 +825,13 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         return runner::cli(args);
     }
 
-    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
+    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|park|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
     }
-    let name = format!("goal_{}", args[0].to_str().ok_or(USAGE)?);
+    let action = args[0].to_str().ok_or(USAGE)?;
+    let name = format!("goal_{}", if action == "park" { "pause" } else { action });
     let tool = Tool::parse(&name)
         .filter(|tool| tool.is_goal())
         .ok_or(USAGE)?;

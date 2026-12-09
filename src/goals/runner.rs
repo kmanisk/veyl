@@ -179,6 +179,16 @@ impl Execution {
             })
     }
 
+    pub(super) fn controller_deadline(&self) -> Option<u64> {
+        self.budget.as_ref().map(|budget| budget.deadline)
+    }
+
+    pub(super) fn controller_generation(&self) -> Option<u64> {
+        self.active.as_ref().and_then(|turn| {
+            turn.continuation.as_ref().map(|continuation| continuation.generation)
+        })
+    }
+
     pub(super) fn stop_reason(&self) -> Option<&str> {
         self.stop_reason.as_deref()
     }

@@ -5051,3 +5051,39 @@ Automatic OAuth discovery failed in ChatGPT despite correct public metadata and 
 ## Core reliability candidate (2026-12-06)
 
 See [CORE_RELIABILITY_20261206.md](CORE_RELIABILITY_20261206.md). Isolated candidate tested; production unchanged. Independent locked/hook acceptance and operator approval pending. Windows deferred.
+
+## Autonomous goals — isolated liveness checkpoint (2026-12-09)
+
+PARTIAL toward the autonomous supervisor; production v1.4.4 untouched.
+Candidate branch `candidate/autonomous-goals` based on 6a3c76857c6e4ba396b7b44c16bd0f68bb40893e.
+Additive `live_state`, `controller` and continuation hints for stored running
+goals distinguish the existing local controller kernel guard from durable
+intent. Existing turn generation and budget deadline are observational;
+no new durable controller lease or background scheduler yet. TUI/dashboard
+show derived state, and `goal park` uses the existing audited pause path.
+Handoff digests and existing ownership/lifecycle checks remain unchanged.
+Do not interpret a stalled manual MCP goal as proof a remote agent is dead.
+
+Exact release candidate ../evidence/phase1/veyl:
+152b2a682a0581b45645e2a307000c7c9f5250243cbd4bf535309fcd96e18178.
+Baseline new liveness tests fail on installed 1.4.4; candidate 2/2 pass
+including controller death, unchanged revision, no duplicate job,
+unsafe lock and inert reads. Existing goal runner 5 passed, 8 hook-only
+skipped; durable goals 10 passed, 2 hook-only skipped; continuity 2/2.
+Strict all-target Clippy and dashboard JS syntax pass.
+
+Ordinary OAuth job-link retention defect reproduced on installed 1.4.4:
+goal links persist after ordinary finalized receipt eviction. Matching
+production goal owner had 33 newer receipts and all 28 old linked IDs absent.
+Retention is a demonstrated mechanism, not a recovered historical deletion
+record. No receipts synthesized or production retention policy changed.
+Evidence-gated completion must preserve/capture verified receipts before
+retention. See ../evidence/ordinary_goal_receipt_retention.py.
+
+Proposed defaults (not enabled): local Codex adapter, eight turns, 900s,
+two retries, two concurrent goals, no unapproved paid API use, explicit
+per-goal YOLO grant only. Reuse existing adapter/continuation and scoped
+job controls. Existing runner's static YOLO restriction must not be bypassed.
+Next: generation-fenced autonomous supervisor with deterministic fake
+adapter and failure-injection tests. Full crash-hook and historical
+matrix not rerun. No production install, restart, version bump or push.

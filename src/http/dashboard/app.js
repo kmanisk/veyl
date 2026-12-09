@@ -1989,7 +1989,7 @@ async function loadGoals(cursor) {
     if (goal.id === goalSelection) button.setAttribute("aria-current", "true");
     button.type = "button";
     button.onclick = () => showGoal(goal.id).catch(goalError);
-    add(item, "span", " " + goal.state + " · " + goal.completed_milestones + "/" + goal.milestones + " milestones"
+    add(item, "span", " " + (goal.live_state || goal.state) + " · " + goal.completed_milestones + "/" + goal.milestones + " milestones"
       + (goal.iterations ? " · " + goal.iterations + " iterations" : ""));
   }
   if (goalSelection) await showGoal(goalSelection);
@@ -2066,18 +2066,20 @@ async function showGoal(id, live = false) {
   const generation = ++goalGeneration;
   const goal = await request("goals?goal_id=" + encodeURIComponent(id));
   if (generation !== goalGeneration || live && activeTab !== "goals") return;
-  if (live && renderedGoalRevision === goal.revision && goalSelection === id) return;
+  const renderKey = JSON.stringify([goal.revision, goal.live_state, goal.controller, goal.continuation_hint]);
+  if (live && renderedGoalRevision === renderKey && goalSelection === id) return;
   if (live && byId("goal-detail").contains(document.activeElement)) return;
-  renderedGoalRevision = goal.revision;
+  renderedGoalRevision = renderKey;
   goalSelection = id;
   const detail = byId("goal-detail");
   detail.replaceChildren();
   add(detail, "h2", goal.description);
-  const state = add(detail, "p", goal.state + " · " + goal.owner + " · " + goal.workspace);
+  const state = add(detail, "p", (goal.live_state || goal.state) + " · " + goal.owner + " · " + goal.workspace);
   state.className = "muted";
+  if (goal.continuation_hint) add(detail, "p", goal.continuation_hint);
   const execution = goal.execution;
   if (execution?.active) {
-    add(detail, "p", "Active iteration " + execution.active.number
+    add(detail, "p", (goal.live_state === "running" ? "Active iteration " : "Unreconciled iteration ") + execution.active.number
       + (execution.active.job_id ? " · Job " + execution.active.job_id.slice(0, 8) : " · No attached receipt"));
   }
   if (execution?.stop_reason) add(detail, "p", execution.stop_reason);

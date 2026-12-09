@@ -3779,3 +3779,15 @@ Release: https://github.com/kmanisk/veyl/releases/tag/v0.9.2-beta ; crate: https
 ## Core reliability candidate (2026-12-06)
 
 See [CORE_RELIABILITY_20261206.md](CORE_RELIABILITY_20261206.md). Isolated candidate tested; production unchanged. Independent locked/hook acceptance and operator approval pending. Windows deferred.
+
+## Autonomous goal liveness checkpoint (2026-12-09)
+
+See STATUS and GOALS.md. Isolated branch candidate/autonomous-goals;
+release candidate and receipts in ../evidence/phase1/.
+Do not deploy this as autonomous execution: it only exposes existing
+controller liveness and keeps manual MCP compatibility. Phase 2 needs
+a durable controller generation/expiry fence, event-driven supervisor,
+budgets, approval suspension and signed receipt retention/capture.
+Existing turn fences and kernel lifetime guard remain authoritative;
+no timer-based takeover of a still-held controller lock.
+The current production service and all goals/jobs remain untouched.

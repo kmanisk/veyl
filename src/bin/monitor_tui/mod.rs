@@ -211,7 +211,7 @@ fn phase_color(phase: &str) -> &'static str {
         "success" | "SUCCESS" => "\x1b[32m",
         "failure" | "denied" | "FAILED" => "\x1b[31m",
         "running" | "RUNNING" => "\x1b[36m",
-        "uncertain" | "pending" | "canceled" | "CANCELED" => "\x1b[33m",
+        "uncertain" | "pending" | "stalled" | "unknown" | "canceled" | "CANCELED" => "\x1b[33m",
         "timed_out" | "TIMED_OUT" => "\x1b[1;31m",
         _ => "",
     }
@@ -674,7 +674,7 @@ impl View {
         item(
             format!(
                 "{}  {}  {}",
-                strval(&goal["state"]),
+                strval(goal.get("live_state").unwrap_or(&goal["state"])),
                 strval(&goal["owner"]),
                 strval(&goal["workspace"])
             ),
@@ -684,7 +684,8 @@ impl View {
         if let Some(active) = execution["active"]["number"].as_u64() {
             item(
                 format!(
-                    "Iteration {active} running · job {}",
+                    "Iteration {active} · {} · job {}",
+                    if goal["live_state"] == "running" { "running" } else { "unreconciled" },
                     short_id(&execution["active"]["job_id"])
                 ),
                 "\x1b[36m",
@@ -694,6 +695,7 @@ impl View {
             ("Active task", &goal["active_task"]),
             ("Progress", &goal["progress"]),
             ("Stopped", &execution["stop_reason"]),
+            ("Continuation", &goal["continuation_hint"]),
         ] {
             if value.as_str().is_some_and(|text| !text.is_empty()) {
                 item(format!("{label}: {}", strval(value)), "");
@@ -937,7 +939,7 @@ impl View {
                     (
                         format!(
                             "{} {}/{}  {}{}",
-                            cell(&strval(&goal["state"]), 10),
+                            cell(&strval(goal.get("live_state").unwrap_or(&goal["state"])), 10),
                             strval(&goal["completed_milestones"]),
                             strval(&goal["milestones"]),
                             strval(&goal["description"]),
@@ -946,7 +948,7 @@ impl View {
                                 .filter(|n| *n > 0)
                                 .map_or_else(String::new, |n| format!("  · {n} turns"))
                         ),
-                        phase_color(&strval(&goal["state"])),
+                        phase_color(&strval(goal.get("live_state").unwrap_or(&goal["state"]))),
                     )
                 })
                 .collect(),

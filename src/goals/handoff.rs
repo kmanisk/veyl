@@ -133,13 +133,19 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     crate::http::operator::verify_approvals(&settings)?;
     // Reuse the existing operator goal-get path, including its policy
     // verification and owner/workspace filtering. Only one snapshot read.
-    let snapshot = super::operator_call(
+    let mut snapshot = super::operator_call(
         &config,
         &settings,
         client,
         crate::tools::registry::Tool::GoalGet,
         json!({"goal_id":id}),
     )?;
+    // The operator projection includes transient observations. Never bind
+    // controller liveness into the durable handoff digest.
+    let fields = snapshot.as_object_mut().ok_or("Invalid goal snapshot")?;
+    for key in ["live_state", "controller", "continuation_hint"] {
+        fields.remove(key);
+    }
     let goal: Goal = decode(snapshot)?;
     let result = capsule(&goal, expected)?;
     println!("{result}");

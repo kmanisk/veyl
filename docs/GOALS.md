@@ -320,3 +320,50 @@ account. Inspect the final response format of the selected CLI before adding
 it. Veyl launches neither provider until an operator selects and confirms its
 adapter. Use a small, private adapter that keeps credentials out of logs and
 budgets provider spend separately from Veyl's time and turn limits.
+
+## Managed controller liveness (autonomy development checkpoint)
+
+Goal lifecycle state is durable intent. The `state` field stays compatible
+with existing MCP clients and handoff capsules. For goals with stored state
+`running`, the create/update/get/list/next projections may additionally
+report:
+
+- `live_state: running`: the existing local controller holds its kernel
+  lifetime guard and its execution budget has not expired.
+- `live_state: stalled`: no managed controller holds the guard, or its
+  execution budget is unavailable/expired. This does not assert that a
+  remote MCP client or independently linked job is dead.
+- `live_state: unknown`: guard identity/ownership could not be verified.
+
+`controller` is null when no controller is verified; otherwise it reports
+the local runner kind, current turn generation (when present), and existing
+budget deadline. The observation does not grant dispatch authority. The
+kernel guard is released on controller death; it is never forcibly stolen
+because a wall-clock deadline passes. The existing continuation fence
+remains authoritative for uncertain or interrupted turns. Reading liveness
+does not create a controller lock or change the goal revision. The CLI
+`goal park` is an alias for the existing audited pause operation; resume
+alone still does not launch a model.
+
+TUI and dashboard use the live state where present. The handoff digest
+excludes transient controller observations. Manual MCP users can continue
+normal goal calls, and an external agent's reasoning state is not observable
+through MCP. There is not yet a gateway-owned autonomous supervisor.
+
+Ordinary OAuth jobs have bounded per-owner retention. Linking a job to a
+manual goal does not currently pin its signed receipt, so a retained goal
+can reference a job removed by retention. Existing continuation and scoped
+operation pins protect their own pending receipts but are not general
+goal-evidence retention. Autonomous evidence-gated completion must preserve
+or atomically capture verified receipt evidence before eviction, with a
+bounded storage policy. Missing receipts are not successful evidence.
+
+Next checkpoint: extend the existing controller and handoff schema with
+opt-in autonomous execution, durable generation-fenced controller ownership,
+event-driven wakeups, budgets and fake-adapter failure injection. Reuse
+the existing Prepared/Claimed/Dispatching/Confirmed/Uncertain protocol and
+job admission; do not add a second independent execution path. The existing
+foreground adapter requires a static YOLO owner; a new sandboxed least-
+privilege adapter boundary and explicit per-goal grants are required
+before enabling unattended model turns. Never auto-elevate permissions
+or use the ChatGPT web UI as a model transport.
