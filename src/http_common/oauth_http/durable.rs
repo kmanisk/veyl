@@ -49,12 +49,48 @@ fn operation_valid(operation: &str) -> bool {
     )
 }
 
+#[cfg(feature = "test-hooks")]
+fn test_clock_offset_ms(key: &str) -> u64 {
+    std::env::var_os("VEYL_TEST_TIME_CONTROL")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+const fn test_clock_offset_ms(_key: &str) -> u64 {
+    0
+}
+
 fn wall_ms() -> Result<u64, Error> {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Unavailable)?
         .as_millis();
-    u64::try_from(ms).map_err(|_| Error::Unavailable)
+    u64::try_from(ms)
+        .ok()
+        .and_then(|v| v.checked_add(test_clock_offset_ms("wall_advance_ms=")))
+        .ok_or(Error::Unavailable)
+}
+
+fn boottime_ms() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let secs = u64::try_from(ts.tv_sec).ok()?;
+        let nanos = u64::try_from(ts.tv_nsec).ok()?;
+        secs.checked_mul(1000)?
+            .checked_add(nanos / 1_000_000)?
+            .checked_add(test_clock_offset_ms("boot_advance_ms="))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn checked_clock(projected: u64, saved: u64, wall: u64) -> Result<u64, Error> {
@@ -62,6 +98,26 @@ fn checked_clock(projected: u64, saved: u64, wall: u64) -> Result<u64, Error> {
         return Err(Error::Unavailable);
     }
     Ok(projected.max(saved))
+}
+
+fn checked_suspend_clock(
+    mono_projected: u64,
+    boot_projected: Option<u64>,
+    saved: u64,
+    wall: u64,
+) -> Result<(u64, u64), Error> {
+    if let Ok(epoch) = checked_clock(mono_projected, saved, wall) {
+        return Ok((epoch, 0));
+    }
+    let Some(boot) = boot_projected else {
+        return Err(Error::Unavailable);
+    };
+    if boot > mono_projected
+        && let Ok(epoch) = checked_clock(boot, saved, wall)
+    {
+        return Ok((epoch, boot - mono_projected));
+    }
+    Err(Error::Unavailable)
 }
 
 fn seal(snapshot: &Snapshot) -> Result<Value, Error> {
@@ -700,6 +756,7 @@ pub(super) struct Durable {
     binding: String,
     saved_ms: u64,
     anchor: (Instant, u64),
+    boot_anchor_ms: Option<u64>,
     audit: Vec<Receipt>,
 }
 
@@ -760,6 +817,7 @@ impl Durable {
                 binding: binding.into(),
                 saved_ms,
                 anchor,
+                boot_anchor_ms: boottime_ms(),
                 audit,
             },
             registry,
@@ -784,6 +842,7 @@ impl Durable {
         self.previous = previous;
         self.saved_ms = saved_ms;
         self.anchor = anchor;
+        self.boot_anchor_ms = boottime_ms();
         self.audit = audit;
         Ok((registry, grants))
     }
@@ -883,15 +942,44 @@ impl Durable {
         self.finish(transition, registry, grants)
     }
 
-    pub(super) fn clock(&self, now: Instant) -> Result<u64, Error> {
+    fn inspect_clock(&self, now: Instant) -> Result<(u64, u64, Option<u64>), Error> {
         let elapsed = u64::try_from(now.saturating_duration_since(self.anchor.0).as_millis())
             .map_err(|_| Error::Unavailable)?;
-        let projected = self
+        let mono_projected = self
             .anchor
             .1
             .checked_add(elapsed)
             .ok_or(Error::Unavailable)?;
-        checked_clock(projected, self.saved_ms, wall_ms()?)
+        let boot_now = boottime_ms();
+        let boot_projected = self.boot_anchor_ms.zip(boot_now).and_then(|(start, cur)| {
+            let boot_elapsed = cur.checked_sub(start)?;
+            self.anchor.1.checked_add(boot_elapsed)
+        });
+        let (epoch, suspend_ms) =
+            checked_suspend_clock(mono_projected, boot_projected, self.saved_ms, wall_ms()?)?;
+        Ok((epoch, suspend_ms, boot_now))
+    }
+
+    pub(super) fn clock(&self, now: Instant) -> Result<u64, Error> {
+        self.inspect_clock(now).map(|(epoch, _, _)| epoch)
+    }
+
+    /// Reconcile host suspend intervals (`CLOCK_BOOTTIME` advancing while `Instant`
+    /// paused) by advancing stored monotonic token deadlines and re-anchoring, while
+    /// still failing closed on unbacked wall-clock steps.
+    pub(super) fn sync_clock(
+        &mut self,
+        grants: &mut GrantStore,
+        now: Instant,
+    ) -> Result<Duration, Error> {
+        let (epoch, suspend_ms, boot_now) = self.inspect_clock(now)?;
+        let suspend = Duration::from_millis(suspend_ms);
+        if !suspend.is_zero() {
+            grants.advance_suspended(suspend, now);
+            self.anchor = (now, epoch);
+            self.boot_anchor_ms = boot_now;
+        }
+        Ok(suspend)
     }
 
     pub(super) fn begin(&mut self, operation: &str, now: Instant) -> Result<u64, Error> {
@@ -1016,6 +1104,46 @@ mod tests {
         assert!(checked_clock(projected, saved, projected + OFFSET_MS).is_err());
         assert!(checked_clock(projected, projected + 1, projected).is_err());
         assert_eq!(checked_clock(projected, saved, projected), Ok(projected));
+    }
+
+    #[test]
+    fn suspend_clock_reconciles_boottime_gap_while_rejecting_unbacked_wall_jumps() {
+        let anchor_wall = 1_800_000_000_000u64;
+        let saved = anchor_wall;
+        // Normal active advance: no suspend delta.
+        assert_eq!(
+            checked_suspend_clock(anchor_wall + 5_000, Some(anchor_wall + 5_000), saved, anchor_wall + 5_050),
+            Ok((anchor_wall + 5_000, 0))
+        );
+        // 45-minute Linux S3/S0ix suspend: CLOCK_MONOTONIC stayed at +5s while CLOCK_BOOTTIME and
+        // wall clock both advanced +2,705,000ms. Must reconcile with 2,700,000ms suspend delta.
+        let suspend_ms = 2_700_000u64;
+        assert_eq!(
+            checked_suspend_clock(
+                anchor_wall + 5_000,
+                Some(anchor_wall + 5_000 + suspend_ms),
+                saved,
+                anchor_wall + 5_000 + suspend_ms + 120,
+            ),
+            Ok((anchor_wall + 5_000 + suspend_ms, suspend_ms))
+        );
+        // Unbacked wall clock jump (dual-boot / manual clock step) with CLOCK_BOOTTIME still at
+        // CLOCK_MONOTONIC must continue to fail closed.
+        assert!(checked_suspend_clock(
+            anchor_wall + 5_000,
+            Some(anchor_wall + 5_000),
+            saved,
+            anchor_wall + 5_000 + suspend_ms,
+        )
+        .is_err());
+        // Backward wall clock always fails closed even if CLOCK_BOOTTIME is supplied.
+        assert!(checked_suspend_clock(
+            anchor_wall + 5_000,
+            Some(anchor_wall + 5_000),
+            anchor_wall + 6_000,
+            anchor_wall + 5_000,
+        )
+        .is_err());
     }
 
     #[test]

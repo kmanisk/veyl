@@ -840,8 +840,11 @@ impl Native {
             .with_connection_codes()
             .with_policy_admission(move || {
                 use mcp_gateway::core::oauth::Error;
-                let guard = super::operator::PolicyFile::try_admit(&policy_path)
-                    .map_err(|_| Error::Unavailable)?;
+                let guard = super::operator::PolicyFile::admit_bounded(
+                    &policy_path,
+                    std::time::Duration::from_millis(250),
+                )
+                .map_err(|_| Error::Unavailable)?;
                 Ok(Box::new(guard))
             });
         let server = match ingress {
@@ -956,6 +959,25 @@ impl Native {
         now: u64,
     ) -> Option<(Option<usize>, Identity)> {
         let identity = self.server.authenticate(bearer)?;
+        self.check_admitted_identity(settings, identity, now)
+    }
+
+    pub fn admit_family(
+        &self,
+        settings: &Configuration,
+        expected: &Identity,
+        now: u64,
+    ) -> Option<(Option<usize>, Identity)> {
+        let identity = self.server.authenticate_family(expected)?;
+        self.check_admitted_identity(settings, identity, now)
+    }
+
+    fn check_admitted_identity(
+        &self,
+        settings: &Configuration,
+        identity: Identity,
+        now: u64,
+    ) -> Option<(Option<usize>, Identity)> {
         if self.unified {
             if !self.unified_ready(settings) || identity.local_client != self.server.local_client()
             {

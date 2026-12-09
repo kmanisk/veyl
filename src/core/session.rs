@@ -10,6 +10,24 @@ pub struct OwnedSession<O, S, P> {
     pub protocol: P,
 }
 
+#[cfg(feature = "test-hooks")]
+fn effective_idle_timeout() -> Duration {
+    std::env::var_os("VEYL_TEST_TIME_CONTROL")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|line| line.strip_prefix("session_idle_secs="))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        })
+        .map(Duration::from_secs)
+        .unwrap_or(IDLE_TIMEOUT)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+const fn effective_idle_timeout() -> Duration {
+    IDLE_TIMEOUT
+}
+
 impl<O: PartialEq, S: PartialEq, P> OwnedSession<O, S, P> {
     pub fn new(owner: O, scope: S, protocol: P) -> Self {
         Self {
@@ -29,10 +47,10 @@ impl<O: PartialEq, S: PartialEq, P> OwnedSession<O, S, P> {
         &self.scope
     }
     pub fn is_live(&self) -> bool {
-        self.last_used.elapsed() < IDLE_TIMEOUT
+        self.last_used.elapsed() < effective_idle_timeout()
     }
     pub fn idle_remaining(&self) -> Duration {
-        IDLE_TIMEOUT.saturating_sub(self.last_used.elapsed())
+        effective_idle_timeout().saturating_sub(self.last_used.elapsed())
     }
     pub fn touch(&mut self) {
         self.last_used = Instant::now();

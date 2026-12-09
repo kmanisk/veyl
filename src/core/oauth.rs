@@ -633,6 +633,106 @@ impl GrantStore {
         })
     }
 
+    /// Re-verify grant-family liveness for an HTTP request that already passed
+    /// bearer authentication at admission, so a concurrent refresh rotation
+    /// cannot race the request's dispatch worker into a spurious 401.
+    pub fn authenticate_family(
+        &self,
+        family: &Digest32,
+        oauth_client: &str,
+        resource: &str,
+        now: Instant,
+    ) -> Option<AccessIdentity<'_>> {
+        self.entries.iter().find_map(|entry| {
+            if entry.request.binding.client_id != oauth_client
+                || entry.request.binding.resource != resource
+            {
+                return None;
+            }
+            let Stage::Active {
+                code,
+                local_client,
+                mode,
+                optional_scopes,
+                access_until,
+                family_until,
+                ..
+            } = &entry.stage
+            else {
+                return None;
+            };
+            (now < *access_until
+                && family_until.is_none_or(|until| now < until)
+                && same(code, family))
+            .then_some(AccessIdentity {
+                local_client,
+                oauth_client: &entry.request.binding.client_id,
+                resource: &entry.request.binding.resource,
+                family: *code,
+                mode: *mode,
+                optional_scopes,
+                access_remaining: access_until.saturating_duration_since(now),
+                persistent: family_until.is_none(),
+            })
+        })
+    }
+
+    pub(crate) fn matches_active_refresh(
+        &self,
+        family: &Digest32,
+        oauth_client: &str,
+        resource: &str,
+        expected_refresh_digest: &Digest32,
+        now: Instant,
+    ) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.request.binding.client_id == oauth_client
+                && entry.request.binding.resource == resource
+                && matches!(
+                    &entry.stage,
+                    Stage::Active {
+                        code,
+                        refresh,
+                        family_until,
+                        ..
+                    } if same(code, family)
+                        && same(refresh, expected_refresh_digest)
+                        && family_until.is_none_or(|until| now < until)
+                )
+        })
+    }
+
+    /// Advance all monotonic OAuth deadlines by time spent suspended (`CLOCK_BOOTTIME` -
+    /// `CLOCK_MONOTONIC`) and prune expired non-persistent entries.
+    pub(crate) fn advance_suspended(&mut self, suspend: Duration, now: Instant) {
+        fn shift(deadline: &mut Instant, suspend: Duration, now: Instant) {
+            let remaining = deadline.saturating_duration_since(now).saturating_sub(suspend);
+            *deadline = now + remaining;
+        }
+
+        if suspend.is_zero() {
+            return;
+        }
+        for entry in &mut self.entries {
+            match &mut entry.stage {
+                Stage::Pending { until, .. } | Stage::Approved { until, .. } => {
+                    shift(until, suspend, now);
+                }
+                Stage::Active {
+                    access_until,
+                    family_until,
+                    ..
+                } => {
+                    shift(access_until, suspend, now);
+                    if let Some(until) = family_until.as_mut() {
+                        shift(until, suspend, now);
+                    }
+                }
+            }
+        }
+        self.prune(now);
+    }
+
     /// Local operator revocation applies to pending issued codes and all
     /// active families of this native client. Unapproved requests cannot
     /// acquire this client without a subsequent explicit local approval.
@@ -1225,5 +1325,46 @@ mod tests {
         assert_eq!(store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes, &scope);
         store.clamp_optional_scopes(None, &narrowed);
         assert!(store.authenticate(&new_tokens.access_token, RESOURCE, now).unwrap().optional_scopes.is_empty());
+    }
+
+    #[test]
+    fn suspend_advances_access_and_preserves_persistent_refresh_while_family_check_survives_rotation() {
+        let now = Instant::now();
+        let mut store = GrantStore::default();
+        let req = store.begin(request(), now).unwrap();
+        let code = store
+            .approve_local_connection(&req, "local-a", ConnectionMode::Yolo, now, true)
+            .unwrap();
+        let first = store.exchange(&code.code, &registered(), VERIFIER, now).unwrap();
+        let admitted = store.authenticate(&first.access_token, RESOURCE, now).unwrap();
+        let family = admitted.family;
+
+        let rotated = store.refresh(&first.refresh_token, "chat", RESOURCE, now).unwrap();
+        assert!(store.authenticate(&first.access_token, RESOURCE, now).is_none());
+        assert_eq!(
+            store
+                .authenticate_family(&family, "chat", RESOURCE, now)
+                .unwrap()
+                .mode,
+            ConnectionMode::Yolo
+        );
+
+        // Short suspend keeps current access token active with reduced TTL.
+        store.advance_suspended(Duration::from_secs(300), now);
+        let after_short = store.authenticate(&rotated.access_token, RESOURCE, now).unwrap();
+        assert!(after_short.access_remaining <= ACCESS_TTL - Duration::from_secs(300));
+
+        // Suspend past 15-min access TTL expires the access token (and unrotated family checks),
+        // yet persistent refresh survives.
+        store.advance_suspended(Duration::from_secs(900), now);
+        assert!(store.authenticate(&rotated.access_token, RESOURCE, now).is_none());
+        assert!(store.authenticate_family(&family, "chat", RESOURCE, now).is_none());
+        let recovered = store.refresh(&rotated.refresh_token, "chat", RESOURCE, now).unwrap();
+        assert!(store.authenticate(&recovered.access_token, RESOURCE, now).is_some());
+        assert!(store.authenticate_family(&family, "chat", RESOURCE, now).is_some());
+
+        // Revocation invalidates authenticate_family immediately.
+        store.revoke_oauth_client("chat");
+        assert!(store.authenticate_family(&family, "chat", RESOURCE, now).is_none());
     }
 }

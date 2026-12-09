@@ -154,9 +154,10 @@ class OAuthUpstream(native.NativeOAuth):
         self.assertTrue(self.cli("revoke",{"client_id":client,"confirm":True})["revoked"])
         self.assertEqual(self.rpc(at,"tools/list",sa)[0],401)
         log=(self.profile/"audit/events.jsonl").read_text()
-        self.assertIn("http__hello",log)
-        self.assertIn("stdio__probe",log)
-        self.assertGreaterEqual(len(set(__import__("re").findall(r"oauth-job-v1-[0-9a-f]{64}",log))),2)
+        self.assertEqual(log,"")
+        verify=subprocess.run([str(native.BIN.with_name("veyl")),"audit","verify","--config",str(self.config)],capture_output=True,text=True,timeout=10,env=dict(os.environ,HOME=str(self.base)))
+        self.assertEqual(verify.returncode,0,verify.stderr)
+        self.assertIn("VERIFY_RESULT=VALID",verify.stdout)
         for secret in (at,bt,"stdio-canary","restart-canary","other-canary","http-canary"):
             self.assertNotIn(secret,log)
     def test_upstream_manifest_refuses_widening_and_restart_without_opt_in(self):

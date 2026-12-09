@@ -35,7 +35,7 @@ class NativeOAuth(unittest.TestCase):
         self.audit.parent.mkdir(mode=0o700)
         self.audit.touch(mode=0o600)
         self.config = self.base / "clients.json"
-        self.doc = {"audit_log": str(self.audit), "admin_listen":"127.0.0.1:0",
+        self.doc = {"audit_log": str(self.audit), "audit_retain_history": True, "admin_listen":"127.0.0.1:0",
                     "clients":[{"id":preview.LOCAL,
                                 "token_sha256": hashlib.sha256(NATIVE_TOKEN.encode()).hexdigest(),
                                 "root":str(self.root), "expires_at_unix_seconds": int(time.time())+300,

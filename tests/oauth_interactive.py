@@ -499,17 +499,16 @@ class OAuthInteractive(jobs.OAuthJobs):
             )
             self.assertEqual(c_status, 200, c_body)
 
-        # Durable audit recorded interactive operations without leaking stdin or tokens.
+        # Under 1.4.1 session-only audit retention default, interactive operations
+        # do not accumulate on disk and neither stdin secrets nor tokens leak.
         audit = (self.profile / "audit" / "events.jsonl").read_bytes()
-        for tool_name in (
-            b"process_start",
-            b"process_input",
-            b"process_resize",
-            b"shell_status",
-            b"shell_reset",
-            b"job_cancel",
-        ):
-            self.assertIn(tool_name, audit)
+        self.assertEqual(audit, b"")
+        verify = subprocess.run(
+            [str(jobs.native.BIN.with_name("veyl")), "audit", "verify", "--config", str(self.config)],
+            capture_output=True, text=True, timeout=10, env=dict(os.environ, HOME=str(self.base)),
+        )
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        self.assertIn("VERIFY_RESULT=VALID", verify.stdout)
         for secret in (b"STDIN_SECRET_1", at.encode(), bt.encode()):
             self.assertNotIn(secret, audit)
         # Also verify restart with --workspace-interactive on a non-interactive profile fails.

@@ -284,6 +284,23 @@ impl PolicyFile {
         Ok(guard)
     }
 
+    /// Wait briefly on transient exclusive locks held by local operator CLI
+    /// commands while still failing closed immediately on pending mutations.
+    pub(crate) fn admit_bounded(path: &Path, wait: std::time::Duration) -> io::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::try_admit(path) {
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+    }
+
     pub(crate) fn input_snapshot(path: &Path, digest: &[u8; 32]) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
         use subtle::ConstantTimeEq;

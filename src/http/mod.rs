@@ -283,7 +283,7 @@ async fn handle_control_stream(
 
 const MAX_BODY: usize = 1_048_576;
 const MAX_SESSIONS: usize = 128;
-const MAX_CONNECTIONS: usize = 32;
+const MAX_CONNECTIONS: usize = 64;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 use mcp_gateway::core::{
     protocol::MCP_VERSION,
@@ -1742,15 +1742,7 @@ async fn serve_admitted(
             }
             Ok((settings, identity))
         };
-        let loaded = if let Some(oauth) = &state.oauth {
-            oauth
-                .server
-                .admission_work(false, load)
-                .await
-                .map_err(|_| ())
-        } else {
-            tokio::task::spawn_blocking(load).await.map_err(|_| ())
-        };
+        let loaded = tokio::task::spawn_blocking(load).await.map_err(|_| ());
         match loaded {
             Ok(Ok(result)) => result,
             Ok(Err(message)) => return simple(StatusCode::SERVICE_UNAVAILABLE, message),
@@ -1882,18 +1874,35 @@ async fn serve_admitted(
     if !accepted {
         return simple(StatusCode::SERVICE_UNAVAILABLE, "Audit unavailable");
     }
+    let session_header = one(request.headers(), "Mcp-Session-Id").map(str::to_owned);
+    if request.headers().contains_key("Mcp-Session-Id") && session_header.is_none() {
+        return simple(StatusCode::BAD_REQUEST, "Invalid MCP session header");
+    }
+    if request.method() == Method::DELETE {
+        let Some(session_id) = session_header else {
+            return simple(StatusCode::BAD_REQUEST, "MCP session required");
+        };
+        let mut sessions = state.sessions.lock().await;
+        let Some(existing) = sessions.get(&session_id) else {
+            return simple(StatusCode::NOT_FOUND, "Unknown MCP session");
+        };
+        if !existing.belongs_to(&client.id, &session_scope) {
+            return simple(StatusCode::FORBIDDEN, "Session access denied");
+        }
+        sessions.remove(&session_id);
+        #[cfg(target_os = "linux")]
+        state.activity.close_session(&session_id);
+        return simple(StatusCode::NO_CONTENT, "");
+    }
     // Even unsupported HTTP methods require Host/Origin validation and
     // bearer admission. GET without SSE is explicitly 405 under MCP 2025-11-25.
     if request.method() != Method::POST {
         return simple(StatusCode::METHOD_NOT_ALLOWED, "Only POST is supported");
     }
-    if one(request.headers(), "content-type") != Some("application/json") {
+    if !one(request.headers(), "content-type").is_some_and(|v| {
+        mcp_gateway::http_common::oauth_http::oauth_content_type(v, "application/json")
+    }) {
         return simple(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required");
-    }
-
-    let session_header = one(request.headers(), "Mcp-Session-Id").map(str::to_owned);
-    if request.headers().contains_key("Mcp-Session-Id") && session_header.is_none() {
-        return simple(StatusCode::BAD_REQUEST, "Invalid MCP session header");
     }
     #[cfg(target_os = "linux")]
     let mut evidence = provider_turn::Evidence::parse(request.headers());
@@ -1943,7 +1952,18 @@ async fn serve_admitted(
         }
     }
 
-    if method == Some("initialize") && session_header.is_none() {
+    if method == Some("initialize") {
+        if let Some(ref existing_id) = session_header {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(existing) = sessions.get(existing_id) {
+                if !existing.belongs_to(&client.id, &session_scope) {
+                    return simple(StatusCode::FORBIDDEN, "Session access denied");
+                }
+                sessions.remove(existing_id);
+                #[cfg(target_os = "linux")]
+                state.activity.close_session(existing_id);
+            }
+        }
         let Ok(files) = FileAccess::new(&client.root) else {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Client root unavailable");
         };
@@ -2134,6 +2154,16 @@ async fn serve_admitted(
         }
         let trace_key = call.as_ref().map(activity::Call::trace_key);
         let expected_client_id = client.id.clone();
+        #[cfg(feature = "test-hooks")]
+        if let Some(marker_path) = std::env::var_os("VEYL_TEST_WORKER_HOLD_MARKER") {
+            let marker = std::path::PathBuf::from(marker_path);
+            let _ = std::fs::write(&marker, b"ready");
+            let release = marker.with_extension("release");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !release.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         return match tokio::task::spawn_blocking(move || {
             let _worker = worker;
             let Ok((_admission, current)) = state.policy.read() else {
@@ -2147,8 +2177,9 @@ async fn serve_admitted(
                 let Some(oauth) = &state.oauth else {
                     return simple(StatusCode::UNAUTHORIZED, "Unauthorized");
                 };
-                match oauth
-                    .admit(&current, bearer.as_ref().and_then(|h| h.to_str().ok()), now)
+                match oauth_identity
+                    .as_ref()
+                    .and_then(|expected| oauth.admit_family(&current, expected, now))
                     .filter(|(_, identity)| Some(identity) == oauth_identity.as_ref())
                 {
                     Some((Some(index), id)) => {

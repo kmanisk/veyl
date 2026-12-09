@@ -41,6 +41,32 @@ limit remains. Session-only mode retains the configured capacity limit for
 the durable security ledger, not ordinary session activity. Neither mode
 automatically deletes historical records. Keep independent audit anchors.
 
+## Persistent OAuth connectivity & suspend recovery (1.4.2)
+
+- **Refresh idempotency before delivery**: Unredeemed refresh rotations cache
+  their newly issued `(access_token, refresh_token)` pair in memory for 15s
+  (cleared immediately when the new `access_token` is used, rotated, revoked,
+  or mode-switched), preventing dropped Funnel responses or parallel client
+  refreshes from revoking active persistent grant families while keeping
+  post-redemption replay protection intact.
+- **Worker-dispatch family check**: Requests already admitted at HTTP ingress
+  via an active `access_token` verify active grant-family liveness, mode, and
+  access expiry inside the dispatch worker so concurrent refresh rotations
+  cannot race in-flight tool executions into spurious `401` responses.
+- **Suspend clock reconciliation**: Durable OAuth state reconciles Linux host
+  suspend intervals where `CLOCK_BOOTTIME` advances alongside wall time while
+  `CLOCK_MONOTONIC` is paused, advancing in-memory monotonic deadlines so
+  expired access tokens expire cleanly while persistent refresh families and
+  OAuth storage survive sleep/resume without entering `clock_discontinuity`.
+  Unbacked wall-clock jumps and rollbacks still fail closed.
+- **Reconnect, forwarding & lock tolerance**: `POST /mcp` `initialize` cleanly
+  replaces an expired or same-owner `Mcp-Session-Id` (preserving `403` for
+  foreign sessions), `DELETE /mcp` returns `204`, `application/json; charset=utf-8`
+  is accepted, Funnel `X-Forwarded-For` validates single and comma-separated
+  IPv4/IPv6 hops (clients with unreachable host IPv6 fall back to IPv4 Funnel
+  relays cleanly), policy lock admission tolerates transient CLI locks (250ms),
+  and connection/worker concurrency limits are raised to 64.
+
 ## Local platform diagnostics
 
 On the supported Linux x86-64 target, run:

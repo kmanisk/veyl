@@ -55,6 +55,8 @@ type Fields = BTreeMap<String, String>;
 const BODY_LIMIT: usize = 16_384;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DELIVERY_TTL: Duration = Duration::from_secs(60);
+const RECENT_REFRESH_TTL: Duration = Duration::from_secs(15);
+const MAX_RECENT_REFRESHES: usize = 64;
 
 /// An authenticated OAuth grant family, not native execution authority.
 #[derive(Clone)]
@@ -88,7 +90,7 @@ impl PartialEq for Identity {
 
 impl Eq for Identity {}
 
-fn identity(state: &State, bearer: Option<&str>) -> Option<Identity> {
+fn identity(state: &mut State, bearer: Option<&str>) -> Option<Identity> {
     if state.failed {
         return None;
     }
@@ -97,6 +99,7 @@ fn identity(state: &State, bearer: Option<&str>) -> Option<Identity> {
         state
             .grants
             .authenticate(raw, state.registry.resource().resource(), Instant::now())?;
+    let family = id.family;
     let registration = state.registry.get(id.oauth_client)?;
     if id.local_client != state.local_client {
         return None;
@@ -106,6 +109,49 @@ fn identity(state: &State, bearer: Option<&str>) -> Option<Identity> {
     } else {
         ConnectionMode::Standard
     };
+    let expires_at = (SystemTime::now() + id.access_remaining)
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let result = Identity {
+        local_client: id.local_client.into(),
+        oauth_client: id.oauth_client.into(),
+        family,
+        mode,
+        optional_scopes: id.optional_scopes.clone(),
+        expires_at,
+        persistent: id.persistent,
+    };
+    // Receiving a request bearing the newly rotated access token proves
+    // delivery; subsequent replays of its predecessor refresh token revoke.
+    state
+        .recent_refreshes
+        .retain(|_, cached| cached.family != family);
+    Some(result)
+}
+
+fn identity_for_family(state: &State, expected: &Identity) -> Option<Identity> {
+    if state.failed {
+        return None;
+    }
+    let id = state.grants.authenticate_family(
+        &expected.family,
+        &expected.oauth_client,
+        state.registry.resource().resource(),
+        Instant::now(),
+    )?;
+    let registration = state.registry.get(id.oauth_client)?;
+    if id.local_client != state.local_client {
+        return None;
+    }
+    let mode = if registration.mode() == ConnectionMode::Yolo && id.mode == ConnectionMode::Yolo {
+        ConnectionMode::Yolo
+    } else {
+        ConnectionMode::Standard
+    };
+    if mode != expected.mode || id.optional_scopes != &expected.optional_scopes {
+        return None;
+    }
     let expires_at = (SystemTime::now() + id.access_remaining)
         .duration_since(UNIX_EPOCH)
         .ok()?
@@ -293,6 +339,7 @@ impl Server {
             state.registry = registry;
             state.grants = grants;
             state.deliveries.clear();
+            state.recent_refreshes.clear();
             state.failed = false;
             return Ok(reauth);
         }
@@ -303,6 +350,7 @@ impl Server {
         let response = state.transaction("global_mode", None, |s, now| {
             reauth = apply_global_modes(&mut s.registry, &mut s.grants, target, now);
             s.deliveries.clear();
+            s.recent_refreshes.clear();
             json_reply(StatusCode::OK, json!({"ok": true}))
         });
         if response.status() != StatusCode::OK {
@@ -355,6 +403,7 @@ impl Server {
         }
         state.grants.clamp_optional_scopes(max_timeshift, retained_roots);
         state.deliveries.clear();
+        state.recent_refreshes.clear();
         let state_ref = &mut *state;
         let finish_ok = state_ref
             .durable
@@ -482,7 +531,15 @@ impl Server {
         if !state.clock_valid() {
             return None;
         }
-        identity(&state, bearer)
+        identity(&mut state, bearer)
+    }
+
+    pub fn authenticate_family(&self, expected: &Identity) -> Option<Identity> {
+        let mut state = self.shared.lock().ok()?;
+        if !state.clock_valid() {
+            return None;
+        }
+        identity_for_family(&state, expected)
     }
 
     pub fn operator_matches(&self, verifier: &[u8; 32]) -> bool {
@@ -567,10 +624,22 @@ struct Delivery {
     decision: Decision,
     until: Instant,
 }
+struct RecentRefresh {
+    oauth_client: String,
+    resource: String,
+    family: [u8; 32],
+    new_refresh_digest: [u8; 32],
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    access_until: Instant,
+    until: Instant,
+}
 struct State {
     registry: ClientRegistry,
     grants: GrantStore,
     deliveries: BTreeMap<[u8; 32], Delivery>,
+    recent_refreshes: BTreeMap<[u8; 32], RecentRefresh>,
     connection_codes: bool,
     operator: [u8; 32],
     local_client: String,
@@ -585,17 +654,51 @@ impl State {
         if self.failed {
             return false;
         }
-        if self
-            .durable
-            .as_ref()
-            .is_some_and(|d| d.clock(Instant::now()).is_err())
-        {
-            audit("clock_discontinuity");
-            crate::http_common::event_log::optional("Veyl OAuth: host clock changed unexpectedly; synchronize the clock and restart Veyl. Existing security checks remain enforced.".into());
-            self.fail_storage();
-            return false;
+        let now = Instant::now();
+        let sync = {
+            let grants = &mut self.grants;
+            self.durable
+                .as_mut()
+                .map(|durable| durable.sync_clock(grants, now))
+        };
+        match sync {
+            None => true,
+            Some(Ok(suspend)) => {
+                if !suspend.is_zero() {
+                    self.shift_transient_deadlines(suspend, now);
+                }
+                true
+            }
+            Some(Err(_)) => {
+                audit("clock_discontinuity");
+                crate::http_common::event_log::optional("Veyl OAuth: host clock changed unexpectedly; synchronize the clock and restart Veyl. Existing security checks remain enforced.".into());
+                self.fail_storage();
+                false
+            }
         }
-        true
+    }
+
+    fn shift_transient_deadlines(&mut self, suspend: Duration, now: Instant) {
+        self.deliveries.retain(|_, delivery| {
+            let remaining = delivery.until.saturating_duration_since(now).saturating_sub(suspend);
+            if remaining.is_zero() {
+                false
+            } else {
+                delivery.until = now + remaining;
+                true
+            }
+        });
+        self.recent_refreshes.retain(|_, cached| {
+            let remaining = cached.until.saturating_duration_since(now).saturating_sub(suspend);
+            if remaining.is_zero() {
+                false
+            } else {
+                cached.until = now + remaining;
+                cached.access_until =
+                    now + cached.access_until.saturating_duration_since(now).saturating_sub(suspend);
+                true
+            }
+        });
     }
 
     fn transaction(
@@ -604,6 +707,9 @@ impl State {
         client: Option<String>,
         run: impl FnOnce(&mut Self, Instant) -> Reply,
     ) -> Reply {
+        if !self.clock_valid() {
+            return oauth_error(Error::Unavailable);
+        }
         let now = Instant::now();
         let Some(durable) = self.durable.as_mut() else {
             return run(self, now);
@@ -633,12 +739,14 @@ impl State {
     }
     fn prune_deliveries(&mut self, now: Instant) {
         self.deliveries.retain(|_, v| now < v.until);
+        self.recent_refreshes.retain(|_, v| now < v.until);
     }
 
     fn fail_storage(&mut self) {
         self.failed = true;
         self.grants = GrantStore::default();
         self.deliveries.clear();
+        self.recent_refreshes.clear();
         audit("storage_failed");
     }
 
@@ -1142,7 +1250,70 @@ fn token(state: &mut State, body: &[u8], now: Instant) -> Reply {
             let Some(refresh) = field(&fields, "refresh_token") else {
                 return oauth_error(Error::InvalidRequest);
             };
-            state.grants.refresh(refresh, client, resource, now)
+            state.prune_deliveries(now);
+            let retry_tokens = token_digest(refresh).and_then(|old_digest| {
+                let cached = state.recent_refreshes.get(&old_digest)?;
+                (cached.oauth_client == client
+                    && cached.resource == resource
+                    && state.grants.matches_active_refresh(
+                        &cached.family,
+                        client,
+                        resource,
+                        &cached.new_refresh_digest,
+                        now,
+                    ))
+                .then(|| Tokens {
+                    access_token: cached.access_token.clone(),
+                    refresh_token: cached.refresh_token.clone(),
+                    expires_in: cached
+                        .access_until
+                        .saturating_duration_since(now)
+                        .as_secs()
+                        .min(cached.expires_in)
+                        .max(1),
+                })
+            });
+            if let Some(tokens) = retry_tokens {
+                Ok(tokens)
+            } else {
+                let res = state.grants.refresh(refresh, client, resource, now);
+                if let Ok(ref issued) = res
+                    && let (Some(old_digest), Some(new_refresh_digest), Some(family)) = (
+                        token_digest(refresh),
+                        token_digest(&issued.refresh_token),
+                        state
+                            .grants
+                            .authenticate(&issued.access_token, resource, now)
+                            .map(|id| id.family),
+                    )
+                {
+                    state.recent_refreshes.retain(|_, v| v.family != family);
+                    if state.recent_refreshes.len() >= MAX_RECENT_REFRESHES
+                        && let Some(oldest_key) = state
+                            .recent_refreshes
+                            .iter()
+                            .min_by_key(|(_, v)| v.until)
+                            .map(|(k, _)| *k)
+                    {
+                        state.recent_refreshes.remove(&oldest_key);
+                    }
+                    state.recent_refreshes.insert(
+                        old_digest,
+                        RecentRefresh {
+                            oauth_client: client.to_owned(),
+                            resource: resource.to_owned(),
+                            family,
+                            new_refresh_digest,
+                            access_token: issued.access_token.clone(),
+                            refresh_token: issued.refresh_token.clone(),
+                            expires_in: issued.expires_in,
+                            access_until: now + Duration::from_secs(issued.expires_in),
+                            until: now + RECENT_REFRESH_TTL,
+                        },
+                    );
+                }
+                res
+            }
         }
         _ => return error(StatusCode::BAD_REQUEST, "unsupported_or_invalid_grant_type"),
     };
@@ -1259,10 +1430,12 @@ fn consent(
                             true
                         };
                         s.deliveries.retain(|_, v| v.decision.client_id() != client);
+                        s.recent_refreshes.retain(|_, v| v.oauth_client != client);
                     }
                 }
                 ConnectionMode::Standard => {
                     s.grants.downgrade_oauth_client(&client);
+                    s.recent_refreshes.retain(|_, v| v.oauth_client != client);
                 }
             }
             if s.connection_codes {
@@ -1478,6 +1651,9 @@ fn approve_request(
             state.registry.set_mode(&oauth_client_id, approved_mode);
             if approved_mode == ConnectionMode::Standard {
                 state.grants.downgrade_oauth_client(&oauth_client_id);
+                state
+                    .recent_refreshes
+                    .retain(|_, v| v.oauth_client != oauth_client_id);
                 if state.connection_codes {
                     state.grants.invalidate_pending(&oauth_client_id);
                 }
@@ -1518,6 +1694,9 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
         state
             .deliveries
             .retain(|_, v| v.decision.client_id() != client);
+        state
+            .recent_refreshes
+            .retain(|_, v| v.oauth_client != client);
         if let Err(e) = state.persist() {
             return oauth_error(e);
         }
@@ -1629,8 +1808,11 @@ where
             (!marked || one(headers, "tailscale-funnel-request") == Some("?1"))
                 && one(headers, "x-forwarded-host") == Some(authority)
                 && one(headers, "x-forwarded-proto") == Some("https")
-                && one(headers, "x-forwarded-for")
-                    .is_some_and(|v| v.parse::<std::net::IpAddr>().is_ok())
+                && one(headers, "x-forwarded-for").is_some_and(|v| {
+                    !v.is_empty()
+                        && v.split(',')
+                            .all(|hop| hop.trim().parse::<std::net::IpAddr>().is_ok())
+                })
                 && !headers.contains_key("forwarded")
                 && ![
                     "tailscale-user-login",
@@ -1675,8 +1857,21 @@ where
     let query = req.uri().query().map(str::to_owned);
     let method = req.method().clone();
     let auth = one(headers, "authorization").map(str::to_owned);
-    let admission_auth = auth.clone();
-    Event::stage(trace, "admission");
+    let has_auth_header = headers.contains_key(header::AUTHORIZATION);
+    let route = (!admin).then(|| public_route(&path)).flatten();
+    if !admin && matches!(route, Some(Route::Mcp)) {
+        Event::stage(trace, "mcp_authentication");
+    } else {
+        Event::stage(trace, "admission");
+    }
+    enum AdmissionOutcome {
+        Reply(Reply),
+        Admin,
+        Mcp(String),
+        Public(Route),
+    }
+    let check_path = path.clone();
+    let has_query = query.is_some();
     let admitted = shared
         .work(admin, move |state| {
             let budget = if admin {
@@ -1685,56 +1880,47 @@ where
                 &mut state.public_budget
             };
             if !budget.take(if admin { 30 } else { 60 }) {
-                return Some(oauth_error(Error::Capacity));
+                return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
             }
-            if admin
-                && !admission_auth
+            if admin {
+                if !auth
                     .as_deref()
                     .and_then(bearer_text)
                     .is_some_and(|v| bool::from(v.ct_eq(&state.operator)))
-            {
-                return Some(error(StatusCode::UNAUTHORIZED, "unauthorized"));
+                {
+                    return AdmissionOutcome::Reply(error(StatusCode::UNAUTHORIZED, "unauthorized"));
+                }
+                if !matches!(
+                    check_path.as_str(),
+                    "/inspect" | "/approve" | "/deny" | "/revoke"
+                ) || has_query
+                {
+                    return AdmissionOutcome::Reply(error(StatusCode::NOT_FOUND, "not_found"));
+                }
+                return AdmissionOutcome::Admin;
             }
-            None
+            let Some(route) = route else {
+                return AdmissionOutcome::Reply(error(StatusCode::NOT_FOUND, "not_found"));
+            };
+            if route != Route::Mcp && has_auth_header {
+                return AdmissionOutcome::Reply(oauth_error(Error::InvalidRequest));
+            }
+            if route != Route::Authorize && has_query {
+                return AdmissionOutcome::Reply(oauth_error(Error::InvalidRequest));
+            }
+            if route == Route::Mcp {
+                if identity(state, auth.as_deref()).is_none() {
+                    return AdmissionOutcome::Reply(unauthorized(state));
+                }
+                return AdmissionOutcome::Mcp(state.registry.resource().challenge());
+            }
+            AdmissionOutcome::Public(route)
         })
         .await;
-    match admitted {
-        Ok(None) => {}
-        Ok(Some(response)) => return response,
-        Err(e) => return oauth_error(e),
-    }
-    Event::stage(trace, "route_validation");
-    if admin {
-        if !matches!(path.as_str(), "/inspect" | "/approve" | "/deny" | "/revoke")
-            || query.is_some()
-        {
-            return error(StatusCode::NOT_FOUND, "not_found");
-        }
-    } else {
-        let Some(route) = public_route(&path) else {
-            return error(StatusCode::NOT_FOUND, "not_found");
-        };
-        if route != Route::Mcp && req.headers().contains_key(header::AUTHORIZATION) {
-            return oauth_error(Error::InvalidRequest);
-        }
-        if route != Route::Authorize && query.is_some() {
-            return oauth_error(Error::InvalidRequest);
-        }
-        if route == Route::Mcp {
-            Event::stage(trace, "mcp_authentication");
-            match shared
-                .work(false, move |state| {
-                    if identity(state, auth.as_deref()).is_none() {
-                        return Some(unauthorized(state));
-                    }
-                    None
-                })
-                .await
-            {
-                Ok(None) => {}
-                Ok(Some(response)) => return response,
-                Err(e) => return oauth_error(e),
-            }
+    let route = match admitted {
+        Ok(AdmissionOutcome::Reply(response)) => return response,
+        Ok(AdmissionOutcome::Admin) => None,
+        Ok(AdmissionOutcome::Mcp(challenge)) => {
             Event::stage(trace, "mcp_dispatch");
             let mut response = native(req).await;
             response.headers_mut().insert(
@@ -1746,61 +1932,57 @@ where
                 header::HeaderValue::from_static("no-referrer"),
             );
             if response.status() == StatusCode::UNAUTHORIZED
-                && let Ok(Some(challenge)) = shared
-                    .work(false, |state| {
-                        unauthorized(state)
-                            .headers()
-                            .get(header::WWW_AUTHENTICATE)
-                            .cloned()
-                    })
-                    .await
+                && let Ok(value) = header::HeaderValue::from_str(&challenge)
             {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, challenge);
+                response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
             }
             return response;
         }
-        if matches!(
+        Ok(AdmissionOutcome::Public(route)) => Some(route),
+        Err(e) => return oauth_error(e),
+    };
+    Event::stage(trace, "route_validation");
+    if let Some(route) = route
+        && matches!(
             route,
             Route::ProtectedResource | Route::AuthorizationServer | Route::Authorize
-        ) {
-            let read_only = route != Route::Authorize;
-            if !(method == Method::GET || read_only && method == Method::HEAD)
-                || !req.body().is_end_stream()
-            {
-                return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
-            }
-            Event::stage(trace, if read_only { "metadata" } else { "authorization" });
-            return shared
-                .work(false, move |state| match route {
-                    Route::ProtectedResource => json_reply(
-                        StatusCode::OK,
-                        state.registry.resource().protected_metadata(),
-                    ),
-                    Route::AuthorizationServer => json_reply(
-                        StatusCode::OK,
-                        state.registry.resource().authorization_metadata(),
-                    ),
-                    Route::Authorize => {
-                        let query = query.as_deref().unwrap_or("");
-                        if let Some(response) = authorization_followup(state, query, Instant::now()) {
-                            return response;
-                        }
-                        let client = form(query.as_bytes()).and_then(|f| {
-                            field(&f, "client_id")
-                                .filter(|id| state.registry.get(id).is_some())
-                                .map(str::to_owned)
-                        });
-                        state.transaction("authorize", client, |state, now| {
-                            authorize(state, query, now)
-                        })
-                    }
-                    _ => unreachable!(),
-                })
-                .await
-                .unwrap_or_else(oauth_error);
+        )
+    {
+        let read_only = route != Route::Authorize;
+        if !(method == Method::GET || read_only && method == Method::HEAD)
+            || !req.body().is_end_stream()
+        {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
         }
+        Event::stage(trace, if read_only { "metadata" } else { "authorization" });
+        return shared
+            .work(false, move |state| match route {
+                Route::ProtectedResource => json_reply(
+                    StatusCode::OK,
+                    state.registry.resource().protected_metadata(),
+                ),
+                Route::AuthorizationServer => json_reply(
+                    StatusCode::OK,
+                    state.registry.resource().authorization_metadata(),
+                ),
+                Route::Authorize => {
+                    let query = query.as_deref().unwrap_or("");
+                    if let Some(response) = authorization_followup(state, query, Instant::now()) {
+                        return response;
+                    }
+                    let client = form(query.as_bytes()).and_then(|f| {
+                        field(&f, "client_id")
+                            .filter(|id| state.registry.get(id).is_some())
+                            .map(str::to_owned)
+                    });
+                    state.transaction("authorize", client, |state, now| {
+                        authorize(state, query, now)
+                    })
+                }
+                _ => unreachable!(),
+            })
+            .await
+            .unwrap_or_else(oauth_error);
     }
     if method != Method::POST {
         return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
@@ -1873,7 +2055,7 @@ where
         .unwrap_or_else(oauth_error)
 }
 
-fn oauth_content_type(value: &str, expected: &str) -> bool {
+pub fn oauth_content_type(value: &str, expected: &str) -> bool {
     let Some((media_type, parameter)) = value.split_once(';') else {
         return value.eq_ignore_ascii_case(expected);
     };
@@ -2170,6 +2352,7 @@ fn open_inner(
             registry,
             grants,
             deliveries: BTreeMap::new(),
+            recent_refreshes: BTreeMap::new(),
             connection_codes: false,
             operator,
             local_client: local_client.clone(),
@@ -2312,5 +2495,108 @@ mod tests {
         assert!(consent_input("unknown", b"{}").is_err());
         assert!(consent_input("inspect", &vec![b' '; 8193]).is_err());
         assert_eq!(encode("a&b=+ %/é"), "a%26b%3D%2B%20%25%2F%C3%A9");
+    }
+
+    #[test]
+    fn unredeemed_refresh_retries_safely_then_revokes_after_redemption() {
+        let server = open(
+            "https://node.example",
+            json!({"operator_token":"a".repeat(64),"local_fixture_client":"fixture"}),
+            None,
+        )
+        .unwrap();
+        let resource = "https://node.example/mcp";
+        let redirect = "https://client.example/cb";
+        let verifier = "v".repeat(64);
+        let challenge = {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            use sha2::{Digest, Sha256};
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        };
+        let client_id = {
+            let mut state = server.shared.lock().unwrap();
+            let registered = state
+                .registry
+                .register(
+                    "Retry Fixture",
+                    &[redirect],
+                    "none",
+                    &["authorization_code", "refresh_token"],
+                    &["code"],
+                    SCOPE,
+                )
+                .unwrap();
+            registered.client_id().to_owned()
+        };
+        let code = {
+            let mut state = server.shared.lock().unwrap();
+            let now = Instant::now();
+            let binding = state.registry.binding(&client_id, redirect, resource).unwrap();
+            let req = crate::core::oauth::AuthorizationRequest::new(
+                binding,
+                &challenge,
+                "S256",
+                None,
+            )
+            .unwrap();
+            let handle = state.grants.begin(req, now).unwrap();
+            state
+                .grants
+                .approve_local_connection(&handle, "fixture", ConnectionMode::Standard, now, true)
+                .unwrap()
+                .code
+        };
+        let initial = {
+            let mut state = server.shared.lock().unwrap();
+            let now = Instant::now();
+            let binding = state.registry.binding(&client_id, redirect, resource).unwrap();
+            state.grants.exchange(&code, &binding, &verifier, now).unwrap()
+        };
+        let refresh_body = format!(
+            "grant_type=refresh_token&client_id={}&resource={}&refresh_token={}",
+            encode(&client_id),
+            encode(resource),
+            encode(&initial.refresh_token),
+        );
+        // First refresh rotates R1 -> (A2, R2).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let read_json = |reply: Reply| -> (StatusCode, Value) {
+            let status = reply.status();
+            let bytes = rt.block_on(reply.into_body().collect()).unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        };
+        let (status1, first_json) = read_json({
+            let mut state = server.shared.lock().unwrap();
+            token(&mut state, refresh_body.as_bytes(), Instant::now())
+        });
+        assert_eq!(status1, StatusCode::OK);
+        let a2 = first_json["access_token"].as_str().unwrap().to_owned();
+        let r2 = first_json["refresh_token"].as_str().unwrap().to_owned();
+
+        // Concurrent or retried R1 before A2/R2 delivery returns the same (A2, R2) without revoking.
+        let (status_retry, retry_json) = read_json({
+            let mut state = server.shared.lock().unwrap();
+            token(&mut state, refresh_body.as_bytes(), Instant::now())
+        });
+        assert_eq!(status_retry, StatusCode::OK);
+        assert_eq!(retry_json["access_token"], a2);
+        assert_eq!(retry_json["refresh_token"], r2);
+
+        // Using A2 authenticates cleanly and redeems the rotation.
+        let bearer_a2 = format!("Bearer {a2}");
+        let id = server.authenticate(Some(&bearer_a2)).unwrap();
+        assert!(server.authenticate_family(&id).is_some());
+
+        // Replaying R1 AFTER A2 was redeemed fails closed and revokes the family.
+        let (status_replay, _) = read_json({
+            let mut state = server.shared.lock().unwrap();
+            token(&mut state, refresh_body.as_bytes(), Instant::now())
+        });
+        assert_eq!(status_replay, StatusCode::BAD_REQUEST);
+        assert!(server.authenticate(Some(&bearer_a2)).is_none());
+        assert!(server.authenticate_family(&id).is_none());
     }
 }

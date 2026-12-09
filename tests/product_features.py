@@ -275,6 +275,7 @@ class ProductFeatures(unittest.TestCase):
         self.assertEqual(json.loads(body)["state"], "canceled")
 
     def test_project_and_system_context_scoped_and_bounded(self):
+        self.doc["audit_retain_history"] = True
         self.doc["clients"][0]["tools"].extend(["project_context","system_context"])
         self.write_config()
         (self.workspace / "AGENTS.md").write_text("project instructions")
@@ -350,6 +351,8 @@ class ProductFeatures(unittest.TestCase):
         self.assertEqual(json.loads(self.request(self.admin, "GET", "/api/dashboard/servers", **headers)[2])["servers"], [])
 
     def test_upstream_sandbox_and_per_tool_grants(self):
+        self.doc["audit_retain_history"] = True
+        self.write_config()
         probe = self.base / "probe.py"
         probe.write_text(STDIO_PEER)
         self.start()
