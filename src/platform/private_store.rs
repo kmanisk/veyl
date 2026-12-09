@@ -37,6 +37,10 @@ impl Store {
         Self::open_goal_records(config, "goals.json", 2 * 1024 * 1024)
     }
 
+    pub fn open_goal_autonomy(config: &Path) -> Result<Self, String> {
+        Self::open_goal_records(config, "autonomy.json", 4096)
+    }
+
     pub fn open_goal_schedules(config: &Path) -> Result<Self, String> {
         Self::open_goal_records(config, "schedules.json", 256 * 1024)
     }
@@ -64,10 +68,20 @@ impl Store {
         {
             return Err("Invalid goal run lock".into());
         }
-        let name = format!("runner-{id}.lock");
+        self.controller_guard(&format!("runner-{id}.lock"))
+    }
+
+    pub fn goal_autonomy_guard(&self) -> Result<OwnedFd, String> {
+        if self.1 != "autonomy.json" {
+            return Err("Invalid autonomy controller lock".into());
+        }
+        self.controller_guard("autonomy-controller.lock")
+    }
+
+    fn controller_guard(&self, name: &str) -> Result<OwnedFd, String> {
         let fd = fs::openat(
             &self.0,
-            name.as_str(),
+            name,
             OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::CREATE,
             Mode::from_raw_mode(0o600),
         )

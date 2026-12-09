@@ -125,7 +125,20 @@ async fn handle_control_stream(
         return;
     }
     let parsed: Value = serde_json::from_str(trimmed).unwrap_or(Value::Null);
-    let response_line = if parsed["action"] == "global_mode" {
+    let response_line = if parsed["action"] == "goal_autonomy" {
+        let result = if state.diagnostic_only
+            || parsed["config"].as_str().map(std::path::Path::new) != Some(state.policy.path())
+        {
+            Err("Autonomy request does not match running policy".to_owned())
+        } else {
+            state.autonomy.request(state.policy.path().to_owned(), parsed.clone()).await
+        };
+        let (status, body) = match result {
+            Ok(value) => (200, value),
+            Err(error) => (409, serde_json::json!({"error":error})),
+        };
+        format!("{}\n", serde_json::json!({"status":status,"body":body}))
+    } else if parsed["action"] == "global_mode" {
         let snapshot = state.clone();
         let result = tokio::task::spawn_blocking(move || {
             use operator::Mode;
@@ -334,6 +347,8 @@ struct State {
     tool_workers: Arc<Semaphore>,
     #[cfg(target_os = "linux")]
     upstream_requests: upstream_requests::Requests,
+    #[cfg(target_os = "linux")]
+    autonomy: crate::goals::supervisor::Supervisor,
 }
 
 #[cfg(target_os = "linux")]
@@ -1018,6 +1033,8 @@ fn run_loop(
             tool_workers: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             #[cfg(target_os = "linux")]
             upstream_requests: upstream_requests::Requests::default(),
+            #[cfg(target_os = "linux")]
+            autonomy: crate::goals::supervisor::Supervisor::default(),
         });
         schedule_session_expiry(&state);
         // The updater probes the bound TCP listener before committing its
@@ -1177,6 +1194,10 @@ fn run_loop(
         #[cfg(target_os = "linux")]
         let transport_diag = state.oauth.as_ref().and_then(|_| TransportDiagnostics::from_env());
         event_log::init();
+        #[cfg(target_os = "linux")]
+        if !state.diagnostic_only {
+            state.autonomy.restore(state.policy.path().to_owned()).await;
+        }
         let (shutdown, _) = watch::channel(false);
         let (control_shutdown_tx, mut control_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
         let mut connections = JoinSet::new();
@@ -1418,6 +1439,8 @@ fn run_loop(
                 drop(permit);
             });
         }
+        #[cfg(target_os = "linux")]
+        state.autonomy.shutdown();
         drop(ingress_closed);
         #[cfg(target_os = "linux")]
         drop(cf_closed);

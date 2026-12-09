@@ -5087,3 +5087,18 @@ job controls. Existing runner's static YOLO restriction must not be bypassed.
 Next: generation-fenced autonomous supervisor with deterministic fake
 adapter and failure-injection tests. Full crash-hook and historical
 matrix not rerun. No production install, restart, version bump or push.
+
+## Gateway-managed autonomy checkpoint (2026-12-09)
+
+Candidate only, branch candidate/autonomous-goals. Gateway ownership,
+generation-bound native grant, durable global disable epoch, bounded
+event-driven controller, opt-in same-boot recovery and dashboard/CLI
+admission implemented. Explicit native authorization and independent review
+are mandatory. No automatic enrollment of existing goals or remote clients.
+Managed controller tests include real signed-review completion, reported
+blocker hold, retry backoff, capacity and six crash boundaries. See
+../evidence/managed-retry/verification.md in the candidate parent for exact
+artifacts and limitations. Native adapter boundary only; real authenticated
+provider call, confined dedicated MCP identity, automated approval/review
+orchestration and general receipt retention are not complete. No production
+promotion.

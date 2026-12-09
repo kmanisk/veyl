@@ -14,6 +14,7 @@ use crate::tools::registry::Tool;
 mod handoff;
 pub(crate) mod review;
 mod runner;
+pub(crate) use runner::supervisor;
 pub(crate) mod workers;
 
 const MAX_GOALS: usize = 128;
@@ -276,10 +277,10 @@ impl Goal {
         let deadline = self.execution.controller_deadline();
         let generation = self.execution.controller_generation();
         match store.goal_controller_live(&self.id) {
-            Ok(true) if deadline.is_some_and(|end| end > crate::http::unix_seconds()) => {
+            Ok(true) if self.execution.controller_budget_live() => {
                 value["live_state"] = json!("running");
                 value["controller"] = json!({
-                    "kind": "local_runner",
+                    "kind": if self.execution.is_managed() { "gateway_supervisor" } else { "local_runner" },
                     "generation": generation,
                     "deadline": deadline,
                 });
@@ -287,7 +288,7 @@ impl Goal {
             Ok(true) => {
                 value["live_state"] = json!("stalled");
                 value["controller"] = json!({
-                    "kind": "local_runner",
+                    "kind": if self.execution.is_managed() { "gateway_supervisor" } else { "local_runner" },
                     "generation": generation,
                     "deadline": deadline,
                 });
@@ -537,7 +538,20 @@ pub(crate) fn execute(
     record: impl Fn(&str, AuditPhase) -> bool,
     owns_job: impl Fn(&str, &str) -> bool,
 ) -> Result<Value, String> {
-    let store = Store::open_goals(config)?;
+    // Managed controllers share this short transaction lock with MCP calls.
+    // Retry only before any mutation or audit intent has been published.
+    let store = {
+        let mut attempts = 0;
+        loop {
+            match Store::open_goals(config) {
+                Err(error) if error == "State in use or lock unavailable" && attempts < 4 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result?,
+            }
+        }
+    };
     let mut registry = load(&store)?;
     match tool {
         Tool::GoalList => {
@@ -621,7 +635,8 @@ pub(crate) fn execute(
     if current.state.terminal() {
         return Err("Goal is already terminal".into());
     }
-    if current.execution.is_active() && !matches!(tool, Tool::GoalPause | Tool::GoalCancel) {
+    if (current.execution.is_active() || current.state == State::Running && current.execution.is_managed())
+        && !matches!(tool, Tool::GoalPause | Tool::GoalCancel) {
         return Err("An iteration owns this goal. Pause or cancel it before editing".into());
     }
     let goal = registry.goals.get_mut(&id).ok_or("Goal unavailable")?;
@@ -803,6 +818,9 @@ pub(crate) fn operator_call(
 
 pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::io::Read;
+    if args.first().is_some_and(|arg| arg == "autonomy") {
+        return supervisor::cli(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "schedule") {
         return runner::schedule_cli(&args[1..]);
     }

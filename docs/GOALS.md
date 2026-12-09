@@ -348,7 +348,7 @@ alone still does not launch a model.
 TUI and dashboard use the live state where present. The handoff digest
 excludes transient controller observations. Manual MCP users can continue
 normal goal calls, and an external agent's reasoning state is not observable
-through MCP. There is not yet a gateway-owned autonomous supervisor.
+through MCP. The opt-in native supervisor described below can own a managed goal.
 
 Ordinary OAuth jobs have bounded per-owner retention. Linking a job to a
 manual goal does not currently pin its signed receipt, so a retained goal
@@ -358,12 +358,71 @@ goal-evidence retention. Autonomous evidence-gated completion must preserve
 or atomically capture verified receipt evidence before eviction, with a
 bounded storage policy. Missing receipts are not successful evidence.
 
-Next checkpoint: extend the existing controller and handoff schema with
-opt-in autonomous execution, durable generation-fenced controller ownership,
-event-driven wakeups, budgets and fake-adapter failure injection. Reuse
-the existing Prepared/Claimed/Dispatching/Confirmed/Uncertain protocol and
-job admission; do not add a second independent execution path. The existing
-foreground adapter requires a static YOLO owner; a new sandboxed least-
-privilege adapter boundary and explicit per-goal grants are required
-before enabling unattended model turns. Never auto-elevate permissions
-or use the ChatGPT web UI as a model transport.
+## Gateway-managed native autonomy (isolated development candidate)
+
+The existing foreground continuation engine can now be hosted by the gateway.
+No controller, periodic scheduler or timer runs for an idle goal. Admission is
+local-operator-only; creating or updating an MCP goal never starts execution.
+
+1. Create a goal with `require_review: true` under an existing static native
+   YOLO client that has task execution and goal grants.
+2. Approve the absolute executable and its exact SHA-256. A wrapper around
+   the existing Codex adapter can supply the adapter's explicit options.
+   The wrapper is a trusted native executable, not a Veyl sandbox or a new
+   client grant. Verify all dependencies and provider credentials separately.
+3. Use the local Goals dashboard or the running gateway's private control
+   socket. The CLI below addresses that socket, not a remote MCP endpoint.
+
+```bash
+veyl goal autonomy start GOAL_ID REVISION \
+  --runner /absolute/path/to/approved-adapter \
+  --sha256 EXACT_SHA256 --confirm-native-runner \
+  --iterations 8 --seconds 900 --retries 2
+veyl goal autonomy status
+veyl goal autonomy disable --confirm
+veyl goal autonomy enable --confirm
+```
+
+The default admission limit is two concurrent managed controllers. A single
+gateway ownership guard and per-goal kernel guards prevent duplicate local
+ownership. The signed authorization binds generation, executable digest,
+owner, grant revision, credential fingerprint, kill-switch epoch and boot
+deadline. No client is upgraded automatically. The existing goal revision and
+continuation fence serialize publication and job admission. The controller
+rechecks current authority before each dispatch.
+
+The active controller waits on receipt and goal-directory events, a stop
+event, and one bounded BOOTTIME timer; retries use bounded backoff. A short
+goal-store lock retry occurs only before mutation. Turn count, deadlines,
+output limits, failures and stagnant progress are bounded by the existing
+runner. Pause, cancel and global disable stop further dispatch. Disabling
+autonomy persists the kill switch; enabling creates a new epoch, not a replay
+of prior approvals.
+
+`--resume-on-restart` opts into same-boot recovery of the existing generation
+and remaining budget. It does not permit automatic recovery across a host
+reboot. Explicit `goal autonomy recover` takes the same goal ID, revision,
+runner identity and confirmation; it reconciles existing state rather than
+granting a new budget. Prepared/claimed crashes stop safely. Ambiguous
+dispatches and interrupted signed receipts are held for inspection, never
+replayed. In particular, the existing systemd scope launcher may not
+initialize its worker before a gateway launch-boundary crash. A signed
+successful turn is required to progress; an attached job ID alone is not
+proof of successful initialization.
+
+A managed goal pauses for independent review when its roadmap and acceptance
+criteria are reported ready. The existing signed scoped-review prepare,
+dispatch and accept protocol remains required. A reported blocker stops the
+controller. Neither text evidence nor provider success alone authorizes
+completion.
+
+### Remaining gates
+
+This candidate supports explicitly trusted native adapters only. The existing
+Codex adapter example was tested with a fake CLI, not a real authenticated
+provider invocation. Dedicated least-privilege MCP identities and a confined
+model adapter, provider cost enforcement, structured human requests and
+approval-triggered resumption, automated independent-check orchestration,
+and generic ordinary-job evidence retention remain open. No ChatGPT web
+adapter, automatic privilege escalation or provider spending was added.
+No existing goal is automatically converted to managed autonomy.

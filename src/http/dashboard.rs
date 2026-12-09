@@ -948,6 +948,26 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         .await;
         return result;
     }
+    if path == "/api/dashboard/goal-autonomy" {
+        if remote {
+            return forbidden();
+        }
+        let value = if method == Method::GET {
+            json!({"operation":"status"})
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
+        {
+            let Ok(value) = body(request).await else { return bad() };
+            value
+        } else {
+            return forbidden();
+        };
+        return match state.autonomy.request(state.policy.path().to_owned(), value).await {
+            Ok(value) => ok(value),
+            Err(error) => json_response(Status::CONFLICT, json!({"error":error}), None),
+        };
+    }
     if path == "/api/dashboard/goals" {
         if remote {
             return forbidden();

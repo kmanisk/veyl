@@ -1746,6 +1746,7 @@ async function liveTick() {
         if (tab === "audit") await loadActivity();
         else if (tab === "jobs" && !byId("job-controls").hidden) await loadJobs(currentJobCursor, true);
         else if (tab === "goals" && statusDue) {
+          if (goalSelection) await refreshGoalAutonomy();
           if (goalSelection && !byId("goal-detail").contains(document.activeElement)) {
             await showGoal(goalSelection, true);
           } else if (!goalSelection && !byId("goals-list").contains(document.activeElement)) {
@@ -1973,6 +1974,88 @@ let renderedGoalRevision;
 function goalError(error) {
   byId("goal-message").textContent = error.message;
 }
+async function refreshGoalAutonomy() {
+  const controls = byId("goal-autonomy-controls");
+  if (remote) { controls.hidden = true; return; }
+  try {
+    const status = await request("goal-autonomy");
+    controls.hidden = false;
+    byId("goal-autonomy-status").textContent = status.disabled
+      ? "Autonomy disabled" : "Managed controllers " + status.active.length + "/" + status.limit;
+    const button = byId("goal-autonomy-toggle");
+    button.textContent = status.disabled ? "Enable autonomy" : "Disable autonomy";
+    button.onclick = async () => {
+      if (!window.confirm(status.disabled
+        ? "Enable new explicitly approved autonomous runs? Old approvals will not be restored."
+        : "Stop managed controllers and prevent new autonomous runs? Other jobs are unchanged.")) return;
+      button.disabled = true;
+      try {
+        await request("goal-autonomy", {operation:status.disabled ? "enable" : "disable", confirm:true});
+        await loadGoals(goalPage);
+      } catch (error) { goalError(error); }
+      finally { button.disabled = false; }
+    };
+  } catch (error) {
+    controls.hidden = true;
+    if (error.status !== 404) throw error;
+  }
+}
+function renderAutonomyForm(parent, goal) {
+  if (remote || !goal.require_review || goal.controller
+      || !["pending", "running", "paused"].includes(goal.state) || goal.blockers?.length) return;
+  const existing = goal.execution?.budget;
+  const recovery = Boolean(existing?.managed && goal.state === "running");
+  const section = add(parent, "details", "");
+  add(section, "summary", recovery ? "Recover managed run" : "Start autonomous run");
+  add(section, "p", "Local operator only. This uses an explicitly trusted native runner with the goal owner's existing grants. No automatic permission upgrade. The runner may incur provider charges; independent review is required.");
+  const form = add(section, "form", "");
+  const field = (label, type, value, min, max) => {
+    const row = add(form, "label", label + " ");
+    const input = add(row, "input", "");
+    input.type = type;
+    input.value = value;
+    input.required = true;
+    if (min !== undefined) input.min = min;
+    if (max !== undefined) input.max = max;
+    return input;
+  };
+  const runner = field("Approved absolute executable", "text", existing?.runner || "");
+  const digest = field("Exact SHA-256", "text", existing?.digest || "");
+  digest.pattern = "[0-9a-f]{64}";
+  const iterations = field("Turn budget", "number", "8", 1, 16);
+  const seconds = field("Wall seconds", "number", "900", 1, 86400);
+  const retries = field("Retry budget", "number", "2", 0, 5);
+  const restartLabel = add(form, "label", "Allow same-boot gateway restart recovery ");
+  const restart = add(restartLabel, "input", "");
+  restart.type = "checkbox";
+  const confirmLabel = add(form, "label", "I authorize this exact native executable, budget and goal revision ");
+  const confirm = add(confirmLabel, "input", "");
+  confirm.type = "checkbox";
+  confirm.required = true;
+  if (recovery) {
+    for (const input of [runner, digest, iterations, seconds, retries, restart]) input.disabled = true;
+    add(form, "p", "Recovery reuses the existing signed generation and remaining budget; it cannot authorize a new run.");
+  }
+  const start = add(form, "button", recovery ? "Recover" : "Start");
+  start.type = "submit";
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!confirm.checked) return;
+    start.disabled = true;
+    try {
+      await request("goal-autonomy", {
+        operation: recovery ? "recover" : "start",
+        request: {
+          goal_id: goal.id, revision: goal.revision, runner:runner.value,
+          runner_sha256:digest.value, iterations:Number(iterations.value),
+          seconds:Number(seconds.value), retries:Number(retries.value), recover:recovery,
+          confirm_native_runner:true, resume_on_restart:restart.checked
+        }
+      });
+      await loadGoals(goalPage);
+    } catch (error) { goalError(error); start.disabled = false; }
+  };
+}
 async function loadGoals(cursor) {
   const generation = ++goalGeneration;
   const page = await request("goals" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
@@ -1992,6 +2075,7 @@ async function loadGoals(cursor) {
     add(item, "span", " " + (goal.live_state || goal.state) + " · " + goal.completed_milestones + "/" + goal.milestones + " milestones"
       + (goal.iterations ? " · " + goal.iterations + " iterations" : ""));
   }
+  await refreshGoalAutonomy();
   if (goalSelection) await showGoal(goalSelection);
 }
 function goalItems(parent, title, values, render) {
@@ -2121,6 +2205,7 @@ async function showGoal(id, live = false) {
       };
     }
   }
+  renderAutonomyForm(detail, goal);
   goalItems(detail, "Acceptance criteria", goal.acceptance_criteria, (row, value) => {
     row.textContent = value.description;
     if (value.evidence) add(row, "p", value.evidence);

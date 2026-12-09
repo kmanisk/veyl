@@ -3791,3 +3791,14 @@ budgets, approval suspension and signed receipt retention/capture.
 Existing turn fences and kernel lifetime guard remain authoritative;
 no timer-based takeover of a still-held controller lock.
 The current production service and all goals/jobs remain untouched.
+
+## Gateway-managed autonomy checkpoint (2026-12-09)
+
+Supersedes the liveness-only checkpoint above. The gateway owns a bounded
+explicitly approved native runner; see GOALS.md for operator commands and
+remaining gates. The optimized binary and crash-hook variant are retained in
+the candidate parent's evidence/managed-retry directory. Never deploy on the
+basis of the fake provider fixture alone. Signed review is still explicitly
+prepared and accepted by the operator; ordinary receipt retention and the
+dedicated confined model-client boundary remain open. No new daemon,
+provider spend or production changes.

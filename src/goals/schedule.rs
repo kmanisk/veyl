@@ -636,6 +636,7 @@ fn run_claim(config: &Path, schedule: &Schedule) -> Result<(), String> {
                 retries: options.retries,
                 failures: 0,
                 stagnant: 0,
+                managed: None,
             });
             current.state = State::Running;
             Ok(())
