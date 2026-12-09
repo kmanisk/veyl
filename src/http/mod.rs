@@ -51,7 +51,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use mcp_gateway::http_common::{event_log, one, one_value};
@@ -282,7 +282,9 @@ async fn handle_control_stream(
 }
 
 const MAX_BODY: usize = 1_048_576;
-const MAX_SESSIONS: usize = 128;
+const MAX_SESSIONS: usize = 4096;
+#[cfg(target_os = "linux")]
+const WORKER_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 64;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 use mcp_gateway::core::{
@@ -316,6 +318,7 @@ struct State {
     #[cfg(target_os = "linux")]
     jobs: Option<Jobs>,
     sessions: Mutex<HashMap<String, Session>>,
+    session_wake: Arc<Notify>,
     #[cfg(target_os = "linux")]
     activity: Arc<activity::Activity>,
     failures: Mutex<HashMap<IpAddr, Failure>>,
@@ -996,6 +999,7 @@ fn run_loop(
             #[cfg(target_os = "linux")]
             jobs,
             sessions: Mutex::new(HashMap::new()),
+            session_wake: Arc::new(Notify::new()),
             #[cfg(target_os = "linux")]
             activity: admin.as_ref().map(|a| Arc::clone(&a.activity)).unwrap_or_default(),
             failures: Mutex::new(HashMap::new()),
@@ -1015,6 +1019,7 @@ fn run_loop(
             #[cfg(target_os = "linux")]
             upstream_requests: upstream_requests::Requests::default(),
         });
+        schedule_session_expiry(&state);
         // The updater probes the bound TCP listener before committing its
         // transaction. Do not admit requests until the rollback window closes.
         #[cfg(target_os = "linux")]
@@ -1990,19 +1995,13 @@ async fn serve_admitted(
             return json_response(StatusCode::OK, reply, None);
         }
         let mut sessions = state.sessions.lock().await;
-        sessions.retain(|id, value| {
-            let live = value.is_live();
-            #[cfg(target_os = "linux")]
-            if !live {
-                state.activity.close_session(id);
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = id;
-            live
-        });
         if sessions.len() >= MAX_SESSIONS {
-            return simple(StatusCode::SERVICE_UNAVAILABLE, "Session capacity reached");
+            reclaim_sessions(&state, &mut sessions);
+            if sessions.len() >= MAX_SESSIONS {
+                return simple(StatusCode::SERVICE_UNAVAILABLE, "Session capacity reached");
+            }
         }
+        let wake_expiry = sessions.is_empty();
         let Ok(id) = random_id::<24>() else {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Session unavailable");
         };
@@ -2027,8 +2026,9 @@ async fn serve_admitted(
             id.clone(),
             Session::new(client.id.clone(), session_scope, protocol),
         );
-        #[cfg(target_os = "linux")]
-        schedule_session_expiry(&state, id.clone());
+        if wake_expiry {
+            state.session_wake.notify_one();
+        }
         #[allow(unused_mut)]
         let mut response = json_response(StatusCode::OK, reply, Some(&id));
         #[cfg(target_os = "linux")]
@@ -2133,9 +2133,28 @@ async fn serve_admitted(
         drop(sessions);
         // Blocking work may outlive a disconnected or timed-out RPC. Keep
         // its capacity slot until the actual worker exits.
-        let Ok(worker) = state.tool_workers.clone().try_acquire_owned() else {
+        let Ok(Ok(worker)) = tokio::time::timeout(
+            WORKER_QUEUE_TIMEOUT,
+            state.tool_workers.clone().acquire_owned(),
+        )
+        .await
+        else {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Tool workers busy");
         };
+        // The connection cap bounds waiters. A session may have ended while
+        // queued; never dispatch against a deleted, expired or foreign session.
+        {
+            let sessions = state.sessions.lock().await;
+            let Some(current) = sessions.get(&session_id) else {
+                return simple(StatusCode::NOT_FOUND, "Unknown MCP session");
+            };
+            if !current.belongs_to(&client.id, &session_scope) {
+                return simple(StatusCode::FORBIDDEN, "Session access denied");
+            }
+            if !current.is_live() {
+                return simple(StatusCode::NOT_FOUND, "Expired MCP session");
+            }
+        }
         let cos_request = payload["params"]["name"].as_str().is_some_and(|name| {
             matches!(
                 name,
@@ -2292,26 +2311,44 @@ async fn serve_admitted(
     )
 }
 
-// One deadline per admitted session, not a polling service. Weak ownership
-// ensures the timer never keeps the gateway alive. Touching a session delays
-// expiry without creating another task or holding the session-map lock asleep.
-#[cfg(target_os = "linux")]
-fn schedule_session_expiry(state: &Arc<State>, id: String) {
+// One gateway-owned timer, regardless of how many sessions are created or
+// deleted. No polling while empty, and no per-session sleeping tasks left
+// behind by reconnect churn. Expired sessions never regain access.
+fn reclaim_sessions(state: &State, sessions: &mut HashMap<String, Session>) -> Option<Duration> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+    let mut next = None::<Duration>;
+    sessions.retain(|id, session| {
+        let remaining = session.idle_remaining();
+        if remaining.is_zero() {
+            #[cfg(target_os = "linux")]
+            state.activity.close_session(id);
+            #[cfg(not(target_os = "linux"))]
+            let _ = id;
+            false
+        } else {
+            next = Some(next.map_or(remaining, |previous| previous.min(remaining)));
+            true
+        }
+    });
+    next
+}
+
+fn schedule_session_expiry(state: &Arc<State>) {
+    let wake = Arc::clone(&state.session_wake);
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
-        let mut delay = mcp_gateway::core::session::IDLE_TIMEOUT;
         loop {
-            tokio::time::sleep(delay).await;
-            let Some(state) = state.upgrade() else { return };
-            let mut sessions = state.sessions.lock().await;
-            let Some(session) = sessions.get(&id) else {
-                return;
+            let next = {
+                let Some(state) = state.upgrade() else { return };
+                let mut sessions = state.sessions.lock().await;
+                reclaim_sessions(&state, &mut sessions)
             };
-            delay = session.idle_remaining();
-            if delay.is_zero() {
-                sessions.remove(&id);
-                state.activity.close_session(&id);
-                return;
+            match next {
+                Some(delay) => {
+                    let _ = tokio::time::timeout(delay, wake.notified()).await;
+                }
+                None => wake.notified().await,
             }
         }
     });
@@ -4275,6 +4312,22 @@ async fn bounded_body(mut body: Incoming, limit: usize) -> Result<Vec<u8>, Statu
 }
 
 fn simple(status: StatusCode, message: &'static str) -> Reply {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        // Fixed labels only: never log an arbitrary error string, token,
+        // session ID, command, path or request body.
+        let reason = match message {
+            "Session capacity reached" => "session_capacity",
+            "Tool workers busy" => "tool_worker_capacity",
+            "Authorization state unavailable or restart required" => "policy_admission",
+            "Gateway audit unavailable" | "Audit unavailable" => "audit_admission",
+            "Client root unavailable" => "client_root",
+            "Session unavailable" => "session_allocation",
+            "Session activity unavailable" => "session_activity",
+            "Tool operation unavailable" => "tool_worker_failure",
+            _ => "client_resolution_or_policy",
+        };
+        event_log::optional(format!("<4>MCP_UNAVAILABLE reason={reason}"));
+    }
     let mut response = Response::new(Full::new(Bytes::from_static(message.as_bytes())));
     *response.status_mut() = status;
     response.headers_mut().insert(

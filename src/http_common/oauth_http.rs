@@ -368,9 +368,22 @@ impl Shared {
                 .policy_admission
                 .as_ref()
                 .map(|guard| guard())
-                .transpose()?;
-            let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
+                .transpose()
+                .inspect_err(|_| {
+                    crate::http_common::event_log::optional(
+                        "<4>MCP_UNAVAILABLE reason=oauth_policy_admission".into(),
+                    );
+                })?;
+            let mut state = shared.lock().map_err(|_| {
+                crate::http_common::event_log::optional(
+                    "<4>MCP_UNAVAILABLE reason=oauth_state_lock".into(),
+                );
+                Error::Unavailable
+            })?;
             if !state.clock_valid() {
+                crate::http_common::event_log::optional(
+                    "<4>MCP_UNAVAILABLE reason=oauth_clock_or_storage".into(),
+                );
                 return Err(Error::Unavailable);
             }
             Ok(run(&mut state))

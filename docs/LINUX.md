@@ -41,6 +41,26 @@ limit remains. Session-only mode retains the configured capacity limit for
 the durable security ledger, not ordinary session activity. Neither mode
 automatically deletes historical records. Keep independent audit anchors.
 
+## Bounded MCP session capacity and worker backpressure (1.4.4)
+
+- **Expanded session table (`4096` slots)**: Raises active concurrent MCP
+  sessions from `128` to `4096` with a single shared background expiry timer
+  (`schedule_session_expiry`) preserving the 30-minute idle timeout without
+  per-session task or timer growth.
+- **Lazy expiration sweep**: Reclaims expired sessions on ingress capacity
+  pressure and via the single earliest-deadline timer, failing closed with
+  `503 Session capacity reached` if all `4096` active sessions remain live.
+- **Bounded tool worker queue**: Retaining `64` execution workers, queued tool
+  and `tools/list` dispatches wait up to `1s` on `WORKER_QUEUE_TIMEOUT` before
+  failing closed with `503 Tool workers busy`, and re-verify session ownership,
+  existence, and liveness after acquiring a worker slot.
+- **Secret-free unavailability diagnostics**: HTTP `503` responses emit fixed
+  `MCP_UNAVAILABLE reason=...` labels (`session_capacity`,
+  `tool_worker_capacity`, `policy_admission`, `audit_admission`,
+  `oauth_policy_admission`, `oauth_state_lock`, `oauth_clock_or_storage`, and
+  session allocation/worker failure labels) without tokens, session IDs, or
+  request bodies.
+
 ## Multi-client OAuth & Funnel compatibility hardening (1.4.3)
 
 - **Cross-family reconnect recovery**: `POST /mcp` `initialize` carrying an
