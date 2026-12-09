@@ -6,30 +6,40 @@ daemon. Linux jobs and Git inspection need unprivileged user namespaces
 and Bubblewrap. The Git tool also needs `/usr/bin/git`. Neither systemd
 nor Tailscale is required for a foreground server.
 
-## Retained audit history (1.4.0)
+## Session activity and optional retained audit history
 
-The default hard total audit quota remains unchanged for existing deployments.
-A local operator can opt in to retained history by setting
+By default, or with `"audit_retain_history": false`, ordinary MCP activity
+is kept in bounded memory for the protocol session, not appended to the
+historical ledger. Session records expire with the idle MCP session
+(30 minutes) or on service exit. This does not identify a ChatGPT chat or
+delete durable job receipts, job output, TimeShift checkpoints, grants,
+essential security transitions, or diagnostic service logs.
+
+The security ledger remains mandatory. Signed current job receipts support
+detached execution and recovery; an unresolved staged file has a bounded,
+checksummed proof in the atomic audit checkpoint. A successful operation
+retires its staging proof rather than accumulating an activity history.
+Uncertain operations may retain recovery proofs. The checkpoint is version 3
+while these proofs exist and returns to version 2 when all are resolved.
+The legacy chain and external anchors continue to verify historical records;
+the compact proof checksum is not a separate externally anchored history.
+
+A local operator can opt into complete durable activity history by setting
 `"audit_retain_history": true` in the private credential configuration
-while the service is stopped, after verifying and exporting the existing
-audit head. Restart with 1.4.0 or newer. This storage-only option preserves
-existing OAuth bindings; other runtime/policy settings remain bound.
-No records are discarded, and old anchors continue to verify the full chain.
+while stopped, after verifying and exporting the existing audit head.
+This option preserves OAuth bindings. Switching the setting does not
+delete existing historical records or abandon pending recovery proofs.
+Do not downgrade to a reader that does not support a pending version 3
+checkpoint. Resolve all pending stages before downgrading, verify the
+chain and check the older reader's capacity and format requirements.
 
-In retained-history mode the total byte quota no longer stops admission.
+Retained-history mode removes the fixed total byte quota for appends.
 Segments default to 64 MiB (an explicit max_audit_file_bytes remains honored).
-Writes fail closed if the filesystem has less than 2 GiB plus write headroom
-available, or fewer than 16 available inodes on a filesystem with a fixed
-inode count. The existing 4096-segment ceiling remains. Real disk exhaustion
-and corruption still deny audited operations. History grows on disk and full
-verification costs grow with it; this is not unlimited storage or automatic
-deletion/archival to another filesystem.
-
-Before downgrading, remove the opt-in from a stopped service's configuration
-and verify compatibility of the entire ledger with the older binary.
-Do not truncate history to downgrade: 1.3.4 cannot verify histories larger
-than its 256 MiB verification limit. Keep independent audit anchors and
-monitor free disk space and segment count. No new service is required.
+Writes fail closed below 2 GiB free space plus write headroom or fewer than
+16 available inodes on a filesystem with a fixed inode count. The 4096-segment
+limit remains. Session-only mode retains the configured capacity limit for
+the durable security ledger, not ordinary session activity. Neither mode
+automatically deletes historical records. Keep independent audit anchors.
 
 ## Local platform diagnostics
 

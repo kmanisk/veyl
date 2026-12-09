@@ -197,8 +197,11 @@ active or uncertain jobs globally and five per client. It retains at most
 can archive completed directories while the gateway is stopped. Unknown
 outcomes retain their reservations pending operator reconciliation.
 
-The gateway syncs an audit intent and a signed `starting` receipt before
-launching a detached runner. The runner holds a kernel lease for the job,
+The gateway syncs a signed `starting` receipt before launching a detached
+runner. With `audit_retain_history: true`, it additionally syncs the
+historical audit intent. In session-only mode the signed current receipt
+is the durable launch/recovery proof; the verified security ledger remains
+mandatory. The runner holds a kernel lease for the job,
 sets its working directory by a verified root handle and uses a fixed
 `PATH` and `LC_ALL`. Profile execution uses direct argv and disables Linux
 privilege gains on exec. The runner owns a separate session and gives its
@@ -215,8 +218,11 @@ and memory ceilings as unavailable.
 
 Receipts include the client, argv hash, root and working directory, limits,
 runner and child identities, exit information, and truncation status.
-Updates fsync the stage, rename it, then fsync the directory. The runner
-syncs its final audit outcome before publishing a terminal receipt. The
+Updates fsync the stage, rename it, then fsync the directory. In full-history
+mode the runner syncs its final audit outcome before publishing a terminal
+receipt. In session-only mode it verifies the bound security ledger and
+durably publishes the same signed terminal receipt without a duplicate
+historical event. The
 gateway verifies receipts with a store-local HMAC key and reconciles
 unfinished receipts using the lease and process identity. It never
 replays jobs. The runner continues across a gateway exit. On a new HTTP

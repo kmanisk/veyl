@@ -355,7 +355,7 @@ impl Monitor {
         if integrity != "unchanged" {
             audit_ok &= self.audit.record_runtime_mode(&self.owner.client, "cos_exec_git_integrity", "standard", AuditPhase::Uncertain);
         }
-        audit_ok &= self.audit.record_runtime_mode(&self.owner.client, "cos_exec_command", "standard", phase);
+        audit_ok &= self.audit.record_activity_mode(&self.owner.client, "cos_exec_command", "standard", phase);
         if let Ok(mut s) = shared.0.lock() {
             s.uncertain = result.reason == "uncertain" || !audit_ok;
             s.completion = Some(Completion { exit: result, integrity, audit_ok });
@@ -535,14 +535,14 @@ impl Sessions {
             let mut command = scopes.command(&launch.scope_id, "--cos-exec-worker", seconds, launch.cpu, launch.memory);
             command.arg(raw).stdin(Stdio::from(std::os::fd::OwnedFd::from(child)))
                 .stdout(Stdio::piped()).stderr(Stdio::piped());
-            if !audit.record_runtime_mode(&owner.client, "cos_exec_command", "standard", AuditPhase::Intent) { return Err(FAILED); }
+            if !audit.record_activity_mode(&owner.client, "cos_exec_command", "standard", AuditPhase::Intent) { return Err(FAILED); }
             if cancellation.is_some_and(|c| c.check().is_err()) {
-                let _ = audit.record_runtime_mode(&owner.client,"cos_exec_command","standard",AuditPhase::Failure);
+                let _ = audit.record_activity_mode(&owner.client,"cos_exec_command","standard",AuditPhase::Failure);
                 return Err("EXEC_CANCELLED");
             }
             let child = match command.spawn() {
                 Ok(child) => Running { child, control: parent, waited: false, _lifetime: lifetime },
-                Err(_) => { let _ = audit.record_runtime_mode(&owner.client,"cos_exec_command","standard",AuditPhase::Failure); return Err(FAILED); }
+                Err(_) => { let _ = audit.record_activity_mode(&owner.client,"cos_exec_command","standard",AuditPhase::Failure); return Err(FAILED); }
             };
             drop(command);
             let shared = Arc::new((Mutex::new(Shared::new(request.to_owned())), Condvar::new()));

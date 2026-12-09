@@ -31,6 +31,9 @@ impl<O: PartialEq, S: PartialEq, P> OwnedSession<O, S, P> {
     pub fn is_live(&self) -> bool {
         self.last_used.elapsed() < IDLE_TIMEOUT
     }
+    pub fn idle_remaining(&self) -> Duration {
+        IDLE_TIMEOUT.saturating_sub(self.last_used.elapsed())
+    }
     pub fn touch(&mut self) {
         self.last_used = Instant::now();
     }
@@ -59,6 +62,7 @@ mod tests {
         assert!(session.is_live());
         session.last_used = Instant::now() - IDLE_TIMEOUT;
         assert!(!session.is_live());
+        assert!(session.idle_remaining().is_zero());
         session.touch();
         assert!(session.is_live());
         assert_eq!(session.protocol, 42);

@@ -231,6 +231,11 @@ fn audit_directory_replacement_denies_a_write_before_mutation() {
 #[test]
 fn atomic_overwrite_keeps_old_descriptor_and_preserves_mode() {
     let fixture = Fixture::new();
+    // This test checks the persisted historical event format; opt in.
+    let path = fixture.0.join("clients.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["audit_retain_history"] = true.into();
+    fs::write(&path, config.to_string()).unwrap();
     let (_server, addr) = Gateway::start(&fixture);
     let mut client = Client::connect(addr, WRITER);
     let path = fixture.root("sample");

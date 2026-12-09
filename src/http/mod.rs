@@ -316,6 +316,8 @@ struct State {
     #[cfg(target_os = "linux")]
     jobs: Option<Jobs>,
     sessions: Mutex<HashMap<String, Session>>,
+    #[cfg(target_os = "linux")]
+    activity: Arc<activity::Activity>,
     failures: Mutex<HashMap<IpAddr, Failure>>,
     #[cfg(target_os = "linux")]
     funnel_rate: Mutex<Failure>,
@@ -994,6 +996,8 @@ fn run_loop(
             #[cfg(target_os = "linux")]
             jobs,
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            activity: admin.as_ref().map(|a| Arc::clone(&a.activity)).unwrap_or_default(),
             failures: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             funnel_rate: Mutex::new(Failure {
@@ -1725,7 +1729,7 @@ async fn serve_admitted(
                 if ![AuditPhase::Intent, AuditPhase::Success]
                     .into_iter()
                     .all(|phase| {
-                        snapshot_state.mutations.record_runtime_mode(
+                        snapshot_state.mutations.record_activity_mode(
                             principal,
                             "oauth_admission",
                             mode_label,
@@ -1791,10 +1795,8 @@ async fn serve_admitted(
         };
         let Some(client_index) = client_index else {
             if marker {
-                if let Some(admin) = &state.admin {
-                    admin
-                        .activity
-                        .funnel_admission(None, activity::Status::Failure);
+                if settings.audit_limits.retains_history() {
+                    state.activity.funnel_admission(None, activity::Status::Failure);
                 }
                 event_log::optional("MCP_HTTP_EVENT=funnel.denied".into());
                 return simple(StatusCode::NOT_FOUND, "Not found");
@@ -1862,7 +1864,7 @@ async fn serve_admitted(
         && ![AuditPhase::Intent, AuditPhase::Success]
             .into_iter()
             .all(|phase| {
-                state.mutations.record_runtime_mode(
+                state.mutations.record_activity_mode(
                     &client.id,
                     "funnel_admission",
                     "broad_yolo",
@@ -1873,10 +1875,8 @@ async fn serve_admitted(
         return simple(StatusCode::SERVICE_UNAVAILABLE, "Audit unavailable");
     }
     #[cfg(target_os = "linux")]
-    if marker && let Some(admin) = &state.admin {
-        admin
-            .activity
-            .funnel_admission(Some(&client.id), activity::Status::Success);
+    if marker && settings.audit_limits.retains_history() {
+        state.activity.funnel_admission(Some(&client.id), activity::Status::Success);
     }
     let accepted = event_log::required_async("MCP_HTTP_EVENT=auth.accepted".into()).await;
     if !accepted {
@@ -1955,7 +1955,16 @@ async fn serve_admitted(
             return json_response(StatusCode::OK, reply, None);
         }
         let mut sessions = state.sessions.lock().await;
-        sessions.retain(|_, value| value.is_live());
+        sessions.retain(|id, value| {
+            let live = value.is_live();
+            #[cfg(target_os = "linux")]
+            if !live {
+                state.activity.close_session(id);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = id;
+            live
+        });
         if sessions.len() >= MAX_SESSIONS {
             return simple(StatusCode::SERVICE_UNAVAILABLE, "Session capacity reached");
         }
@@ -1972,10 +1981,16 @@ async fn serve_admitted(
             } else {
                 None
             };
+        #[cfg(target_os = "linux")]
+        if !state.activity.open_session(&id) {
+            return simple(StatusCode::SERVICE_UNAVAILABLE, "Session activity unavailable");
+        }
         sessions.insert(
             id.clone(),
             Session::new(client.id.clone(), session_scope, protocol),
         );
+        #[cfg(target_os = "linux")]
+        schedule_session_expiry(&state, id.clone());
         #[allow(unused_mut)]
         let mut response = json_response(StatusCode::OK, reply, Some(&id));
         #[cfg(target_os = "linux")]
@@ -2001,6 +2016,8 @@ async fn serve_admitted(
     }
     if !session.is_live() {
         sessions.remove(&session_id);
+        #[cfg(target_os = "linux")]
+        state.activity.close_session(&session_id);
         return simple(StatusCode::NOT_FOUND, "Expired MCP session");
     }
     session.touch();
@@ -2109,13 +2126,9 @@ async fn serve_admitted(
             None
         };
         let upstream_cancellation = request.as_ref().map(upstream_requests::RequestGuard::token);
-        *call = state.admin.as_ref().and_then(|admin| {
-            admin.activity.start(
-                &client.id,
-                &payload,
-                client.upstreams.activity_label(&payload),
-            )
-        });
+        *call = state.activity.start_session(
+            &session_id, &client.id, &payload, client.upstreams.activity_label(&payload),
+        );
         if let (Some(id), Some(call)) = (trace, call.as_ref()) {
             id.activity(call.sequence());
         }
@@ -2173,7 +2186,7 @@ async fn serve_admitted(
                 && ![AuditPhase::Intent, AuditPhase::Success]
                     .into_iter()
                     .all(|phase| {
-                        state.mutations.record_runtime_mode(
+                        state.mutations.record_activity_mode(
                             &worker_client.id,
                             "oauth_worker_admission",
                             worker_client.mode.audit_mode().unwrap_or("standard"),
@@ -2225,6 +2238,29 @@ async fn serve_admitted(
         #[cfg(target_os = "linux")]
         &session_id,
     )
+}
+
+// One deadline per admitted session, not a polling service. Weak ownership
+// ensures the timer never keeps the gateway alive. Touching a session delays
+// expiry without creating another task or holding the session-map lock asleep.
+#[cfg(target_os = "linux")]
+fn schedule_session_expiry(state: &Arc<State>, id: String) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut delay = mcp_gateway::core::session::IDLE_TIMEOUT;
+        loop {
+            tokio::time::sleep(delay).await;
+            let Some(state) = state.upgrade() else { return };
+            let mut sessions = state.sessions.lock().await;
+            let Some(session) = sessions.get(&id) else { return };
+            delay = session.idle_remaining();
+            if delay.is_zero() {
+                sessions.remove(&id);
+                state.activity.close_session(&id);
+                return;
+            }
+        }
+    });
 }
 
 // Extra response time is not a command/runtime grant. Allow three seconds
@@ -2334,12 +2370,12 @@ fn dispatch_tools(
             }
             #[cfg(target_os = "linux")]
             if let Some(mode) = client.mode.audit_mode()
-                && (!state.mutations.record_runtime_mode(
+                && (!state.mutations.record_activity_mode(
                     &client.id,
                     "tools/list",
                     mode,
                     AuditPhase::Intent,
-                ) || !state.mutations.record_runtime_mode(
+                ) || !state.mutations.record_activity_mode(
                     &client.id,
                     "tools/list",
                     mode,
@@ -2578,7 +2614,7 @@ fn dispatch_tools(
             {
                 let mode = client.mode.audit_mode().unwrap_or("standard");
                 let record = |phase| {
-                    state.mutations.record_runtime_mode(
+                    state.mutations.record_activity_mode(
                         oauth_owner.unwrap_or(&client.id),
                         "upstream_discovery",
                         mode,
@@ -2649,7 +2685,7 @@ fn dispatch_tools(
             if stable && tool == Some(Tool::SystemInfo) {
                 if args.is_some_and(|a| !a.as_object().is_some_and(serde_json::Map::is_empty))
                     || !authorized(client, Action::ListTools, state, audited, now)
-                    || !state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Intent)
+                    || !state.mutations.record_activity_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Intent)
                 {
                     return Some(tool_text(true, "Connection information unavailable"));
                 }
@@ -2678,7 +2714,7 @@ fn dispatch_tools(
                     info["standard_job_profiles"] = serde_json::json!(
                         safe.as_object().map(|p| p.keys().collect::<Vec<_>>()).unwrap_or_default());
                 }
-                if !state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Success) {
+                if !state.mutations.record_activity_mode(oauth_owner.unwrap_or(&client.id), name, client.mode.audit_mode().unwrap_or("standard"), AuditPhase::Success) {
                     return Some(tool_text(true, "Audit outcome unavailable"));
                 }
                 return Some(tool_text(false, &info.to_string()));
@@ -2756,7 +2792,7 @@ fn dispatch_tools(
                                 };
                                 state
                                     .mutations
-                                    .record_runtime_mode(oauth_owner.unwrap_or(&client.id), tool, mode, phase)
+                                    .record_activity_mode(oauth_owner.unwrap_or(&client.id), tool, mode, phase)
                             },
                         )
                         .map(|value| {
@@ -2777,13 +2813,13 @@ fn dispatch_tools(
                     // Known names come from the tool registry. Never journal
                     // the caller's arbitrary text for an unknown tool.
                     let name = if tool.is_some() { name } else { "unknown_tool" };
-                    if state.mutations.record_runtime_mode(
+                    if state.mutations.record_activity_mode(
                         &client.id,
                         name,
                         mode,
                         AuditPhase::Intent,
                     ) {
-                        let _ = state.mutations.record_runtime_mode(
+                        let _ = state.mutations.record_activity_mode(
                             &client.id,
                             name,
                             mode,
@@ -2818,7 +2854,7 @@ fn dispatch_tools(
             }
             #[cfg(target_os = "linux")]
             if matches!(tool, Tool::CosRead | Tool::CosFind) {
-                let record = |phase| state.mutations.record_runtime_mode(&client.id,name,"standard",phase);
+                let record = |phase| state.mutations.record_activity_mode(&client.id,name,"standard",phase);
                 if !record(AuditPhase::Intent) {
                     return Some(tool_text(true,"Audit intent unavailable"));
                 }
@@ -2855,7 +2891,7 @@ fn dispatch_tools(
             }
             #[cfg(target_os = "linux")]
             if tool == Tool::ViewImage {
-                let record=|phase|state.mutations.record_runtime_mode(oauth_owner.unwrap_or(&client.id),name,"standard",phase);
+                let record=|phase|state.mutations.record_activity_mode(oauth_owner.unwrap_or(&client.id),name,"standard",phase);
                 if !record(AuditPhase::Intent) {
                     return Some(tool_text(true,"Image audit unavailable"));
                 }
@@ -2895,7 +2931,7 @@ fn dispatch_tools(
                 let mode = client.mode.audit_mode().unwrap_or("standard");
                 if !state
                     .mutations
-                    .record_runtime_mode(&client.id, name, mode, AuditPhase::Intent)
+                    .record_activity_mode(&client.id, name, mode, AuditPhase::Intent)
                 {
                     return Some(tool_text(true, "Audit intent unavailable"));
                 }
@@ -2908,7 +2944,7 @@ fn dispatch_tools(
                 return Some(
                     if state
                         .mutations
-                        .record_runtime_mode(&client.id, name, mode, phase)
+                        .record_activity_mode(&client.id, name, mode, phase)
                     {
                         reply
                     } else {
@@ -2923,7 +2959,7 @@ fn dispatch_tools(
                 let record = |phase| {
                     state
                         .mutations
-                        .record_runtime_mode(audit_client, name, mode, phase)
+                        .record_activity_mode(audit_client, name, mode, phase)
                 };
                 if !record(AuditPhase::Intent) {
                     return Some(tool_text(true, "Audit intent unavailable"));
@@ -2948,7 +2984,7 @@ fn dispatch_tools(
                 let record = |phase| {
                     state
                         .mutations
-                        .record_runtime_mode(audit_client, name, mode, phase)
+                        .record_activity_mode(audit_client, name, mode, phase)
                 };
                 if !record(AuditPhase::Intent) {
                     return Some(tool_text(true, "Audit intent unavailable"));
@@ -2973,7 +3009,7 @@ fn dispatch_tools(
                 let record = |phase| {
                     state
                         .mutations
-                        .record_runtime_mode(audit_client, name, mode, phase)
+                        .record_activity_mode(audit_client, name, mode, phase)
                 };
                 if !record(AuditPhase::Intent) {
                     return Some(tool_text(true, "Audit intent unavailable"));
@@ -3007,7 +3043,7 @@ fn dispatch_tools(
                     Some(&crate::goals::Owner { id:owner, workspace:&client.root }),
                     tool,
                     args.cloned().unwrap_or_else(|| serde_json::json!({})),
-                    |id, phase| state.mutations.record_runtime_mode(
+                    |id, phase| state.mutations.record_activity_mode(
                         owner, &format!("{name}/{id}"), client.mode.audit_mode().unwrap_or("standard"), phase,
                     ),
                     |owner, job| settings.job_state_path()
@@ -3050,7 +3086,7 @@ fn dispatch_tools(
                 if !project_read {
                     return Some(read());
                 }
-                let record = |phase| state.mutations.record_runtime_mode(
+                let record = |phase| state.mutations.record_activity_mode(
                     &client.id, "read_file", "standard", phase
                 );
                 if !record(AuditPhase::Intent) {
@@ -3107,7 +3143,7 @@ fn dispatch_tools(
                     let owner = oauth_owner.unwrap_or(&client.id);
                     if oauth_owner.is_some()
                         && tool.process_control()
-                        && !state.mutations.record_runtime_mode(owner, name, "standard", AuditPhase::Intent)
+                        && !state.mutations.record_activity_mode(owner, name, "standard", AuditPhase::Intent)
                     {
                         return Some(tool_text(true, "Audit intent unavailable"));
                     }
@@ -3155,7 +3191,7 @@ fn dispatch_tools(
                         } else {
                             AuditPhase::Success
                         };
-                        if !state.mutations.record_runtime_mode(owner, name, "standard", phase) {
+                        if !state.mutations.record_activity_mode(owner, name, "standard", phase) {
                             return Some(crate::jobs::audit_outcome_failure(args, &result));
                         }
                     }
@@ -3205,7 +3241,7 @@ fn dispatch_tools(
               }
               let owner = oauth_owner.unwrap_or(&client.id);
               let mode = client.mode.audit_mode().unwrap_or("standard");
-              let record = |phase| state.mutations.record_runtime_mode(owner, name, mode, phase);
+              let record = |phase| state.mutations.record_activity_mode(owner, name, mode, phase);
               if !record(AuditPhase::Intent) {
                   return Some(tool_text(true, "Batch audit unavailable"));
               }
@@ -3276,7 +3312,7 @@ fn privileged_tool(
     let owner = oauth_owner.unwrap_or(&client.id);
     if !state
         .mutations
-        .record_runtime_mode(owner, name, mode, AuditPhase::Intent)
+        .record_activity_mode(owner, name, mode, AuditPhase::Intent)
     {
         return tool_text(true, "Audit intent unavailable");
     }
@@ -3366,7 +3402,7 @@ fn privileged_tool(
     };
     if !state
         .mutations
-        .record_runtime_mode(owner, name, mode, phase)
+        .record_activity_mode(owner, name, mode, phase)
     {
         if tool.action().is_job() {
             return crate::jobs::audit_outcome_failure(args, &result);

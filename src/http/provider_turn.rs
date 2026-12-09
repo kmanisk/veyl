@@ -345,7 +345,7 @@ pub(super) fn dispatch(
     let record = |phase| {
         state
             .mutations
-            .record_runtime_mode(&client.id, tool.name(), "standard", phase)
+            .record_activity_mode(&client.id, tool.name(), "standard", phase)
     };
     let audit_operation = tool.is_cos_session() || tool == Tool::ViewImage;
     if audit_operation && !record(super::AuditPhase::Intent) {

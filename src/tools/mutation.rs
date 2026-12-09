@@ -131,7 +131,8 @@ impl MutationAudit {
                 };
                 root
             };
-            root.recover_stage(&proof, |phase| {
+            let compact = sink.compact_stage(&principal, &proof).map_err(|error| error.to_string())?;
+            root.recover_stage(&proof, compact, |phase| {
                 sink.record_stage(
                     &principal,
                     AuditAction::StageCleanup,
@@ -179,6 +180,23 @@ impl MutationAudit {
         })
     }
 
+    /// Session activity is independent of the durable security ledger.
+    /// Typed file recovery and signed job receipts remain mandatory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_activity_mode(
+        &self,
+        principal: &str,
+        tool: &str,
+        mode: &str,
+        phase: AuditPhase,
+    ) -> bool {
+        self.sink.lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|sink| {
+                sink.record_activity_mode(principal, tool, mode, phase, unix_seconds()).is_ok()
+            })
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn project_checkpoint(
         &self,
@@ -211,7 +229,7 @@ impl MutationAudit {
             return tool_text(true, "Audit unavailable");
         };
         let record = |phase| {
-            sink.record_runtime_mode(principal, "project_checkpoint", "standard", phase, at)
+            sink.record_activity_mode(principal, "project_checkpoint", "standard", phase, at)
                 .is_ok()
         };
         if !record(AuditPhase::Intent) {
@@ -247,6 +265,7 @@ impl MutationAudit {
         }
         let mut journal = MutationJournal {
             sink,
+            root: Some(root),
             principal,
             action: AuditAction::WriteFile,
             unix_seconds: at,
@@ -337,7 +356,7 @@ impl MutationAudit {
             return tool_text(true, "Audit unavailable");
         };
         let record = |phase| {
-            sink.record_runtime_mode(principal, "cos_apply_patch", "standard", phase, now)
+            sink.record_activity_mode(principal, "cos_apply_patch", "standard", phase, now)
                 .is_ok()
         };
         if !record(AuditPhase::Intent) {
@@ -359,6 +378,7 @@ impl MutationAudit {
             }
             let mut journal = MutationJournal {
                 sink,
+                root: Some(root),
                 principal,
                 action: AuditAction::ApplyPatch,
                 unix_seconds: now,
@@ -439,7 +459,7 @@ impl MutationAudit {
             return tool_text(true, "Audit unavailable");
         };
         let record = |phase| {
-            sink.record_runtime_mode(principal, "save_image", "standard", phase, now)
+            sink.record_activity_mode(principal, "save_image", "standard", phase, now)
                 .is_ok()
         };
         if !record(AuditPhase::Intent) {
@@ -448,6 +468,7 @@ impl MutationAudit {
         }
         let mut journal = MutationJournal {
             sink,
+            root: Some(root),
             principal,
             action: AuditAction::WriteFile,
             unix_seconds: now,
@@ -525,7 +546,7 @@ impl MutationAudit {
         path: Option<(&str, bool)>,
     ) -> bool {
         let record = |phase| {
-            sink.record_runtime_mode(principal, "provider_turn_capture", "standard", phase, now)
+            sink.record_activity_mode(principal, "provider_turn_capture", "standard", phase, now)
                 .is_ok()
         };
         if !record(AuditPhase::Intent) {
@@ -629,7 +650,7 @@ impl MutationAudit {
         }
         if matches!(tool, Tool::Rewind | Tool::RewindClear) {
             let record = |phase| {
-                sink.record_runtime_mode(
+                sink.record_activity_mode(
                     principal,
                     tool.name(),
                     mode.audit_mode().unwrap_or("standard"),
@@ -693,7 +714,7 @@ impl MutationAudit {
         };
         if tool == Tool::RewindRestore
             && sink
-                .record_runtime_mode(
+                .record_activity_mode(
                     principal,
                     tool.name(),
                     mode.audit_mode().unwrap_or("standard"),
@@ -708,6 +729,7 @@ impl MutationAudit {
         let field = |name: &str| args.get(name).and_then(Value::as_str);
         let mut journal = MutationJournal {
             sink,
+            root: Some(root),
             principal,
             action,
             unix_seconds,
@@ -810,7 +832,7 @@ impl MutationAudit {
                 Err(_) => AuditPhase::Failure,
             };
             if sink
-                .record_runtime_mode(
+                .record_activity_mode(
                     principal,
                     tool.name(),
                     mode.audit_mode().unwrap_or("standard"),
@@ -854,6 +876,7 @@ fn unix_seconds() -> u64 {
 #[cfg(target_os = "linux")]
 struct MutationJournal<'a> {
     sink: &'a AuditSink,
+    root: Option<&'a MutationRoot>,
     principal: &'a str,
     action: AuditAction,
     unix_seconds: u64,
@@ -905,6 +928,18 @@ impl MutationJournal<'_> {
             Err(MutationError::Uncertain) => AuditPhase::Uncertain,
         };
         self.healthy = self.record(phase, self.proof.as_ref());
+        if self.healthy && phase == AuditPhase::Failure
+            && let (Some(root), Some(proof)) = (self.root, self.proof.as_ref())
+        {
+            self.healthy = (|| -> std::io::Result<()> {
+                if self.sink.compact_stage(self.principal, proof)? {
+                    root.recover_stage(proof, true, |phase| self.sink.record_stage(
+                        self.principal, AuditAction::StageCleanup, phase, self.unix_seconds, proof,
+                    ))?;
+                }
+                Ok(())
+            })().is_ok();
+        }
         if !self.healthy && result.is_ok() {
             return Err(MutationError::Uncertain);
         }
@@ -956,6 +991,7 @@ mod tests {
         fn journal(sink: &AuditSink) -> MutationJournal<'_> {
             MutationJournal {
                 sink,
+                root: None,
                 principal: "client",
                 action: AuditAction::WriteFile,
                 unix_seconds: 1,

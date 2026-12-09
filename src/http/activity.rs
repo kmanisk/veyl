@@ -1,7 +1,7 @@
 //! Bounded, metadata-only operator view of this gateway's MCP calls.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -45,13 +45,15 @@ const RECENT_ADMISSIONS: usize = 32;
 struct Active {
     record: Record,
     started: Instant,
+    session: Option<String>,
 }
 
 #[derive(Default)]
 struct Records {
     sequence: u64,
     active: BTreeMap<u64, Active>,
-    recent: VecDeque<(u64, Record)>,
+    recent: VecDeque<(u64, Record, Option<String>)>,
+    sessions: BTreeSet<String>,
     admissions: VecDeque<(u64, Record)>,
 }
 
@@ -66,8 +68,43 @@ impl Records {
 pub(super) struct Activity(Mutex<Records>);
 
 impl Activity {
-    pub(super) fn start(
+    pub(super) fn open_session(&self, id: &str) -> bool {
+        self.0.lock().is_ok_and(|mut records| records.sessions.insert(id.to_owned()))
+    }
+
+    /// Called under the session-map lock. A late worker completion has no
+    /// active slot and therefore cannot re-create an ended session's records.
+    pub(super) fn close_session(&self, id: &str) {
+        if let Ok(mut records) = self.0.lock() {
+            records.sessions.remove(id);
+            records.active.retain(|_, active| active.session.as_deref() != Some(id));
+            records.recent.retain(|(_, _, session)| session.as_deref() != Some(id));
+        }
+    }
+
+    pub(super) fn start_session(
         self: &Arc<Self>,
+        id: &str,
+        client: &str,
+        payload: &Value,
+        upstream: Option<String>,
+    ) -> Option<Call> {
+        self.start_inner(Some(id), client, payload, upstream)
+    }
+
+    #[cfg(test)]
+    fn start(
+        self: &Arc<Self>,
+        client: &str,
+        payload: &Value,
+        upstream: Option<String>,
+    ) -> Option<Call> {
+        self.start_inner(None, client, payload, upstream)
+    }
+
+    fn start_inner(
+        self: &Arc<Self>,
+        session: Option<&str>,
         client: &str,
         payload: &Value,
         upstream: Option<String>,
@@ -76,7 +113,8 @@ impl Activity {
             return None;
         }
         let mut records = self.0.lock().ok()?;
-        if records.active.len() >= super::MAX_CONNECTIONS {
+        if session.is_some_and(|id| !records.sessions.contains(id))
+            || records.active.len() >= super::MAX_CONNECTIONS {
             return None;
         }
         let sequence = records.next()?;
@@ -104,7 +142,7 @@ impl Activity {
             duration_ms: None,
             target_summary,
         };
-        records.active.insert(sequence, Active { record, started });
+        records.active.insert(sequence, Active { record, started, session: session.map(str::to_owned) });
         Some(Call {
             tracker: Arc::clone(self),
             sequence,
@@ -169,7 +207,7 @@ impl Activity {
         let mut events: Vec<_> = records
             .recent
             .iter()
-            .map(|(seq, record)| (*seq, record, None))
+            .map(|(seq, record, _)| (*seq, record, None))
             .collect();
         events.extend(records.active.iter().map(|(&sequence, active)| {
             (sequence, &active.record, Some(duration_ms(active.started)))
@@ -230,7 +268,7 @@ impl Call {
             call.record.duration_ms = Some(duration_ms(call.started));
             push_bounded(
                 &mut records.recent,
-                (self.sequence, call.record),
+                (self.sequence, call.record, call.session),
                 RECENT_CALLS,
             );
         }
@@ -351,6 +389,29 @@ mod tests {
                 .all(|event| event["duration_ms"].as_u64().unwrap() >= 12)
         );
         assert!(!view.to_string().contains("CREDENTIAL"));
+    }
+
+    #[test]
+    fn session_close_discards_only_its_activity_and_late_outcomes() {
+        let tracker = Arc::new(Activity::default());
+        assert!(tracker.open_session("private-a"));
+        assert!(tracker.open_session("private-b"));
+        assert!(!tracker.open_session("private-a"));
+        tracker.start_session("private-a", "alice", &payload("read_file"), None)
+            .unwrap().finish(Outcome::plain(Status::Success));
+        let late = tracker.start_session("private-a", "alice", &payload("job_wait"), None).unwrap();
+        tracker.start_session("private-b", "bob", &payload("read_file"), None)
+            .unwrap().finish(Outcome::plain(Status::Success));
+        assert_eq!(tracker.view(false).unwrap()["events"].as_array().unwrap().len(), 3);
+        tracker.close_session("private-a");
+        late.finish(Outcome::plain(Status::Success));
+        assert!(tracker.start_session("private-a", "alice", &payload("read_file"), None).is_none());
+        let view = tracker.view(false).unwrap();
+        assert_eq!(view["events"].as_array().unwrap().len(), 1);
+        assert_eq!(view["events"][0]["client"], "bob");
+        assert!(!view.to_string().contains("private-b"));
+        tracker.close_session("private-b");
+        assert!(tracker.view(false).unwrap()["events"].as_array().unwrap().is_empty());
     }
 
     #[test]

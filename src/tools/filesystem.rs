@@ -257,6 +257,7 @@ impl MutationRoot {
     pub(super) fn recover_stage(
         &self,
         proof: &StageProof,
+        retire_absent: bool,
         audit: impl Fn(AuditPhase) -> io::Result<()>,
     ) -> io::Result<()> {
         let hex = proof.name.strip_prefix(".mcp-stage-");
@@ -279,7 +280,31 @@ impl MutationRoot {
             return Ok(());
         };
         let directory = fs::fstat(&target.directory)?;
-        if directory_identity(&directory) != proof.directory || !target.matches_stage(proof) {
+        let directory_matches = match &proof.fs {
+            Some(expected @ DurableFs::Persistent { .. }) => {
+                DurableFs::probe(&target.directory, &directory)? == *expected
+                    && directory.st_ino == proof.directory[1]
+            }
+            _ => directory_identity(&directory) == proof.directory,
+        };
+        if !directory_matches {
+            return Ok(());
+        }
+        if retire_absent {
+            // A crash can precede linking, follow publication, or follow
+            // stage unlink before checkpoint retirement. Hold the same
+            // parent lock, verify directory identity and durable absence.
+            // A foreign/substituted stage is never removed or forgotten.
+            if matches!(fs::statat(&target.directory, target.name, AtFlags::SYMLINK_NOFOLLOW), Err(Errno::NOENT)) {
+                target.check_directory().map_err(|_| io::Error::other("Stage directory changed"))?;
+                fs::fsync(&target.directory)?;
+                if !matches!(fs::statat(&target.directory, target.name, AtFlags::SYMLINK_NOFOLLOW), Err(Errno::NOENT)) {
+                    return Err(io::Error::other("Stage changed during recovery"));
+                }
+                return audit(AuditPhase::Success);
+            }
+        }
+        if !target.matches_stage(proof) {
             return Ok(());
         }
         audit(AuditPhase::Intent)?;

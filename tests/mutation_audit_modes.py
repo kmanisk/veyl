@@ -18,6 +18,8 @@ class MutationAuditMode(unittest.TestCase):
         f.setUp()
         self.addCleanup(f.doCleanups)
         f.doc["policy_version"] = 4
+        # SEC-04 historical record format is now the explicit opt-in.
+        f.doc["audit_retain_history"] = True
         for c in f.doc["clients"]:
             c.update(mode="standard", disabled=False,
                      tools=["read_file", "write_file", "apply_patch"])

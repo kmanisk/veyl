@@ -484,10 +484,10 @@ mod tests {
         let held_parent = root.target("held").unwrap();
         let record =
             |phase| sink.record_stage(principal, AuditAction::StageCleanup, phase, 2, proof);
-        root.recover_stage(proof, record).unwrap();
+        root.recover_stage(proof, false, record).unwrap();
         assert!(staged.exists());
         drop(held_parent);
-        root.recover_stage(proof, record).unwrap();
+        root.recover_stage(proof, false, record).unwrap();
         assert!(!staged.exists());
         assert_eq!(fs::read_to_string(foreign).unwrap(), "foreign");
         assert!(!workspace.join("file").exists());

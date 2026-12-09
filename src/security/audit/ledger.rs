@@ -1,5 +1,6 @@
 //! Stable interprocess locking, segment rotation and durable chain checkpoints.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -11,11 +12,12 @@ use rustix::fs::{self, AtFlags, Dir, FlockOperation, Mode, OFlags, RenameFlags, 
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::anchor::{self, Anchor};
 use super::chain::{self, Tip};
 use super::{
-    AuditLimits, StageProof, check_directory, check_file, check_file_mode, invalid_audit,
+    AuditAction, AuditLimits, AuditPhase, StageProof, check_directory, check_file, check_file_mode, invalid_audit,
     same_inode,
 };
 use crate::security::durable_id::DurableObjectId;
@@ -28,7 +30,10 @@ const NEW_FILE: OFlags = OFlags::CREATE
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 const MAX_SEGMENTS: usize = 4096;
-const MAX_HEAD_BYTES: u64 = 4096;
+const MAX_LEGACY_HEAD_BYTES: u64 = 4096;
+const MAX_PENDING_STAGES: usize = 128;
+const MAX_HEAD_BYTES: u64 = MAX_LEGACY_HEAD_BYTES + (MAX_PENDING_STAGES * chain::MAX_RECORD) as u64;
+type Pending = BTreeMap<String, (String, StageProof)>;
 // Retained-history mode never deletes a record. Protect host free space
 // before allocating new records/checkpoints; physical exhaustion remains
 // a fail-closed condition, including exhaustion by another process.
@@ -73,12 +78,30 @@ struct HeadV2 {
     tip: Tip,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBody {
+    active: [u64; 2],
+    durable: DurableObjectId,
+    tip: Tip,
+    pending: Pending,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HeadV3 {
+    version: u8,
+    recovery: RecoveryBody,
+    sha256: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Head {
     version: u8,
     active: [u64; 2],
     durable: Option<DurableObjectId>,
     tip: Tip,
+    pending: Pending,
 }
 
 impl Head {
@@ -95,6 +118,7 @@ impl Head {
                     active: parsed.active,
                     durable: None,
                     tip: parsed.tip,
+                    pending: Pending::new(),
                 })
             }
             Some(2) => {
@@ -107,6 +131,24 @@ impl Head {
                     active: parsed.active,
                     durable: Some(parsed.durable),
                     tip: parsed.tip,
+                    pending: Pending::new(),
+                })
+            }
+            Some(3) => {
+                let parsed: HeadV3 = serde_json::from_value(raw)?;
+                let body = parsed.recovery;
+                if !body.durable.is_valid() || body.durable.inode != body.active[1]
+                    || body.pending.is_empty() || !valid_pending(&body.pending)?
+                    || parsed.sha256 != format!("{:x}", Sha256::digest(serde_json::to_vec(&body)?))
+                {
+                    return Err(invalid_audit());
+                }
+                Ok(Self {
+                    version: 3,
+                    active: body.active,
+                    durable: Some(body.durable),
+                    tip: body.tip,
+                    pending: body.pending,
                 })
             }
             _ => Err(invalid_audit()),
@@ -114,6 +156,27 @@ impl Head {
     }
 
     fn to_vec(&self) -> io::Result<Vec<u8>> {
+        if self.version == 3 {
+            let durable = self.durable.clone().ok_or_else(invalid_audit)?;
+            if self.pending.is_empty() || !valid_pending(&self.pending)? {
+                return Err(invalid_audit());
+            }
+            let recovery = RecoveryBody {
+                active: self.active,
+                durable,
+                tip: self.tip.clone(),
+                pending: self.pending.clone(),
+            };
+            let sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&recovery)?));
+            let bytes = serde_json::to_vec(&HeadV3 { version: 3, recovery, sha256 })?;
+            if bytes.len() as u64 > MAX_HEAD_BYTES {
+                return Err(invalid_audit());
+            }
+            return Ok(bytes);
+        }
+        if !self.pending.is_empty() {
+            return Err(invalid_audit());
+        }
         match (self.version, &self.durable) {
             (2, Some(durable)) => serde_json::to_vec(&HeadV2 {
                 version: 2,
@@ -134,7 +197,7 @@ impl Head {
 
     fn matches_segment(&self, segment: &Segment) -> bool {
         match (self.version, &self.durable) {
-            (2, Some(expected)) => expected.matches_live(&segment.durable),
+            (2 | 3, Some(expected)) => expected.matches_live(&segment.durable),
             (1, None) => segment.identity() == self.active,
             _ => false,
         }
@@ -154,8 +217,35 @@ impl Head {
             active: segment.identity(),
             durable: Some(segment.durable.clone()),
             tip,
+            pending: Pending::new(),
         }
     }
+
+    fn with_pending(mut self, pending: Pending) -> Self {
+        self.pending = pending;
+        self.version = if self.pending.is_empty() { 2 } else { 3 };
+        self
+    }
+}
+
+fn valid_pending(pending: &Pending) -> io::Result<bool> {
+    if pending.len() > MAX_PENDING_STAGES {
+        return Ok(false);
+    }
+    for (name, (principal, proof)) in pending {
+        if name != &proof.name
+            || !name.strip_prefix(".mcp-stage-").is_some_and(|hex| {
+                hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            || super::validate_principal(principal).is_err()
+            || !proof.root.is_absolute()
+            || proof.parent.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || serde_json::to_vec(&(principal, proof))?.len() > chain::MAX_RECORD
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -347,7 +437,8 @@ impl Ledger {
                 if dst_verified.head.tip != src_verified.head.tip {
                     return Err(invalid_audit());
                 }
-                let head = Head::for_segment(&copied_active, dst_verified.head.tip);
+                let head = Head::for_segment(&copied_active, dst_verified.head.tip)
+                    .with_pending(src_verified.head.pending);
                 dst.write_head(&head)?;
                 let post_segments = dst.segments()?;
                 let _ = dst.current_snapshot(post_segments, head)?;
@@ -477,6 +568,7 @@ impl Ledger {
                 active: active.identity(),
                 durable: None,
                 tip: head.tip,
+                pending: Pending::new(),
             };
             if head.version == 2 {
                 ledger.write_head(&legacy)?;
@@ -620,11 +712,85 @@ impl Ledger {
         Ok([directory[0], directory[1], lock[0], lock[1]])
     }
 
+    pub(super) fn compact_stage(&self, principal: &str, proof: &StageProof) -> io::Result<bool> {
+        self.transaction(|ledger| {
+            let head = ledger.read_head()?.ok_or_else(invalid_audit)?;
+            let verified = ledger.current_snapshot(ledger.segments()?, head)?;
+            match verified.head.pending.get(&proof.name) {
+                Some((owner, saved)) if owner == principal && saved == proof => Ok(true),
+                Some(_) => Err(invalid_audit()),
+                None => Ok(false),
+            }
+        })
+    }
+
+    pub(super) fn session_only(&self) -> bool {
+        self.limits.session_only()
+    }
+
     pub(super) fn check_binding(&self) -> io::Result<()> {
         self.transaction(|ledger| {
             let head = ledger.read_head()?.ok_or_else(invalid_audit)?;
             let segments = ledger.segments()?;
             ledger.current_snapshot(segments, head)?;
+            Ok(())
+        })
+    }
+
+    /// The chain still authenticates the security boundary. Pending stage
+    /// identities are part of the same atomic, fsynced head replacement;
+    /// successful session-only writes remove their proof instead of
+    /// permanently recording both the intent and its terminal outcome.
+    pub(super) fn record_file_event(
+        &self,
+        record: Value,
+        principal: &str,
+        action: AuditAction,
+        phase: AuditPhase,
+        proof: Option<&StageProof>,
+    ) -> io::Result<()> {
+        self.transaction(|ledger| {
+            let head = ledger.read_head()?.ok_or_else(invalid_audit)?;
+            let mut verified = ledger.current_snapshot(ledger.segments()?, head)?;
+            let Some(proof) = proof else {
+                return if ledger.session_only() {
+                    Ok(())
+                } else {
+                    ledger.append_locked(verified, record)
+                };
+            };
+            let current = verified.head.pending.get(&proof.name);
+            // Resolve pre-existing legacy proofs in the original chain;
+            // turning retention on does not abandon a live compact proof.
+            if (action == AuditAction::StageCleanup && current.is_none())
+                || (!ledger.session_only() && current.is_none()) {
+                return ledger.append_locked(verified, record);
+            }
+            if let Some((owner, saved)) = current
+                && (owner != principal || saved != proof)
+            {
+                return Err(invalid_audit());
+            }
+            match (action, phase) {
+                (AuditAction::WriteFile | AuditAction::ApplyPatch, AuditPhase::Intent) => {
+                    verified.head.pending.insert(proof.name.clone(), (principal.to_owned(), proof.clone()));
+                }
+                (AuditAction::StageCleanup, AuditPhase::Intent) => return Ok(()),
+                (AuditAction::WriteFile | AuditAction::ApplyPatch | AuditAction::StageCleanup,
+                    AuditPhase::Success) => {
+                    if verified.head.pending.remove(&proof.name).is_none() {
+                        return Err(invalid_audit());
+                    }
+                }
+                (AuditAction::WriteFile | AuditAction::ApplyPatch, AuditPhase::Failure | AuditPhase::Uncertain) => {
+                    if current.is_none() { return Err(invalid_audit()); }
+                    return Ok(());
+                }
+                _ => return Err(invalid_audit()),
+            }
+            verified.head.version = if verified.head.pending.is_empty() { 2 } else { 3 };
+            ledger.write_head(&verified.head)?;
+            *ledger.cache.lock().map_err(|_| invalid_audit())? = Some(verified);
             Ok(())
         })
     }
@@ -682,10 +848,11 @@ impl Ledger {
             return Err(invalid_audit());
         }
         let next = Head {
-            version: 2,
+            version: verified.head.version,
             active,
             durable: Some(durable),
             tip,
+            pending: verified.head.pending.clone(),
         };
         self.write_head(&next)?;
         verified.head = next;
@@ -741,10 +908,11 @@ impl Ledger {
         fs::fsync(&self.directory)?;
         let stat = fs::fstat(&next)?;
         let head = Head {
-            version: 2,
+            version: verified.head.version,
             active: identity(&stat),
             durable: Some(DurableObjectId::probe(&next, &stat)?),
             tip: verified.head.tip.clone(),
+            pending: verified.head.pending.clone(),
         };
         self.write_head(&head)?;
         Ok(())
@@ -758,7 +926,7 @@ impl Ledger {
         let mut cache = self.cache.lock().map_err(|_| invalid_audit())?;
         if let Some(snapshot) = cache
             .as_ref()
-            .filter(|snapshot| snapshot.head.tip == head.tip && snapshot.segments == segments)
+            .filter(|snapshot| snapshot.head == head && snapshot.segments == segments)
         {
             return Ok(snapshot.clone());
         }
@@ -902,7 +1070,15 @@ impl Ledger {
                 );
             }
         }
-        let head = Head::for_segment(active_segment, tip.clone());
+        let pending = expected.map_or_else(Pending::new, |head| head.pending.clone());
+        if collect {
+            for (name, proof) in &pending {
+                if stages.insert(name.clone(), proof.clone()).is_some() {
+                    return Err(invalid_audit());
+                }
+            }
+        }
+        let head = Head::for_segment(active_segment, tip.clone()).with_pending(pending);
         Ok((
             Inspection {
                 sequence: tip.sequence,
@@ -1017,7 +1193,11 @@ impl Ledger {
         if data.len() as u64 > MAX_HEAD_BYTES {
             return Err(invalid_audit());
         }
-        Ok(Some(Head::from_bytes(&data)?))
+        let head = Head::from_bytes(&data)?;
+        if head.version != 3 && data.len() as u64 > MAX_LEGACY_HEAD_BYTES {
+            return Err(invalid_audit());
+        }
+        Ok(Some(head))
     }
 
     fn write_head(&self, head: &Head) -> io::Result<()> {
@@ -1188,6 +1368,58 @@ mod tests {
     }
 
     #[test]
+    fn session_pending_stages_are_atomic_bounded_and_not_history() {
+        let dir = make_dir(&std::env::temp_dir(), "veyl-session-proof");
+        let log = dir.join("audit.jsonl");
+        let head_path = dir.join("audit.jsonl.head");
+        let limits = AuditLimits::from_config(&serde_json::json!({})).unwrap();
+        assert!(limits.session_only());
+        let proof = StageProof {
+            root: dir.clone(),
+            parent: PathBuf::new(),
+            directory: [1, 2],
+            name: ".mcp-stage-0123456789abcdef0123456789abcdef".to_owned(),
+            file: [1, 3], size: 4, modified: [0, 0], created: [0, 0],
+            uid: rustix::process::geteuid().as_raw(),
+            host_parent: false, fs: None,
+        };
+        let sink = AuditSink::open_with_limits(&log, limits).unwrap();
+        sink.record_runtime_mode("local_operator", "security-transition", "standard",
+            AuditPhase::Success, 1).unwrap();
+        let before = AuditSink::inspect(&log, false).unwrap();
+        sink.record_stage("alice", AuditAction::WriteFile, AuditPhase::Intent, 2, &proof).unwrap();
+        assert_eq!(sink.pending_stages().unwrap(), vec![("alice".to_owned(), proof.clone())]);
+        assert_eq!(AuditSink::inspect(&log, false).unwrap(), before);
+        let encoded = std::fs::read(&head_path).unwrap();
+        assert_eq!(Head::from_bytes(&encoded).unwrap().version, 3);
+        // Corrupted proof bytes cannot be accepted or used for recovery.
+        let mut corrupt: Value = serde_json::from_slice(&encoded).unwrap();
+        corrupt["recovery"]["pending"][&proof.name][1]["size"] = 99.into();
+        std::fs::write(&head_path, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        assert!(sink.check_binding().is_err());
+        assert!(sink.pending_stages().is_err());
+        std::fs::write(&head_path, &encoded).unwrap();
+        drop(sink);
+
+        // An independent opener and rotation preserve unresolved proofs.
+        let sink = AuditSink::open_with_limits(&log, limits).unwrap();
+        assert_eq!(sink.pending_stages().unwrap(), vec![("alice".to_owned(), proof.clone())]);
+        AuditSink::rotate(&log, limits).unwrap();
+        assert_eq!(sink.pending_stages().unwrap(), vec![("alice".to_owned(), proof.clone())]);
+        assert!(sink.record_stage("bob", AuditAction::StageCleanup, AuditPhase::Success, 3, &proof).is_err());
+        // A retention toggle cannot strand unresolved session-mode state.
+        let full = AuditLimits::from_config(&serde_json::json!({"audit_retain_history":true})).unwrap();
+        let retained = AuditSink::open_with_limits(&log, full).unwrap();
+        assert_eq!(retained.pending_stages().unwrap(), vec![("alice".to_owned(), proof.clone())]);
+        retained.record_stage("alice", AuditAction::StageCleanup, AuditPhase::Success, 4, &proof).unwrap();
+        assert!(sink.pending_stages().unwrap().is_empty());
+        assert_eq!(Head::from_bytes(&std::fs::read(&head_path).unwrap()).unwrap().version, 2);
+        assert_eq!(AuditSink::inspect(&log, false).unwrap()["sequence"], before["sequence"]);
+        assert!(!std::fs::read_to_string(&head_path).unwrap().contains(&proof.name));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn head_v2_matches_across_device_renumbering_and_rejects_substitutions() {
         let persistent = DurableObjectId {
             fs: DurableFs::Persistent {
@@ -1202,6 +1434,7 @@ mod tests {
             active: [58, 20901595],
             durable: Some(persistent.clone()),
             tip: tip.clone(),
+            pending: Pending::new(),
         };
         let encoded = recorded_v2.to_vec().unwrap();
         let decoded = Head::from_bytes(&encoded).unwrap();
@@ -1253,6 +1486,7 @@ mod tests {
                 inode: 50,
             }),
             tip,
+            pending: Pending::new(),
         };
         let volatile_remount = Segment {
             name: OsString::from("audit.jsonl"),
@@ -1290,6 +1524,7 @@ mod tests {
             active: v2_head.active,
             durable: None,
             tip: v2_head.tip.clone(),
+            pending: Pending::new(),
         };
         std::fs::write(&head_path, v1_same_dev.to_vec().unwrap()).unwrap();
         std::fs::set_permissions(&head_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1307,6 +1542,7 @@ mod tests {
             active: [mismatched_dev, migrated.active[1]],
             durable: None,
             tip: migrated.tip.clone(),
+            pending: Pending::new(),
         };
         std::fs::write(&head_path, v1_mismatched.to_vec().unwrap()).unwrap();
         std::fs::set_permissions(&head_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1319,6 +1555,7 @@ mod tests {
             active: [mismatched_dev, migrated.active[1] + 99],
             durable: None,
             tip: migrated.tip.clone(),
+            pending: Pending::new(),
         };
         std::fs::write(&head_path, v1_wrong_ino.to_vec().unwrap()).unwrap();
         std::fs::set_permissions(&head_path, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -483,7 +483,7 @@ impl Broker<'_> {
                 let text = match step.tool {
                     Kind::ReadFile => {
                         let record = |phase| {
-                            self.state.mutations.record_runtime_mode(
+                            self.state.mutations.record_activity_mode(
                                 &self.client.id,
                                 "read_file",
                                 "standard",
@@ -626,7 +626,7 @@ pub(super) fn dispatch(
     };
     if !state
         .mutations
-        .record_runtime_mode(&client.id, "exec", "standard", AuditPhase::Intent)
+        .record_activity_mode(&client.id, "exec", "standard", AuditPhase::Intent)
     {
         return error(DENIED, None, false);
     }
@@ -644,7 +644,7 @@ pub(super) fn dispatch(
     };
     if !state
         .mutations
-        .record_runtime_mode(&client.id, "exec", "standard", phase)
+        .record_activity_mode(&client.id, "exec", "standard", phase)
     {
         return error(UNCERTAIN, None, false);
     }

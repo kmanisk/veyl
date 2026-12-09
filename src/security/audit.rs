@@ -41,6 +41,8 @@ pub struct AuditLimits {
     total_bytes: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retain_history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    session_only: bool,
 }
 
 impl Default for AuditLimits {
@@ -49,11 +51,20 @@ impl Default for AuditLimits {
             segment_bytes: 4 * 1024 * 1024,
             total_bytes: 32 * 1024 * 1024,
             retain_history: false,
+            session_only: false,
         }
     }
 }
 
 impl AuditLimits {
+    pub fn retains_history(self) -> bool {
+        self.retain_history
+    }
+
+    pub fn session_only(self) -> bool {
+        self.session_only
+    }
+
     pub fn from_config(document: &Value) -> io::Result<Self> {
         let defaults = Self::default();
         // Explicit local opt-in only. Legacy configurations and serialized
@@ -91,12 +102,13 @@ impl AuditLimits {
             segment_bytes: if retain_history { segment_bytes } else { segment_bytes.min(total_bytes) },
             total_bytes,
             retain_history,
+            session_only: !retain_history,
         })
     }
 }
 
 /// Identity and location recorded by the writer after staging and syncing a file.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageProof {
     pub root: PathBuf,
@@ -269,6 +281,25 @@ impl AuditSink {
             "yolo": matches!(mode, "yolo" | "broad_yolo" | "native_yolo"),
             "effective_mode": if mode == "yolo" { "legacy_scoped_yolo" } else { mode },
         }))
+    }
+
+    /// Ordinary RPC activity is session-scoped; the authenticated session
+    /// tracker owns its lifetime. Local security transitions use the
+    /// separate durable record_runtime_mode API.
+    pub fn record_activity_mode(
+        &self,
+        principal: &str,
+        tool: &str,
+        mode: &str,
+        phase: AuditPhase,
+        unix_seconds: u64,
+    ) -> io::Result<()> {
+        validate_principal(principal)?;
+        if self.0.session_only() {
+            self.0.check_binding()
+        } else {
+            self.record_runtime_mode(principal, tool, mode, phase, unix_seconds)
+        }
     }
 
     pub fn record_global_authorization(
@@ -489,6 +520,10 @@ impl AuditSink {
         }))
     }
 
+    pub fn compact_stage(&self, principal: &str, proof: &StageProof) -> io::Result<bool> {
+        self.0.compact_stage(principal, proof)
+    }
+
     pub fn pending_stages(&self) -> io::Result<Vec<(String, StageProof)>> {
         Ok(self.0.inspection(true)?.stages)
     }
@@ -592,6 +627,18 @@ impl AuditSink {
                 "invalid audit job metadata",
             ));
         }
+        validate_principal(principal)?;
+        if !matches!(action, AuditAction::JobStart | AuditAction::JobCancel) {
+            return Err(invalid_audit());
+        }
+        // The job subsystem persists its HMAC-authenticated starting,
+        // cancellation and terminal receipts before their corresponding
+        // effects/acknowledgments. In session mode the receipt is the durable
+        // recovery state, not an additional historical activity record.
+        // Retain validation and fail closed on a changed ledger binding.
+        if self.0.session_only() {
+            return self.0.check_binding();
+        }
         self.record_event(
             principal,
             action,
@@ -634,11 +681,12 @@ impl AuditSink {
                     event["staging"] = serde_json::to_value(proof)?;
                 }
                 if let Some(mode) = effective_mode {
-                    return self.0.append_attributed(event, Some((mode, yolo)));
-                }
-                if yolo {
+                    event["effective_mode"] = mode.into();
+                    event["yolo"] = yolo.into();
+                } else if yolo {
                     event["yolo"] = true.into();
                 }
+                return self.0.record_file_event(event, principal, action, phase, proof);
             }
             EventDetails::Job(details) => {
                 event["effective_mode"] = details.effective_mode.into();

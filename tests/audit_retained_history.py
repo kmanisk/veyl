@@ -106,20 +106,21 @@ class RetainedHistory(GlobalAuthorization):
         self.expect_mode(fresh, self.session(fresh), "yolo")
         self.verified(anchor)
 
-    def test_legacy_explicit_cap_still_fails_closed(self):
+    def test_session_activity_does_not_exhaust_old_cap(self):
         self.enable_retention = False
         self.prep(initial_mode="yolo", workspace_jobs=True)
-        _, tokens = self.pair("capped-owner")
+        _, tokens = self.pair("session-owner")
         token = tokens["access_token"]
         session = self.session(token)
-        for _ in range(100):
-            status, _, _ = self.info(token, session)
-            if status == 503:
-                break
-            self.assertEqual(status, 200)
-        else:
-            self.fail("Legacy cap must fail closed")
-        self.assertLessEqual(self.verified()["bytes"], self.former_limit)
+        before = self.verified()
+        for _ in range(12):
+            status, _, reply = self.info(token, session)
+            self.assertEqual(status, 200, reply)
+            self.assertFalse(reply["result"]["isError"], reply)
+        after = self.verified()
+        self.assertEqual(after["sequence"], before["sequence"])
+        self.assertEqual(after["bytes"], before["bytes"])
+        self.assertLessEqual(after["bytes"], self.former_limit)
 
 
 if __name__ == "__main__":
@@ -127,6 +128,6 @@ if __name__ == "__main__":
     suite = unittest.TestSuite(RetainedHistory(name) for name in (
         "test_retention_crosses_cap_and_preserves_prefix_after_restart",
         "test_existing_oauth_binding_survives_retention_opt_in",
-        "test_legacy_explicit_cap_still_fails_closed",
+        "test_session_activity_does_not_exhaust_old_cap",
     ))
     raise SystemExit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)
