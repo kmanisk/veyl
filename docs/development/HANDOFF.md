@@ -1,3 +1,27 @@
+# Veyl 1.4.4 — production activation, 2026-12-09
+
+Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.4
+Commit: 8d1f137d65d7e04967e325cadfe348cc74bfaaed
+Release Binary SHA-256: 7656b38ca0b52d6cd6dcc546843b56ba63023a74e17335bb5349ff776c09167e
+Hooks Binary SHA-256: ce61db8c14d1a076a4b08c0e60f85c3f439651a8bd3d277ce7074ea754bc6d71
+Tarball `veyl-1.4.4-linux-x86_64.tar.gz` SHA-256: eaa32c3a40272cc561e6dc26282114e2427c5d63640a62e96b7ef6a09acde974
+GitHub publication: 2026-12-09T08:51:06Z. All four release assets verified.
+
+Production (`veyl.service`, PID `370689`, `NRestarts=0`) runs exact `1.4.4` (`7656b38ca...`)
+with session capacity `4096`, single earliest-deadline expiry timer, 1s worker queue
+timeout (`64` workers), post-wait session ownership/liveness checks, and fixed-label
+`MCP_UNAVAILABLE reason=...` diagnostics. All prior `1.4.3` grants (`2` OAuth families,
+`3` registrations, `191` idle job leases, `audit_retain_history=false`) and audit chain
+(`sequence 100288`, `35,690,078` bytes) were preserved. Live `256`-session concurrent MCP
+and public managed Funnel (`https://veyl.tail646579.ts.net`) checks passed.
+
+Remaining limitations: external ChatGPT end-to-end tool execution after upgrade awaits
+next inbound connector traffic; sustained production observation, physical suspend/resume,
+external IPv6, and `crates.io` publication remain open/deferred.
+Rollback: `~/.local/share/veyl-development/candidates/session-capacity-20261209/evidence/v1.4.4-final/local-rollback`.
+
+---
+
 # Veyl 1.4.3 — production activation, 2026-12-09
 
 Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.3

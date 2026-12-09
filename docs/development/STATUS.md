@@ -1,3 +1,33 @@
+# Veyl 1.4.4 — production activation, 2026-12-09
+
+Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.4
+Commit: 8d1f137d65d7e04967e325cadfe348cc74bfaaed
+Release Binary SHA-256: 7656b38ca0b52d6cd6dcc546843b56ba63023a74e17335bb5349ff776c09167e
+Hooks Binary SHA-256: ce61db8c14d1a076a4b08c0e60f85c3f439651a8bd3d277ce7074ea754bc6d71
+Tarball `veyl-1.4.4-linux-x86_64.tar.gz` SHA-256: eaa32c3a40272cc561e6dc26282114e2427c5d63640a62e96b7ef6a09acde974
+GitHub publication: 2026-12-09T08:51:06Z. All four release asset digests and sizes verified.
+
+AGY independently verified the prior `1.4.3`-based candidate (`evidence/final/veyl`,
+SHA-256 `05237748b7bb45586dfcd793301c06edef5069d2f03d89f07236967f522abd77`) and
+the finalized `1.4.4` build (`8d1f137d`):
+- Reproduced 1.4.3 session exhaustion at slot 129 (`503 Session capacity reached`).
+- Strict Clippy (`--all-targets -- -D warnings`, default and `test-hooks`): PASS.
+- Cargo suite (`242` tests across `lib`, `bin`, `bridgedev_parity_and_nightshift`, `gate3_operator`, `onboarding`, `pass2_mutation`): 242 passed, 0 failed.
+- Locked two-mode V7 (`replay_two_mode_v7.py`): 8/8 PASS, exit 0, skipped 0.
+- Historical locked acceptance (`run_locked_acceptance.py` on `05237748...`): 18/34 PASS (exact 1.4.3 parity, zero new failures, all 38 pins intact).
+- Capacity and OAuth regression gates on `1.4.4`: `mcp_session_capacity.py` (2/2 PASS), `oauth_session_load.py` (1/1 PASS), `oauth_production_failures_repro.py` (7/7 PASS with `hooks`), `oauth_connectivity_recovery.py` (3/3 PASS with `hooks`), and 5-test independent verification suite (`4,096` live sessions + `600` churn cycles: RSS `13,068 -> 17,168 -> 17,416 KiB`, `8` threads, init p50/p95 `2.21/4.57 ms`, churn p50/p95 `1.85/3.68 ms`; single-timer idle expiry without traffic; `64`-worker saturation `503 Tool workers busy` + queued `DELETE -> 404` + worker recovery; audit fail-closed `503 Gateway audit unavailable`; `512` OAuth sessions across 2 families with `403` isolation and `401` single-client revocation).
+
+Activation receipt (`activate_v144.py`): 191 idle job leases, PID `285939 -> 370689`, `NRestarts=0`, `veyl 1.4.4`, `audit_retain_history=false`, `2` OAuth families / `3` registrations preserved, audit verified against `activation-before.anchor` at `sequence 100288` (`35,690,078` bytes, `9` segments). All four installed/running executables (`~/.local/bin/veyl`, `~/.cargo/bin/veyl`, `/usr/local/libexec/veyl-host-approval`, `/proc/370689/exe`) match `7656b38ca...`.
+
+Live post-deployment verification PASS:
+- Public managed Tailscale Funnel (`https://veyl.tail646579.ts.net`): OAuth metadata `200`, protected resource `200`, `OPTIONS /mcp` `https://chatgpt.com` `204`, untrusted `Origin` `403`, unauthenticated `POST /mcp` `401`.
+- Local authenticated `1.4.4` MCP (`127.0.0.1:7331`): `256` concurrent sessions opened (`> 128` legacy cap) and `256` closed (`204`); `system_info` (`200`), `exec_command("veyl --version")` (`200`, exit `0`), and `node-utils__sha256_text` (`200`) all succeeded; BridgeDev active on `127.0.0.1:3000` (`401` unauth probe). Audit integrity unchanged (`sequence 100288`).
+
+Remaining limitations: ChatGPT external connector traffic was not directly injected from OpenAI servers during deployment (existing ChatGPT tokens remain hashed in `oauth-state.json`); sustained production multi-hour uptime under 1.4.4 requires live observation; physical sleep and external IPv6 remain unverified; `crates.io` publication remains deferred.
+Rollback: `~/.local/share/veyl-development/candidates/session-capacity-20261209/evidence/v1.4.4-final/local-rollback` and `activation-before.anchor`.
+
+---
+
 # Veyl 1.4.3 — production activation, 2026-12-09
 
 Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.3
