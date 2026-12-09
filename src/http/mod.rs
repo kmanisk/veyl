@@ -1670,9 +1670,17 @@ async fn serve_admitted(
 ) -> Reply {
     #[cfg(not(target_os = "linux"))]
     let _ = proof;
-    if request.headers().contains_key("MCP-Protocol-Version")
-        && one(request.headers(), "MCP-Protocol-Version") != Some(MCP_VERSION)
-    {
+    if let Some(version) = one(request.headers(), "MCP-Protocol-Version") {
+        if !matches!(
+            version,
+            MCP_VERSION | "2025-06-18" | "2025-03-26" | "2024-11-05"
+        ) {
+            if marker {
+                event_log::optional("MCP_HTTP_EVENT=funnel.unsupported_protocol".into());
+            }
+            return simple(StatusCode::BAD_REQUEST, "Unsupported protocol version");
+        }
+    } else if request.headers().contains_key("MCP-Protocol-Version") {
         if marker {
             event_log::optional("MCP_HTTP_EVENT=funnel.unsupported_protocol".into());
         }
@@ -1788,7 +1796,9 @@ async fn serve_admitted(
         let Some(client_index) = client_index else {
             if marker {
                 if settings.audit_limits.retains_history() {
-                    state.activity.funnel_admission(None, activity::Status::Failure);
+                    state
+                        .activity
+                        .funnel_admission(None, activity::Status::Failure);
                 }
                 event_log::optional("MCP_HTTP_EVENT=funnel.denied".into());
                 return simple(StatusCode::NOT_FOUND, "Not found");
@@ -1868,7 +1878,9 @@ async fn serve_admitted(
     }
     #[cfg(target_os = "linux")]
     if marker && settings.audit_limits.retains_history() {
-        state.activity.funnel_admission(Some(&client.id), activity::Status::Success);
+        state
+            .activity
+            .funnel_admission(Some(&client.id), activity::Status::Success);
     }
     let accepted = event_log::required_async("MCP_HTTP_EVENT=auth.accepted".into()).await;
     if !accepted {
@@ -1932,13 +1944,16 @@ async fn serve_admitted(
     let method = payload.get("method").and_then(Value::as_str);
     #[cfg(target_os = "linux")]
     if let Some(id) = trace {
-        id.record("mcp", match method {
-            Some("initialize") => "initialize",
-            Some("tools/list") => "tools_list",
-            Some("tools/call") => "tools_call",
-            Some("notifications/initialized" | "notifications/cancelled") => "notification",
-            _ => "other",
-        });
+        id.record(
+            "mcp",
+            match method {
+                Some("initialize") => "initialize",
+                Some("tools/list") => "tools_list",
+                Some("tools/call") => "tools_call",
+                Some("notifications/initialized" | "notifications/cancelled") => "notification",
+                _ => "other",
+            },
+        );
     }
     if marker {
         match method {
@@ -1955,10 +1970,10 @@ async fn serve_admitted(
     if method == Some("initialize") {
         if let Some(ref existing_id) = session_header {
             let mut sessions = state.sessions.lock().await;
-            if let Some(existing) = sessions.get(existing_id) {
-                if !existing.belongs_to(&client.id, &session_scope) {
-                    return simple(StatusCode::FORBIDDEN, "Session access denied");
-                }
+            if sessions
+                .get(existing_id)
+                .is_some_and(|existing| existing.belongs_to(&client.id, &session_scope))
+            {
                 sessions.remove(existing_id);
                 #[cfg(target_os = "linux")]
                 state.activity.close_session(existing_id);
@@ -2003,7 +2018,10 @@ async fn serve_admitted(
             };
         #[cfg(target_os = "linux")]
         if !state.activity.open_session(&id) {
-            return simple(StatusCode::SERVICE_UNAVAILABLE, "Session activity unavailable");
+            return simple(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session activity unavailable",
+            );
         }
         sessions.insert(
             id.clone(),
@@ -2147,7 +2165,10 @@ async fn serve_admitted(
         };
         let upstream_cancellation = request.as_ref().map(upstream_requests::RequestGuard::token);
         *call = state.activity.start_session(
-            &session_id, &client.id, &payload, client.upstreams.activity_label(&payload),
+            &session_id,
+            &client.id,
+            &payload,
+            client.upstreams.activity_label(&payload),
         );
         if let (Some(id), Some(call)) = (trace, call.as_ref()) {
             id.activity(call.sequence());
@@ -2283,7 +2304,9 @@ fn schedule_session_expiry(state: &Arc<State>, id: String) {
             tokio::time::sleep(delay).await;
             let Some(state) = state.upgrade() else { return };
             let mut sessions = state.sessions.lock().await;
-            let Some(session) = sessions.get(&id) else { return };
+            let Some(session) = sessions.get(&id) else {
+                return;
+            };
             delay = session.idle_remaining();
             if delay.is_zero() {
                 sessions.remove(&id);
@@ -2315,16 +2338,18 @@ fn oauth_command_response_extra(client: &Client, tool: Tool, args: &Value) -> u6
                 None => return 0,
             },
         },
-        Tool::RunCommand if client.mode == ExecutionMode::Yolo
-            && args.get("profile").is_none()
-            && (args.get("argv").is_some() || args.get("command").is_some()) => {
-                if !client.tools.contains(&Tool::ExecCommand)
-                    || !client.actions.contains(&Tool::ExecCommand.action())
-                {
-                    return 0;
-                }
-                crate::jobs::OAUTH_WAIT_MAX
+        Tool::RunCommand
+            if client.mode == ExecutionMode::Yolo
+                && args.get("profile").is_none()
+                && (args.get("argv").is_some() || args.get("command").is_some()) =>
+        {
+            if !client.tools.contains(&Tool::ExecCommand)
+                || !client.actions.contains(&Tool::ExecCommand.action())
+            {
+                return 0;
             }
+            crate::jobs::OAUTH_WAIT_MAX
+        }
         Tool::RunCommand
             if args.get("command").is_none()
                 && (args.get("profile").and_then(Value::as_str).is_some()
@@ -2369,8 +2394,11 @@ fn dispatch_tools(
     #[cfg(target_os = "linux")]
     let trace = trace_key.filter(|(id, _)| {
         // A continuation brief and its signed cursors are not diagnostic data.
-        if payload["params"]["arguments"].get("provider_artifact_sha256").is_some()
-            || client.automatic_project_checkpoints && payload["params"]["name"] == "project_checkpoint"
+        if payload["params"]["arguments"]
+            .get("provider_artifact_sha256")
+            .is_some()
+            || client.automatic_project_checkpoints
+                && payload["params"]["name"] == "project_checkpoint"
             || payload["params"]["name"].as_str().is_some_and(|n| {
                 matches!(
                     n,
@@ -3474,17 +3502,33 @@ fn oauth_timeshift_file(
         return deny();
     };
     if tool == Tool::Rewind && map.get("action").and_then(Value::as_str) == Some("inventory") {
-        if settings.validate_oauth_timeshift_scope(state.policy.path()).is_err() {
+        if settings
+            .validate_oauth_timeshift_scope(state.policy.path())
+            .is_err()
+        {
             return deny();
         }
-        let Some(root) = client.mutation_root.as_ref().and_then(|r| r.strict_alias_scope().ok()) else {
+        let Some(root) = client
+            .mutation_root
+            .as_ref()
+            .and_then(|r| r.strict_alias_scope().ok())
+        else {
             return deny();
         };
         return Some(state.mutations.call(
-            tool, args, &root, owner, now, (client.mode, Some(limit)),
+            tool,
+            args,
+            &root,
+            owner,
+            now,
+            (client.mode, Some(limit)),
         ));
     }
-    let Some(path) = map.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+    let Some(path) = map
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+    else {
         return deny();
     };
     let absolute = client.root.join(path);
@@ -3552,7 +3596,10 @@ fn client_file_tool(
         && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("inventory")
     {
         let primary = client.mutation_root.as_ref()?;
-        let requested = args.and_then(|a| a.get("path")).and_then(Value::as_str).map(Path::new);
+        let requested = args
+            .and_then(|a| a.get("path"))
+            .and_then(Value::as_str)
+            .map(Path::new);
         // Preserve explicitly approved extra-root inventory without making it
         // part of the default workspace or granting arbitrary host access.
         let root = match requested {
@@ -3560,15 +3607,27 @@ fn client_file_tool(
                 if !client.explicit_extra_roots {
                     return None;
                 }
-                client.extra_roots.iter().find(|root| path.starts_with(root.path()))?
+                client
+                    .extra_roots
+                    .iter()
+                    .find(|root| path.starts_with(root.path()))?
             }
             _ => primary,
-        }.strict_alias_scope().ok()?;
-        if requested.is_some_and(|path| operator::policy_path(state.policy.path(), &root.path().join(path))) {
+        }
+        .strict_alias_scope()
+        .ok()?;
+        if requested
+            .is_some_and(|path| operator::policy_path(state.policy.path(), &root.path().join(path)))
+        {
             return None;
         }
         return Some(state.mutations.call(
-            tool, args, &root, &client.id, now, (client.mode, timeshift_limit(client, settings)),
+            tool,
+            args,
+            &root,
+            &client.id,
+            now,
+            (client.mode, timeshift_limit(client, settings)),
         ));
     }
     let args = args?.as_object()?;
@@ -3596,11 +3655,22 @@ fn client_file_tool(
             .mutation_root
             .iter()
             .chain(&client.extra_roots)
-            .find_map(|root| path.strip_prefix(root.path()).ok().map(|relative| (root, relative)))?;
+            .find_map(|root| {
+                path.strip_prefix(root.path())
+                    .ok()
+                    .map(|relative| (root, relative))
+            })?;
         if tool == Tool::ReadFile && root.path() != client.root.as_path() {
-            if !crate::inspection::remote_project_allowed(root.path(), state.policy.path(), settings)
-                || crate::protected_paths::denies_host_path(path, state.policy.path(), settings, true)
-            {
+            if !crate::inspection::remote_project_allowed(
+                root.path(),
+                state.policy.path(),
+                settings,
+            ) || crate::protected_paths::denies_host_path(
+                path,
+                state.policy.path(),
+                settings,
+                true,
+            ) {
                 return None;
             }
             project_root = root.strict_alias_scope().ok()?;

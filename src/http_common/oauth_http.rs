@@ -46,8 +46,8 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore};
 
 pub use durable::{
-    active_family_guard, active_family_guard_with_mode, active_goal_owner_guard, verify_active_family,
-    verify_active_family_with_mode,
+    active_family_guard, active_family_guard_with_mode, active_goal_owner_guard,
+    verify_active_family, verify_active_family_with_mode,
 };
 
 type Reply = Response<Full<Bytes>>;
@@ -57,6 +57,104 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DELIVERY_TTL: Duration = Duration::from_secs(60);
 const RECENT_REFRESH_TTL: Duration = Duration::from_secs(15);
 const MAX_RECENT_REFRESHES: usize = 64;
+const PUBLIC_CONCURRENCY: usize = 64;
+const MCP_AUTH_BUDGET: usize = 600;
+const ALLOW_CORS_HEADERS: &str =
+    "Accept, Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version";
+const MAX_PREFLIGHT_HEADER_BYTES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunnelOrigin {
+    Absent,
+    Same,
+    ChatGpt,
+    OpenAi,
+    Rejected,
+}
+
+impl FunnelOrigin {
+    fn parse(headers: &header::HeaderMap, authority: &str) -> Self {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
+            return Self::Absent;
+        };
+        if origins.next().is_some() {
+            return Self::Rejected;
+        }
+        match origin.as_bytes() {
+            b"https://chatgpt.com" => Self::ChatGpt,
+            b"https://chat.openai.com" => Self::OpenAi,
+            value if value.strip_prefix(b"https://") == Some(authority.as_bytes()) => Self::Same,
+            _ => Self::Rejected,
+        }
+    }
+
+    fn allow_header(self) -> Option<header::HeaderValue> {
+        match self {
+            Self::ChatGpt => Some(header::HeaderValue::from_static("https://chatgpt.com")),
+            Self::OpenAi => Some(header::HeaderValue::from_static("https://chat.openai.com")),
+            _ => None,
+        }
+    }
+}
+
+fn options_preflight_allowed(headers: &header::HeaderMap) -> bool {
+    let mut methods = headers
+        .get_all(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .iter();
+    if !methods.next().is_some_and(|method| method == "POST") || methods.next().is_some() {
+        return false;
+    }
+    let mut requested = headers
+        .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .iter();
+    let Some(value) = requested.next() else {
+        return true;
+    };
+    requested.next().is_none()
+        && value.len() <= MAX_PREFLIGHT_HEADER_BYTES
+        && value.to_str().is_ok_and(|names| {
+            names.split(',').all(|name| {
+                ALLOW_CORS_HEADERS
+                    .split(", ")
+                    .any(|allowed| name.trim().eq_ignore_ascii_case(allowed))
+            })
+        })
+}
+
+fn apply_cors_headers(headers: &mut header::HeaderMap, origin: FunnelOrigin, preflight: bool) {
+    headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+    if preflight {
+        headers.append(
+            header::VARY,
+            header::HeaderValue::from_static("Access-Control-Request-Method"),
+        );
+        headers.append(
+            header::VARY,
+            header::HeaderValue::from_static("Access-Control-Request-Headers"),
+        );
+    }
+    if let Some(value) = origin.allow_header() {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            header::HeaderValue::from_static(
+                "Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate",
+            ),
+        );
+    }
+}
+
+fn apply_preflight_headers(headers: &mut header::HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("POST"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static(ALLOW_CORS_HEADERS),
+    );
+}
 
 /// An authenticated OAuth grant family, not native execution authority.
 #[derive(Clone)]
@@ -73,9 +171,14 @@ pub struct Identity {
 pub fn family_job_owner(local_client: &str, oauth_client: &str, family: &[u8; 32]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(
-        json!(["veyl-oauth-job-owner-v1", local_client, oauth_client, family])
-            .to_string()
-            .as_bytes(),
+        json!([
+            "veyl-oauth-job-owner-v1",
+            local_client,
+            oauth_client,
+            family
+        ])
+        .to_string()
+        .as_bytes(),
     );
     format!("oauth-job-v1-{digest:x}")
 }
@@ -188,13 +291,19 @@ pub enum IngressKind {
 #[doc(hidden)]
 pub fn global_authorization_test_boundary(_boundary: &str) {
     #[cfg(feature = "test-hooks")]
-    if std::env::var("VEYL_TEST_GLOBAL_AUTH_BOUNDARY").ok().as_deref() == Some(_boundary)
+    if std::env::var("VEYL_TEST_GLOBAL_AUTH_BOUNDARY")
+        .ok()
+        .as_deref()
+        == Some(_boundary)
         && let Some(path) = std::env::var_os("VEYL_TEST_GLOBAL_AUTH_MARKER")
     {
         use std::io::Write;
         let path = Path::new(&path);
         // Create once so the queued competing decision cannot pause again.
-        if let Ok(mut marker) = std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+        if let Ok(mut marker) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
             && marker.write_all(_boundary.as_bytes()).is_ok()
         {
             while !path.with_extension("release").exists() {
@@ -255,7 +364,11 @@ impl Shared {
     ) -> Result<T, Error> {
         let shared = self.clone();
         self.blocking(admin, move || {
-            let _policy = shared.policy_admission.as_ref().map(|guard| guard()).transpose()?;
+            let _policy = shared
+                .policy_admission
+                .as_ref()
+                .map(|guard| guard())
+                .transpose()?;
             let mut state = shared.lock().map_err(|_| Error::Unavailable)?;
             if !state.clock_valid() {
                 return Err(Error::Unavailable);
@@ -286,7 +399,10 @@ fn apply_global_modes(
 impl Server {
     /// Unified runtimes use terminal onboarding and durable connections.
     pub fn with_connection_codes(self) -> Self {
-        self.shared.lock().expect("new OAuth server").connection_codes = true;
+        self.shared
+            .lock()
+            .expect("new OAuth server")
+            .connection_codes = true;
         self
     }
 
@@ -294,13 +410,19 @@ impl Server {
         mut self,
         guard: impl Fn() -> Result<Box<dyn Send>, Error> + Send + Sync + 'static,
     ) -> Self {
-        Arc::get_mut(&mut self.shared).expect("new OAuth server").policy_admission = Some(Box::new(guard));
+        Arc::get_mut(&mut self.shared)
+            .expect("new OAuth server")
+            .policy_admission = Some(Box::new(guard));
         self
     }
 
     /// The native adapter holds the exclusive policy guard and durable
     /// global marker throughout this update.
-    pub fn apply_global_mode(&self, target: ConnectionMode, recovering: bool) -> Result<bool, String> {
+    pub fn apply_global_mode(
+        &self,
+        target: ConnectionMode,
+        recovering: bool,
+    ) -> Result<bool, String> {
         let mut state = self.shared.lock().map_err(|_| "OAuth state unavailable")?;
         if state.durable.is_none() || !state.connection_codes {
             return Err("Durable OAuth authorization unavailable".into());
@@ -317,9 +439,12 @@ impl Server {
                 .ok_or_else(|| "Durable OAuth authorization unavailable".to_owned())?;
             let (mut registry, mut grants) = durable
                 .recover_global(resource, &self.local_client)
-                .map_err(|_| "Global OAuth publication requires Standard recovery".to_owned())?;
+                .map_err(|_| {
+                "Global OAuth publication requires Standard recovery".to_owned()
+            })?;
             let now = Instant::now();
-            let reauth = apply_global_modes(&mut registry, &mut grants, ConnectionMode::Standard, now);
+            let reauth =
+                apply_global_modes(&mut registry, &mut grants, ConnectionMode::Standard, now);
             let epoch = durable
                 .begin("global_mode", now)
                 .map_err(|_| "Global OAuth publication requires Standard recovery".to_owned())?;
@@ -339,6 +464,7 @@ impl Server {
             state.registry = registry;
             state.grants = grants;
             state.deliveries.clear();
+            state.pending_handles.clear();
             state.recent_refreshes.clear();
             state.failed = false;
             return Ok(reauth);
@@ -350,6 +476,7 @@ impl Server {
         let response = state.transaction("global_mode", None, |s, now| {
             reauth = apply_global_modes(&mut s.registry, &mut s.grants, target, now);
             s.deliveries.clear();
+            s.pending_handles.clear();
             s.recent_refreshes.clear();
             json_reply(StatusCode::OK, json!({"ok": true}))
         });
@@ -370,7 +497,11 @@ impl Server {
         publish_policy: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let mut state = self.shared.lock().map_err(|_| "OAuth state unavailable")?;
-        if state.durable.is_none() || !state.connection_codes || state.failed || !state.clock_valid() {
+        if state.durable.is_none()
+            || !state.connection_codes
+            || state.failed
+            || !state.clock_valid()
+        {
             return Err("Durable OAuth reauthorization unavailable".into());
         }
         let now = Instant::now();
@@ -401,8 +532,11 @@ impl Server {
             }
             return Err(err);
         }
-        state.grants.clamp_optional_scopes(max_timeshift, retained_roots);
+        state
+            .grants
+            .clamp_optional_scopes(max_timeshift, retained_roots);
         state.deliveries.clear();
+        state.pending_handles.clear();
         state.recent_refreshes.clear();
         let state_ref = &mut *state;
         let finish_ok = state_ref
@@ -452,7 +586,13 @@ impl Server {
     /// Called only by the authenticated local dashboard adapter, after
     /// its own session and CSRF checks. Never wire to the public listener.
     pub fn local_consent(&self, body: &[u8], eligible: bool, native_scope: Value) -> Reply {
-        self.local_consent_with_default(body, eligible, native_scope, None, ConnectionMode::Standard)
+        self.local_consent_with_default(
+            body,
+            eligible,
+            native_scope,
+            None,
+            ConnectionMode::Standard,
+        )
     }
 
     /// Local consent with optional Broad YOLO scope when explicitly supported
@@ -483,7 +623,14 @@ impl Server {
         yolo_scope: Option<Value>,
         default_mode: ConnectionMode,
     ) -> Reply {
-        self.local_consent_with_generation(body, eligible, native_scope, yolo_scope, default_mode, None)
+        self.local_consent_with_generation(
+            body,
+            eligible,
+            native_scope,
+            yolo_scope,
+            default_mode,
+            None,
+        )
     }
 
     pub fn local_consent_with_generation(
@@ -639,11 +786,13 @@ struct State {
     registry: ClientRegistry,
     grants: GrantStore,
     deliveries: BTreeMap<[u8; 32], Delivery>,
+    pending_handles: BTreeMap<[u8; 32], (String, Instant)>,
     recent_refreshes: BTreeMap<[u8; 32], RecentRefresh>,
     connection_codes: bool,
     operator: [u8; 32],
     local_client: String,
     public_budget: Budget,
+    mcp_budget: Budget,
     admin_budget: Budget,
     persistence: Option<(Store, Value)>,
     durable: Option<Durable>,
@@ -680,7 +829,10 @@ impl State {
 
     fn shift_transient_deadlines(&mut self, suspend: Duration, now: Instant) {
         self.deliveries.retain(|_, delivery| {
-            let remaining = delivery.until.saturating_duration_since(now).saturating_sub(suspend);
+            let remaining = delivery
+                .until
+                .saturating_duration_since(now)
+                .saturating_sub(suspend);
             if remaining.is_zero() {
                 false
             } else {
@@ -688,14 +840,29 @@ impl State {
                 true
             }
         });
+        self.pending_handles.retain(|_, (_, until)| {
+            let remaining = until.saturating_duration_since(now).saturating_sub(suspend);
+            if remaining.is_zero() {
+                false
+            } else {
+                *until = now + remaining;
+                true
+            }
+        });
         self.recent_refreshes.retain(|_, cached| {
-            let remaining = cached.until.saturating_duration_since(now).saturating_sub(suspend);
+            let remaining = cached
+                .until
+                .saturating_duration_since(now)
+                .saturating_sub(suspend);
             if remaining.is_zero() {
                 false
             } else {
                 cached.until = now + remaining;
-                cached.access_until =
-                    now + cached.access_until.saturating_duration_since(now).saturating_sub(suspend);
+                cached.access_until = now
+                    + cached
+                        .access_until
+                        .saturating_duration_since(now)
+                        .saturating_sub(suspend);
                 true
             }
         });
@@ -739,6 +906,7 @@ impl State {
     }
     fn prune_deliveries(&mut self, now: Instant) {
         self.deliveries.retain(|_, v| now < v.until);
+        self.pending_handles.retain(|_, (_, until)| now < *until);
         self.recent_refreshes.retain(|_, v| now < v.until);
     }
 
@@ -746,6 +914,7 @@ impl State {
         self.failed = true;
         self.grants = GrantStore::default();
         self.deliveries.clear();
+        self.pending_handles.clear();
         self.recent_refreshes.clear();
         audit("storage_failed");
     }
@@ -846,7 +1015,9 @@ fn decode_component(raw: &str) -> Option<String> {
     let decoded = String::from_utf8(out).ok()?;
     (!decoded.chars().any(char::is_control)).then_some(decoded)
 }
-pub fn parse_oauth_form(raw: &[u8]) -> Option<BTreeMap<String, String>> { form(raw) }
+pub fn parse_oauth_form(raw: &[u8]) -> Option<BTreeMap<String, String>> {
+    form(raw)
+}
 
 fn form(raw: &[u8]) -> Option<Fields> {
     if raw.len() > BODY_LIMIT {
@@ -870,7 +1041,9 @@ fn field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
 fn allowed(fields: &Fields, names: &[&str]) -> bool {
     fields.keys().all(|key| names.contains(&key.as_str()))
 }
-pub fn encode_oauth_component(value: &str) -> String { encode(value) }
+pub fn encode_oauth_component(value: &str) -> String {
+    encode(value)
+}
 
 fn encode(value: &str) -> String {
     use std::fmt::Write;
@@ -957,6 +1130,7 @@ document.getElementById("copy").addEventListener("click", async () => {{
         selection.selectAllChildren(code);
     }}
 }});
+try {{ window.history.replaceState(null, "", "?wait=" + poll); }} catch {{}}
 const deadline = Date.now() + 300000;
 async function check() {{
     if (Date.now() >= deadline) {{
@@ -1102,18 +1276,20 @@ fn register(state: &mut State, body: &[u8]) -> Reply {
 
 fn authorization_followup(state: &mut State, query: &str, now: Instant) -> Option<Reply> {
     let (kind, _) = query.split_once('=')?;
-    if !matches!(kind, "request" | "status" | "continue") {
+    if !matches!(kind, "request" | "status" | "continue" | "wait") {
         return None;
     }
     let fields = form(query.as_bytes());
-    let Some(value) = fields.as_ref().filter(|fields| fields.len() == 1)
+    let Some(value) = fields
+        .as_ref()
+        .filter(|fields| fields.len() == 1)
         .and_then(|fields| field(fields, kind))
     else {
         return Some(oauth_error(Error::InvalidRequest));
     };
     let digest = match kind {
         "request" => token_digest(value),
-        "status" | "continue" if state.connection_codes => decode_sha256(value).ok(),
+        "status" | "continue" | "wait" if state.connection_codes => decode_sha256(value).ok(),
         _ => return None,
     };
     let Some(digest) = digest else {
@@ -1124,6 +1300,7 @@ fn authorization_followup(state: &mut State, query: &str, now: Instant) -> Optio
     if kind != "status"
         && let Some(delivery) = state.deliveries.remove(&digest)
     {
+        state.pending_handles.remove(&digest);
         return Some(delivery.decision.callback());
     }
     if kind == "status" && ready {
@@ -1132,6 +1309,14 @@ fn authorization_followup(state: &mut State, query: &str, now: Instant) -> Optio
     if state.grants.pending_digest(&digest, now) {
         return Some(match kind {
             "request" => waiting(value, state.connection_codes),
+            "wait" => match state.pending_handles.get(&digest) {
+                Some((handle, _)) => waiting(handle, state.connection_codes),
+                None => reply(
+                    StatusCode::CONFLICT,
+                    "text/plain; charset=utf-8",
+                    "Finish in the terminal, then reload this page.",
+                ),
+            },
             "continue" => reply(
                 StatusCode::CONFLICT,
                 "text/plain; charset=utf-8",
@@ -1187,6 +1372,11 @@ fn authorize(state: &mut State, query: &str, now: Instant) -> Reply {
     });
     match request.and_then(|r| state.grants.begin(r, now)) {
         Ok(handle) => {
+            if let Some(digest) = token_digest(&handle) {
+                state
+                    .pending_handles
+                    .insert(digest, (handle.clone(), now + Duration::from_secs(300)));
+            }
             audit("pending");
             waiting(&handle, state.connection_codes)
         }
@@ -1198,14 +1388,21 @@ fn token(state: &mut State, body: &[u8], now: Instant) -> Reply {
     let Some(fields) = form(body) else {
         return oauth_error(Error::InvalidRequest);
     };
-    let (Some(client), Some(resource)) = (field(&fields, "client_id"), field(&fields, "resource"))
-    else {
+    let grant_type = field(&fields, "grant_type");
+    let Some(client) = field(&fields, "client_id") else {
         return oauth_error(Error::InvalidRequest);
     };
-    if state.registry.get(client).is_none() || resource != state.registry.resource().resource() {
+    let canonical_resource = state.registry.resource().resource().to_owned();
+    let resource_owned = match (grant_type, field(&fields, "resource")) {
+        (_, Some(resource)) => resource.to_owned(),
+        (Some("refresh_token"), None) => canonical_resource.clone(),
+        _ => return oauth_error(Error::InvalidRequest),
+    };
+    let resource = resource_owned.as_str();
+    if state.registry.get(client).is_none() || resource != canonical_resource {
         return oauth_error(Error::InvalidGrant);
     }
-    let result = match field(&fields, "grant_type") {
+    let result = match grant_type {
         Some("authorization_code")
             if allowed(
                 &fields,
@@ -1695,6 +1892,9 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
             .deliveries
             .retain(|_, v| v.decision.client_id() != client);
         state
+            .pending_handles
+            .retain(|_, (h, _)| state.grants.pending(h, now).is_ok());
+        state
             .recent_refreshes
             .retain(|_, v| v.oauth_client != client);
         if let Err(e) = state.persist() {
@@ -1736,7 +1936,13 @@ fn operator(state: &mut State, path: &str, body: &[u8], now: Instant) -> Reply {
                     None => return oauth_error(Error::InvalidRequest),
                 },
             };
-            approve_request(state, handle, approved_mode, YoloOptionalScope::default(), now)
+            approve_request(
+                state,
+                handle,
+                approved_mode,
+                YoloOptionalScope::default(),
+                now,
+            )
         }
         "/deny" if values.len() == 1 => {
             if state.deliveries.contains_key(&digest) {
@@ -1776,10 +1982,44 @@ where
     F: FnOnce(Request<Incoming>) -> Fut,
     Fut: std::future::Future<Output = Reply>,
 {
+    let method_label = match *req.method() {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::OPTIONS => "OPTIONS",
+        Method::DELETE => "DELETE",
+        _ => "OTHER",
+    };
+    let route_label = match (!admin).then(|| public_route(req.uri().path())).flatten() {
+        Some(Route::Mcp) => "mcp",
+        Some(Route::ProtectedResource) => "protected_resource",
+        Some(Route::AuthorizationServer) => "authorization_server",
+        Some(Route::Register) => "register",
+        Some(Route::Authorize) => "authorize",
+        Some(Route::Token) => "token",
+        None => {
+            if admin {
+                "admin"
+            } else {
+                "other"
+            }
+        }
+    };
+    let had_auth = req.headers().contains_key(header::AUTHORIZATION);
     let mut trace = Event::start(&req, ingress);
     let response = handle_request(req, shared, authority, admin, ingress, native, &mut trace).await;
+    let status = response.status();
     if let Some(trace) = &mut trace {
-        trace.finish(response.status());
+        trace.finish(status);
+    }
+    if !admin
+        && status.as_u16() >= 400
+        && !(route_label == "mcp" && status == StatusCode::UNAUTHORIZED && !had_auth)
+    {
+        crate::http_common::event_log::optional(format!(
+            "<4>MCP_OAUTH_HTTP route={route_label} method={method_label} status={}",
+            status.as_u16()
+        ));
     }
     response
 }
@@ -1846,9 +2086,11 @@ where
         .iter()
         .any(|h| headers.contains_key(*h)),
     };
+    let origin = FunnelOrigin::parse(headers, authority);
     if req.uri().authority().is_some()
         || one(headers, "host") != Some(authority)
-        || headers.contains_key(header::ORIGIN)
+        || (admin && origin != FunnelOrigin::Absent)
+        || (!admin && origin == FunnelOrigin::Rejected)
         || !forwarding
     {
         return error(StatusCode::FORBIDDEN, "invalid_origin_or_host");
@@ -1859,6 +2101,26 @@ where
     let auth = one(headers, "authorization").map(str::to_owned);
     let has_auth_header = headers.contains_key(header::AUTHORIZATION);
     let route = (!admin).then(|| public_route(&path)).flatten();
+    if !admin && matches!(route, Some(Route::Mcp)) && method == Method::OPTIONS {
+        if !options_preflight_allowed(headers) || !req.body().is_end_stream() {
+            return error(StatusCode::FORBIDDEN, "invalid_origin_or_host");
+        }
+        let mut response = Response::new(Full::new(Bytes::new()));
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        let resp_headers = response.headers_mut();
+        resp_headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        resp_headers.insert("pragma", header::HeaderValue::from_static("no-cache"));
+        resp_headers.insert(
+            "referrer-policy",
+            header::HeaderValue::from_static("no-referrer"),
+        );
+        apply_cors_headers(resp_headers, origin, true);
+        apply_preflight_headers(resp_headers);
+        return response;
+    }
     if !admin && matches!(route, Some(Route::Mcp)) {
         Event::stage(trace, "mcp_authentication");
     } else {
@@ -1874,21 +2136,19 @@ where
     let has_query = query.is_some();
     let admitted = shared
         .work(admin, move |state| {
-            let budget = if admin {
-                &mut state.admin_budget
-            } else {
-                &mut state.public_budget
-            };
-            if !budget.take(if admin { 30 } else { 60 }) {
-                return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
-            }
             if admin {
+                if !state.admin_budget.take(30) {
+                    return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+                }
                 if !auth
                     .as_deref()
                     .and_then(bearer_text)
                     .is_some_and(|v| bool::from(v.ct_eq(&state.operator)))
                 {
-                    return AdmissionOutcome::Reply(error(StatusCode::UNAUTHORIZED, "unauthorized"));
+                    return AdmissionOutcome::Reply(error(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                    ));
                 }
                 if !matches!(
                     check_path.as_str(),
@@ -1900,25 +2160,49 @@ where
                 return AdmissionOutcome::Admin;
             }
             let Some(route) = route else {
+                if !state.public_budget.take(60) {
+                    return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+                }
                 return AdmissionOutcome::Reply(error(StatusCode::NOT_FOUND, "not_found"));
             };
-            if route != Route::Mcp && has_auth_header {
+            if route == Route::Mcp {
+                if has_query {
+                    if !state.public_budget.take(60) {
+                        return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+                    }
+                    return AdmissionOutcome::Reply(oauth_error(Error::InvalidRequest));
+                }
+                if identity(state, auth.as_deref()).is_some() {
+                    if !state.mcp_budget.take(MCP_AUTH_BUDGET) {
+                        return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+                    }
+                    return AdmissionOutcome::Mcp(state.registry.resource().challenge());
+                }
+                if !state.public_budget.take(60) {
+                    return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+                }
+                return AdmissionOutcome::Reply(unauthorized(state));
+            }
+            if !state.public_budget.take(60) {
+                return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
+            }
+            if has_auth_header {
                 return AdmissionOutcome::Reply(oauth_error(Error::InvalidRequest));
             }
             if route != Route::Authorize && has_query {
                 return AdmissionOutcome::Reply(oauth_error(Error::InvalidRequest));
             }
-            if route == Route::Mcp {
-                if identity(state, auth.as_deref()).is_none() {
-                    return AdmissionOutcome::Reply(unauthorized(state));
-                }
-                return AdmissionOutcome::Mcp(state.registry.resource().challenge());
-            }
             AdmissionOutcome::Public(route)
         })
         .await;
+    let attach_cors = |mut response: Reply| -> Reply {
+        if !admin && origin != FunnelOrigin::Absent {
+            apply_cors_headers(response.headers_mut(), origin, false);
+        }
+        response
+    };
     let route = match admitted {
-        Ok(AdmissionOutcome::Reply(response)) => return response,
+        Ok(AdmissionOutcome::Reply(response)) => return attach_cors(response),
         Ok(AdmissionOutcome::Admin) => None,
         Ok(AdmissionOutcome::Mcp(challenge)) => {
             Event::stage(trace, "mcp_dispatch");
@@ -1934,12 +2218,14 @@ where
             if response.status() == StatusCode::UNAUTHORIZED
                 && let Ok(value) = header::HeaderValue::from_str(&challenge)
             {
-                response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, value);
             }
-            return response;
+            return attach_cors(response);
         }
         Ok(AdmissionOutcome::Public(route)) => Some(route),
-        Err(e) => return oauth_error(e),
+        Err(e) => return attach_cors(oauth_error(e)),
     };
     Event::stage(trace, "route_validation");
     if let Some(route) = route
@@ -1952,10 +2238,17 @@ where
         if !(method == Method::GET || read_only && method == Method::HEAD)
             || !req.body().is_end_stream()
         {
-            return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+            return attach_cors(error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
         }
-        Event::stage(trace, if read_only { "metadata" } else { "authorization" });
-        return shared
+        Event::stage(
+            trace,
+            if read_only {
+                "metadata"
+            } else {
+                "authorization"
+            },
+        );
+        let response = shared
             .work(false, move |state| match route {
                 Route::ProtectedResource => json_reply(
                     StatusCode::OK,
@@ -1983,9 +2276,10 @@ where
             })
             .await
             .unwrap_or_else(oauth_error);
+        return attach_cors(response);
     }
     if method != Method::POST {
-        return error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        return attach_cors(error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
     }
     let content = if path == "/oauth/token" {
         "application/x-www-form-urlencoded"
@@ -1999,7 +2293,10 @@ where
         content_type.is_some_and(|value| oauth_content_type(value, content))
     };
     if !supported {
-        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_content_type");
+        return attach_cors(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_content_type",
+        ));
     }
     Event::stage(trace, "body");
     let body = match tokio::time::timeout(
@@ -2009,10 +2306,10 @@ where
     .await
     {
         Ok(Ok(body)) => body.to_bytes(),
-        _ => return error(StatusCode::BAD_REQUEST, "invalid_or_oversized_body"),
+        _ => return attach_cors(error(StatusCode::BAD_REQUEST, "invalid_or_oversized_body")),
     };
     Event::stage(trace, "transaction");
-    shared
+    let response = shared
         .work(admin, move |state| {
             if admin {
                 if path == "/inspect" {
@@ -2052,7 +2349,8 @@ where
             }
         })
         .await
-        .unwrap_or_else(oauth_error)
+        .unwrap_or_else(oauth_error);
+    attach_cors(response)
 }
 
 pub fn oauth_content_type(value: &str, expected: &str) -> bool {
@@ -2077,7 +2375,11 @@ async fn listener(
     admin: bool,
 ) -> Result<(), String> {
     let permits = Arc::new(Semaphore::new(if admin { 4 } else { 16 }));
-    let diagnostics = if admin { None } else { TransportDiagnostics::from_env() };
+    let diagnostics = if admin {
+        None
+    } else {
+        TransportDiagnostics::from_env()
+    };
     loop {
         let (stream, peer) = socket.accept().await.map_err(|_| "Accept failed")?;
         if !peer.ip().is_loopback() {
@@ -2102,12 +2404,14 @@ async fn listener(
                     if let Some(id) = id {
                         req.extensions_mut().insert(id);
                     }
-                    let response = handle(req, shared, &host, admin, IngressKind::Direct, |_| async {
-                        error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "native_admission_not_enabled",
-                        )
-                    }).await;
+                    let response =
+                        handle(req, shared, &host, admin, IngressKind::Direct, |_| async {
+                            error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "native_admission_not_enabled",
+                            )
+                        })
+                        .await;
                     Ok::<_, Infallible>(TracedBody::response(response, id, head, "handler"))
                 }
             });
@@ -2214,7 +2518,13 @@ pub fn rebind_migrated_state(
     expected_old_bindings: &[&str],
     new_binding: &str,
 ) -> Result<String, String> {
-    durable::rebind_migrated_state(source_dir, dest_dir, local, expected_old_bindings, new_binding)
+    durable::rebind_migrated_state(
+        source_dir,
+        dest_dir,
+        local,
+        expected_old_bindings,
+        new_binding,
+    )
 }
 
 pub fn rebind_stopped_scopes(
@@ -2231,7 +2541,10 @@ pub fn rebind_stopped_scopes(
         local,
         old_binding,
         new_binding,
-        durable::ScopeRebind::Optional { max_timeshift, retained_roots },
+        durable::ScopeRebind::Optional {
+            max_timeshift,
+            retained_roots,
+        },
         publish_policy,
     )
 }
@@ -2244,8 +2557,13 @@ pub fn recover_stopped_scope_rebind(
     retained_roots: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
     durable::recover_stopped_scope_rebind(
-        dir, local, current_binding,
-        durable::ScopeRebind::Optional { max_timeshift, retained_roots },
+        dir,
+        local,
+        current_binding,
+        durable::ScopeRebind::Optional {
+            max_timeshift,
+            retained_roots,
+        },
     )
 }
 
@@ -2257,7 +2575,12 @@ pub fn rebind_stopped_workspace(
     publish_policy: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     durable::rebind_stopped_scopes(
-        dir, local, old_binding, new_binding, durable::ScopeRebind::Workspace, publish_policy,
+        dir,
+        local,
+        old_binding,
+        new_binding,
+        durable::ScopeRebind::Workspace,
+        publish_policy,
     )
 }
 
@@ -2266,18 +2589,26 @@ pub fn recover_stopped_workspace(
     local: &str,
     current_binding: &str,
 ) -> Result<(), String> {
-    durable::recover_stopped_scope_rebind(dir, local, current_binding, durable::ScopeRebind::Workspace)
+    durable::recover_stopped_scope_rebind(
+        dir,
+        local,
+        current_binding,
+        durable::ScopeRebind::Workspace,
+    )
 }
 
 pub fn retire_stopped_issuer(
-    dir: &Path, origin: &str, binding: &str, local: &str,
+    dir: &Path,
+    origin: &str,
+    binding: &str,
+    local: &str,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     durable::retire_stopped_issuer(dir, origin, binding, local, publish)
 }
 
-pub fn lock_empty_issuer(dir:&Path,origin:&str,binding:&str)->Result<Store,String>{
-    durable::lock_empty_issuer(dir,origin,binding)
+pub fn lock_empty_issuer(dir: &Path, origin: &str, binding: &str) -> Result<Store, String> {
+    durable::lock_empty_issuer(dir, origin, binding)
 }
 
 pub fn requires_persistent_connection_reader(dir: &Path) -> Result<bool, String> {
@@ -2346,17 +2677,19 @@ fn open_inner(
     let authority = uri.authority().ok_or("Invalid origin")?.to_string();
     let shared = Arc::new(Shared {
         policy_admission: None,
-        public: Arc::new(Semaphore::new(8)),
+        public: Arc::new(Semaphore::new(PUBLIC_CONCURRENCY)),
         admin: Arc::new(Semaphore::new(4)),
         state: Mutex::new(State {
             registry,
             grants,
             deliveries: BTreeMap::new(),
+            pending_handles: BTreeMap::new(),
             recent_refreshes: BTreeMap::new(),
             connection_codes: false,
             operator,
             local_client: local_client.clone(),
             public_budget: Budget::new(),
+            mcp_budget: Budget::new(),
             admin_budget: Budget::new(),
             persistence,
             durable,
@@ -2424,7 +2757,7 @@ mod tests {
             let shared = server.shared.clone();
             let mut release = Vec::new();
             let mut requests = Vec::new();
-            for _ in 0..8 {
+            for _ in 0..PUBLIC_CONCURRENCY {
                 let (entered, ready) = tokio::sync::oneshot::channel();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let worker = shared.clone();
@@ -2456,7 +2789,7 @@ mod tests {
             }
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if shared.public.available_permits() == 8 {
+                    if shared.public.available_permits() == PUBLIC_CONCURRENCY {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -2531,14 +2864,13 @@ mod tests {
         let code = {
             let mut state = server.shared.lock().unwrap();
             let now = Instant::now();
-            let binding = state.registry.binding(&client_id, redirect, resource).unwrap();
-            let req = crate::core::oauth::AuthorizationRequest::new(
-                binding,
-                &challenge,
-                "S256",
-                None,
-            )
-            .unwrap();
+            let binding = state
+                .registry
+                .binding(&client_id, redirect, resource)
+                .unwrap();
+            let req =
+                crate::core::oauth::AuthorizationRequest::new(binding, &challenge, "S256", None)
+                    .unwrap();
             let handle = state.grants.begin(req, now).unwrap();
             state
                 .grants
@@ -2549,8 +2881,14 @@ mod tests {
         let initial = {
             let mut state = server.shared.lock().unwrap();
             let now = Instant::now();
-            let binding = state.registry.binding(&client_id, redirect, resource).unwrap();
-            state.grants.exchange(&code, &binding, &verifier, now).unwrap()
+            let binding = state
+                .registry
+                .binding(&client_id, redirect, resource)
+                .unwrap();
+            state
+                .grants
+                .exchange(&code, &binding, &verifier, now)
+                .unwrap()
         };
         let refresh_body = format!(
             "grant_type=refresh_token&client_id={}&resource={}&refresh_token={}",

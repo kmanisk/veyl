@@ -561,8 +561,8 @@ pub(super) fn install(
     }
     if reviewed {
         match req.reviewed_previous.as_deref() {
-            None if previous_server.is_none() && previous_receipt.is_none() && previous_bundle.is_none() => (),
-            Some(old) if previous_reviewed && previous_bundle.is_some() && previous_receipt.as_ref().is_some_and(|r| r.digest == old && r.kind == prepared.kind.as_str() && r.provenance.as_deref().is_some_and(|p| p.starts_with("veyl-reviewed-package-v1:"))) => (),
+            None if previous_server.is_none() && previous_receipt.is_none() && previous_bundle.is_none() => {},
+            Some(old) if previous_reviewed && previous_bundle.is_some() && previous_receipt.as_ref().is_some_and(|r| r.digest == old && r.kind == prepared.kind.as_str() && r.provenance.as_deref().is_some_and(|p| p.starts_with("veyl-reviewed-package-v1:"))) => {},
             _ => return Err("Reviewed package identity changed or ID already configured".into()),
         }
     }

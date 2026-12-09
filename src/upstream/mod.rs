@@ -124,7 +124,17 @@ impl Grants {
 
     pub(crate) fn extra_response_seconds(&self, catalog: &Catalog, payload: &Value) -> u64 {
         if payload["method"] == "tools/list" {
-            return if self.has_tools("rea") && catalog.bundled_rea() { REA_COLD_START_SECONDS } else { 0 };
+            let has_enabled = self
+                .servers
+                .iter()
+                .any(|id| catalog.0.get(id).is_some_and(|s| !s.disabled));
+            return if self.has_tools("rea") && catalog.bundled_rea() {
+                REA_COLD_START_SECONDS.max(15)
+            } else if has_enabled {
+                15
+            } else {
+                0
+            };
         }
         if payload["method"] != "tools/call" {
             return 0;
@@ -133,6 +143,14 @@ impl Grants {
         let Some(requested) = params["name"].as_str() else {
             return 0;
         };
+        if requested == "mcp_servers_list"
+            && self
+                .servers
+                .iter()
+                .any(|id| catalog.0.get(id).is_some_and(|s| !s.disabled))
+        {
+            return 20;
+        }
         let (requested, args) = if requested == "mcp_servers_call" {
             let call = &params["arguments"];
             let Some(name) = call["name"].as_str() else {
@@ -155,10 +173,13 @@ impl Grants {
             return 28;
         }
         if id == "rea" && catalog.bundled_rea() && rea_bundle_input(args) {
-            return REA_COLD_START_SECONDS;
+            return REA_COLD_START_SECONDS.max(20);
         }
         if self.workspaces.get(id).is_some_and(|grant| matches!(grant.prepare(id, name, &mut args.clone()), Ok(Some(_)))) {
-            8
+            return 20;
+        }
+        if catalog.0.get(id).is_some_and(|s| !s.disabled) {
+            20
         } else {
             0
         }

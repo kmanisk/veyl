@@ -41,6 +41,31 @@ limit remains. Session-only mode retains the configured capacity limit for
 the durable security ledger, not ordinary session activity. Neither mode
 automatically deletes historical records. Keep independent audit anchors.
 
+## Multi-client OAuth & Funnel compatibility hardening (1.4.3)
+
+- **Cross-family reconnect recovery**: `POST /mcp` `initialize` carrying an
+  expired, unknown, or sibling-family `Mcp-Session-Id` leaves unrelated sessions
+  untouched and establishes a fresh session for the authenticated family instead
+  of failing with `403`, while non-`initialize` cross-family calls continue to
+  fail closed with `403`.
+- **Unified Funnel browser Origin & CORS preflight**: Public Funnel routes validate
+  `Origin` against `https://chatgpt.com`, `https://chat.openai.com`, and the
+  configured Funnel origin (preserving `403` for untrusted origins and all
+  admin-listener `Origin` headers), and serve `OPTIONS /mcp` CORS preflights
+  with `204` and standard MCP exposed headers.
+- **Protocol & OAuth client tolerance**: `MCP-Protocol-Version` accepts prior
+  published MCP revisions (`2025-11-25`, `2025-06-18`, `2025-03-26`,
+  `2024-11-05`) while still rejecting malformed/duplicate headers (`400`);
+  `grant_type=refresh_token` defaults omitted `resource` to the gateway's
+  single canonical resource while rejecting mismatched `resource` (`400`).
+- **Authenticated concurrency, upstream budgets & browser reload stability**:
+  Public OAuth semaphore permits match `64`, authenticated `/mcp` requests use an
+  isolated `600/10s` capacity budget separate from the `60/10s` unauthenticated
+  public budget, enabled upstream `tools/list` and tool calls receive bounded
+  dispatch headroom beyond 5s, the `/oauth/authorize` waiting view replaces the
+  browser URL to `?wait=<proof>` so hard reloads preserve pending approvals, and
+  non-secret HTTP/OAuth error statuses emit bounded diagnostics.
+
 ## Persistent OAuth connectivity & suspend recovery (1.4.2)
 
 - **Refresh idempotency before delivery**: Unredeemed refresh rotations cache
