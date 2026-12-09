@@ -1,3 +1,52 @@
+# Veyl 1.4.3 — production activation, 2026-12-09
+
+Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.3
+Commit: 40e5486ffe911cf069c4584c1447e97a3ffdb8b3
+Binary SHA-256: 09d9ee333293628f131239baf573bc3f6f90d78febb891e7e810b5e87cd8e5e0
+GitHub publication: 2026-12-09T06:57:37Z. All four asset digests/sizes verified.
+User authorized exact candidate promotion conditional on independent checks.
+
+AGY reported 242 Rust tests, Clippy, and targeted integration regressions PASS.
+BridgeDev independently verified the clean 480-file source seal, three artifact
+hashes, archive binary, absence of test hooks from release, all 38 locked pins,
+and 9/9 selected connectivity regressions (7 hooks, 2 release).
+Historical locked matrix remains 18/34 green; the same 16 suites fail as
+1.4.2, no newly failing suites. No independent full build or full matrix rerun.
+Simulated >4.2h soak passed; not a real multi-hour wall-clock production soak.
+Physical sleep and external IPv6 remain unverified. Dedicated tmpfs Funnel
+fixture was skipped; historical failure baselines remain documented.
+
+BridgeDev Node.js runtime recovered from the libsimdjson ABI mismatch by
+AGY's prior replacement with extra/nodejs 26.14.0-2, linked to libsimdjson.so.39.
+BridgeDev root command path independently verified; no further host package
+changes or BridgeDev policy changes made during deployment.
+
+Activation receipt controller job aefd0c92-62dc-457a-b19f-8c4810c1bb2d:
+189 idle job leases; PID 221321 -> 285939; NRestarts=0. All four installed
+and running executable hashes match. Two OAuth families and three registrations
+preserved. audit_retain_history=false and existing unit/aliases preserved.
+Old audit prefix verified at sequence 100284, 35688780 bytes, 9 segments.
+Authenticated ChatGPT system_info YOLO persistent PASS; native command canary
+4dec48389c53bb2a99a89f1efe365c54 exit 0. Audit sequence and bytes unchanged
+by ordinary canary. Actual public Funnel trusted-origin preflight 204,
+untrusted-origin preflight 403. Local and GitHub deployment verified.
+
+AGY independent post-deployment verification PASS: confirmed all four local/running
+binaries (`09d9ee33...`, PID 285939, `NRestarts=0`), `main`/`origin/main`/`v1.4.3`
+at `40e5486`, all four downloaded GitHub v1.4.3 assets, live Funnel endpoints
+(`200`/`204`/`401`/`403`), concurrent Veyl MCP (`system_info`, `exec_command`,
+`node-utils__sha256_text`), 3-agent concurrent BridgeDev execution, post-deploy
+`oauth_production_failures_repro.py` (`6/6`) + `oauth_connectivity_recovery.py`
+(`1/1`) against `/home/onyx/.local/bin/veyl`, and verified audit chain (`100284`).
+
+Remaining limitation: individual ChatGPT sessions/refresh behavior and
+long-term live connectivity cannot yet be declared permanently fixed.
+No guarantees of external platform uptime or replay bypass. Crates.io deferred.
+Rollback: candidate evidence/local-rollback and activation-before.anchor.
+Evidence: ~/.local/share/veyl-development/candidates/mcp-connectivity-recovery-v2-20261209/evidence/
+
+---
+
 # Veyl 1.4.2 — activated and published, 2026-12-09
 
 Result: PASS for local deployment, live verification, and GitHub release. Exact
