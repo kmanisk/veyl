@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Veyl Goal Companion",
+  "version": "0.2.0",
+  "description": "Explicitly bound Veyl goal continuation in a selected ChatGPT conversation.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "linux": "Alt+Shift+V"
+      }
+    }
+  },
+  "optional_host_permissions": [
+    "https://chatgpt.com/*"
+  ]
+}

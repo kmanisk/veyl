@@ -83,6 +83,11 @@ pub fn authorize(input: &PolicyInput<'_>) -> Result<(), Denial> {
 
     match input.action {
         action if action.is_job() && input.mode != ExecutionMode::YoloRequested => Ok(()),
+        Action::SshProject | Action::SshProjectMutate | Action::SshProjectJob
+            if input.mode == ExecutionMode::Standard =>
+        {
+            Ok(())
+        }
         Action::ReadFile
         | Action::ViewImage
         | Action::ProjectCheckpoint

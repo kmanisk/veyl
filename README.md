@@ -105,7 +105,7 @@ With the TimeShift grant, call `rewind` with `{"action":"inventory"}` to list ac
 | Skills | Discover and load locally configured agent guidance |
 | Monitoring | Live dashboard and keyboard-friendly terminal interface |
 
-Durable work and state are separate from an individual MCP conversation. An approved client can reconnect to its authorized work without starting from scratch. Automatic model turns require an explicitly approved adapter; Veyl is not itself a model provider.
+Durable work and state are separate from an individual MCP conversation. ChatGPT or another approved client can reason, run tools and resume the same goal without a separate inference API key. Veyl stores checkpoints and execution evidence; the client supplies model turns. Optional local adapters require separate authorization.
 
 ## Permission model
 

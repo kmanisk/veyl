@@ -43,8 +43,9 @@ Build safety (2026-11-26 disk-exhaustion incident): use the on-demand
 `python3 -B tests/guarded_cargo.py <build|test|check|clippy> ...` wrapper for
 agent Cargo verification. It serializes cooperating builds with a shared
 lock, uses the canonical shared target/build cache, disables incremental and
-dev/test debug symbols, and stops below 15 GiB free (operator-approved
-2026-11-28 removal of the prior 38 GiB admission requirement). No permanent
+dev/test debug symbols, and stops below 5 GiB free (operator-approved
+2026-12-10 removal of the prior 10/15 GiB limits; retain a nonzero
+emergency reserve). No permanent
 watcher or automatic cleanup. Coordinate with other agents; unguarded builds
 and instantaneous disk spikes are not contained by this cooperative guard. Do
 not bypass a storage refusal.

@@ -56,11 +56,71 @@ pub(super) fn document(tool: Tool) -> &'static str {
   "name":"batch_read"
 }"#
         }
+        Tool::SshProject => r#"{
+            "name": "ssh_project",
+            "description": "Discover approved external SSH projects, or read a file, list a directory or inspect metadata in one project. No local path or connection overrides.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false, "required": ["operation"],
+                "properties": {
+                    "operation": {"type": "string", "enum": ["discover", "read", "list", "stat"]},
+                    "project_id": {"type": "string", "maxLength": 32},
+                    "path": {"type": "string", "maxLength": 2048}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": true}
+        }"#,
+        Tool::SshProjectMutate => r#"{
+          "name":"ssh_project_mutate",
+          "description":"Create, edit or patch UTF-8 text in an explicitly writable SSH project. Updating existing files requires the current SHA-256. Inspect an uncertain result before retrying.",
+          "inputSchema":{
+            "type":"object","additionalProperties":false,"required":["project_id","path","mutation"],
+            "properties":{
+              "project_id":{"type":"string","pattern":"^[a-z0-9_-]{1,32}$"},
+              "path":{"type":"string","minLength":1,"maxLength":2048},
+              "mutation":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["kind","content"],
+                 "properties":{"kind":{"const":"write"},"content":{"type":"string","maxLength":65536},
+                   "expected_sha256":{"type":["string","null"],"pattern":"^[a-fA-F0-9]{64}$"}}},
+                {"type":"object","additionalProperties":false,"required":["kind","expected_sha256","target","replacement"],
+                 "properties":{"kind":{"const":"edit"},"expected_sha256":{"type":"string","pattern":"^[a-fA-F0-9]{64}$"},
+                   "target":{"type":"string","minLength":1,"maxLength":65536},"replacement":{"type":"string","maxLength":65536}}},
+                {"type":"object","additionalProperties":false,"required":["kind","expected_sha256","old","new"],
+                 "properties":{"kind":{"const":"patch"},"expected_sha256":{"type":"string","pattern":"^[a-fA-F0-9]{64}$"},
+                   "old":{"type":"string","minLength":1,"maxLength":65536},"new":{"type":"string","maxLength":65536}}}
+              ]}
+            }
+          },
+          "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}
+        }"#,
+        Tool::SshProjectJob => r#"{
+          "name":"ssh_project_job",
+          "description":"Start an operator-configured Standard SSH job profile or retrieve, list or cancel your existing remote jobs. Use the original request_id to reconcile an interrupted start.",
+          "inputSchema":{
+            "type":"object","additionalProperties":false,"required":["project_id","job"],
+            "properties":{
+              "project_id":{"type":"string","pattern":"^[a-z0-9_-]{1,32}$"},
+              "job":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["action","profile","request_id"],
+                 "properties":{"action":{"const":"start"},"profile":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},"request_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}}},
+                {"type":"object","additionalProperties":false,"required":["action","job_id"],
+                 "properties":{"action":{"enum":["status","cancel"]},"job_id":{"type":"string","pattern":"^[a-f0-9]{32}$"}}},
+                {"type":"object","additionalProperties":false,"required":["action","request_id"],
+                 "properties":{"action":{"const":"status"},"request_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}}},
+                {"type":"object","additionalProperties":false,"required":["action","job_id"],
+                 "properties":{"action":{"const":"logs"},"job_id":{"type":"string","pattern":"^[a-f0-9]{32}$"},
+                   "offset":{"type":"integer","minimum":0,"default":0},"max_bytes":{"type":"integer","minimum":1,"maximum":8192,"default":4096}}},
+                {"type":"object","additionalProperties":false,"required":["action"],
+                 "properties":{"action":{"const":"list"},"cursor":{"type":"string","pattern":"^[a-f0-9]{32}$"}}}
+              ]}
+            }
+          },
+          "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}
+        }"#,
         Tool::WorkerInbox => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":false},
-  "description":"Poll, dispatch an operator-approved fixed profile, or acknowledge an exact locally offered worker task. Does not inherit owner authority.",
-  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["poll","dispatch","ack"]},"claim":{"maxLength":32,"minLength":32,"type":"string"},"goal_id":{"type":"string"},"result":{"maxLength":1024,"type":"string"},"sequence":{"minimum":1,"type":"integer"}},"required":["action","goal_id","sequence"],"type":"object"},
+  "description":"Discover your own assigned offers, inspect bounded metadata-only history for an exact goal, acquire the next authorized offer, poll, dispatch an operator-approved fixed profile, or acknowledge an exact task. No inherited owner authority.",
+  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["discover","history","next","poll","dispatch","ack"]},"claim":{"maxLength":32,"minLength":32,"type":"string"},"goal_id":{"type":"string"},"result":{"maxLength":1024,"type":"string"},"sequence":{"minimum":1,"type":"integer"}},"required":["action"],"if":{"properties":{"action":{"enum":["poll","dispatch","ack"]}}},"then":{"required":["goal_id","sequence"]},"else":{"if":{"properties":{"action":{"const":"history"}}},"then":{"required":["goal_id"]}},"type":"object"},
   "name":"worker_inbox"
 }"#
         }
@@ -508,9 +568,9 @@ pub(super) fn document(tool: Tool) -> &'static str {
         }
         Tool::CosAgents => {
             r#"{
-  "annotations":{"destructiveHint":false,"openWorldHint":false,"readOnlyHint":true},
-  "description":"Read status of provider sessions within the current authenticated client authorization. No spawn, delegation or messaging.",
-  "inputSchema":{"additionalProperties":false,"properties":{"action":{"const":"status"}},"required":["action"],"type":"object"},
+  "annotations":{"destructiveHint":false,"idempotentHint":false,"openWorldHint":true,"readOnlyHint":false},
+  "description":"Manage independent CoS worker sessions (spawn, message, status, finish). Workers keep reusable identities across sleep/wake until the 400,000-token context ceiling. No credential delegation or foreign access.",
+  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["spawn","message","status","finish"],"type":"string"},"context":{"maxLength":4000,"type":"string"},"messages":{"items":{"additionalProperties":false,"properties":{"label":{"maxLength":60,"minLength":1,"type":"string"},"text":{"maxLength":4000,"minLength":1,"type":"string"},"to":{"maxLength":40,"minLength":1,"type":"string"}},"required":["to","text"],"type":"object"},"maxItems":16,"minItems":1,"type":"array"},"result":{"maxLength":4000,"minLength":1,"type":"string"},"run_id":{"pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","type":"string"},"target_run_id":{"maxLength":36,"minLength":1,"type":"string"},"text":{"maxLength":4000,"minLength":1,"type":"string"},"to":{"maxLength":40,"minLength":1,"type":"string"},"workers":{"items":{"additionalProperties":false,"properties":{"label":{"maxLength":60,"type":"string"},"model":{"maxLength":80,"pattern":"^[A-Za-z0-9._-]{1,80}$","type":"string"},"reasoning_effort":{"enum":["pro","none","minimal","low","medium","high","xhigh","max","ultra"],"type":"string"},"task":{"maxLength":4000,"minLength":1,"type":"string"}},"required":["task"],"type":"object"},"maxItems":8,"minItems":1,"type":"array"}},"required":["action"],"type":"object"},
   "name":"agents"
 }"#
         }
@@ -541,8 +601,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::CosSaveImage => {
             r#"{
   "annotations":{"destructiveHint":true,"idempotentHint":false,"openWorldHint":false,"readOnlyHint":false},
-  "description":"Export validated static non-interlaced PNG bytes (grayscale, indexed, RGB, RGBA and grayscale-alpha; legal sample depths). JPEG/WebP/animation unsupported. Exactly one of base64 data or source_path, 512 KiB maximum. Optional expected_sha256 binds exact input bytes before publication. Existing parent and explicit matching extension; overwrite defaults false. Signed provider session, no retrieval or network.",
-  "inputSchema":{"additionalProperties":false,"oneOf":[{"required":["data"]},{"required":["source_path"]}],"properties":{"data":{"maxLength":699052,"type":"string"},"expected_sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"},"overwrite":{"default":false,"type":"boolean"},"path":{"maxLength":1024,"type":"string"},"source_path":{"maxLength":1024,"type":"string"}},"required":["path"],"type":"object"},
+  "description":"Save an original generated PNG, JPEG or WebP from this signed provider chat. Keep the chat open with the image rendered and the local companion attached. Count back from newest with nth, default 1. A missing extension is inferred; a supplied extension must match. Generated exports never replace files. Alternatively pass base64 data or source_path for the legacy 512 KiB PNG export. Optional expected_sha256 binds the exact bytes.",
+  "inputSchema":{"additionalProperties":false,"oneOf":[{"required":["data"],"not":{"anyOf":[{"required":["source_path"]},{"required":["nth"]}]}},{"required":["source_path"],"not":{"anyOf":[{"required":["data"]},{"required":["nth"]}]}},{"not":{"anyOf":[{"required":["data"]},{"required":["source_path"]}]}}],"properties":{"data":{"maxLength":699052,"type":"string"},"expected_sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"},"nth":{"description":"Newest generated image is 1, previous is 2","type":"integer","minimum":1,"maximum":100,"default":1},"overwrite":{"default":false,"type":"boolean","description":"Only applies to data and source_path exports"},"path":{"maxLength":1024,"type":"string"},"source_path":{"maxLength":1024,"type":"string"}},"required":["path"],"type":"object"},
   "name":"save_image"
 }"#
         }
@@ -701,8 +761,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::Rewind => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"List or preview owned TimeShift file snapshots. Use inventory without a path (or with . or the exact approved root) to list active checkpoints for the approved workspace. An existing descendant directory filters the results. An existing regular file path retains workspace-wide inventory for compatibility. Counts are for the entire owner store. Other actions require an explicit file path. Explicit grant enables snapshots before native writes and patches.",
-  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["list","status","preview","inventory"]},"checkpoint":{"type":"string"},"path":{"type":"string"}},"required":["action"],"if":{"properties":{"action":{"enum":["list","status","preview"]}}},"then":{"required":["path"]},"type":"object"},
+  "description":"List or preview owned TimeShift file snapshots. Use inventory without a path (or with . or the exact approved root) to list active checkpoints for the approved workspace. An existing descendant directory filters the results. An existing regular file path retains workspace-wide inventory for compatibility. Counts are for the entire owner store. List/status return up to 256 entries; use next_cursor as cursor to continue. Other actions require an explicit file path. Explicit grant enables snapshots before native writes and patches.",
+  "inputSchema":{"additionalProperties":false,"properties":{"action":{"enum":["list","status","preview","inventory"]},"checkpoint":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256},"cursor":{"type":"string"}},"required":["action"],"if":{"properties":{"action":{"enum":["list","status","preview"]}}},"then":{"required":["path"]},"type":"object"},
   "name":"rewind"
 }"#
         }
@@ -749,8 +809,8 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::GoalUpdate => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":false},
-  "description":"Replace supplied progress fields using the current goal revision. Completing or removing the previous active item clears it unless an explicit incomplete active_task is supplied. Verify ownership before linking any durable jobs.",
-  "inputSchema":{"additionalProperties":false,"properties":{"acceptance_criteria":{"items":{"additionalProperties":false,"properties":{"description":{"type":"string"},"evidence":{"type":"string"}},"required":["description"],"type":"object"},"maxItems":32,"minItems":1,"type":"array"},"active_task":{"type":"string"},"blockers":{"items":{"type":"string"},"type":"array"},"decisions":{"items":{"type":"string"},"type":"array"},"evidence":{"items":{"type":"string"},"type":"array"},"findings":{"items":{"type":"string"},"type":"array"},"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"jobs":{"items":{"type":"string"},"type":"array"},"progress":{"type":"string"},"revision":{"minimum":1,"type":"integer"},"roadmap":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"},"state":{"enum":["running","blocked","failed"]}},"required":["goal_id","revision"],"type":"object"},
+  "description":"Replace supplied progress fields using the current goal revision. Completing or removing the previous active item clears it unless an explicit incomplete active_task is supplied. Verify ownership before linking any durable jobs. Optionally save handoff atomically with progress and linked jobs.",
+  "inputSchema":{"additionalProperties":false,"properties":{"acceptance_criteria":{"items":{"additionalProperties":false,"properties":{"description":{"type":"string"},"evidence":{"type":"string"}},"required":["description"],"type":"object"},"maxItems":32,"minItems":1,"type":"array"},"active_task":{"type":"string"},"blockers":{"items":{"type":"string"},"type":"array"},"decisions":{"items":{"type":"string"},"type":"array"},"evidence":{"items":{"type":"string"},"type":"array"},"findings":{"items":{"type":"string"},"type":"array"},"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"},"jobs":{"items":{"type":"string"},"type":"array"},"progress":{"type":"string"},"revision":{"minimum":1,"type":"integer"},"roadmap":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"},"subtasks":{"items":{"additionalProperties":false,"properties":{"completed":{"type":"boolean"},"description":{"type":"string"},"id":{"type":"string"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"}},"required":["id","description"],"type":"object"},"type":"array"},"state":{"enum":["running","blocked","failed"]},"handoff":{"additionalProperties":false,"properties":{"commits":{"default":[],"items":{"type":"string"},"type":["array","null"]},"completed_work":{"type":"string"},"files":{"default":[],"items":{"type":"string"},"type":["array","null"]},"jobs":{"default":[],"items":{"type":"string"},"type":["array","null"]},"next_action":{"type":"string"},"outstanding_work":{"type":"string"},"test_results":{"type":"string"}},"required":["completed_work","outstanding_work","test_results","next_action"],"type":"object"}},"required":["goal_id","revision"],"type":"object"},
   "name":"goal_update"
 }"#
         }
@@ -765,7 +825,7 @@ pub(super) fn document(tool: Tool) -> &'static str {
         Tool::GoalNext => {
             r#"{
   "annotations":{"destructiveHint":false,"readOnlyHint":true},
-  "description":"Read the next actionable roadmap item, blockers and latest handoff.",
+  "description":"Read the next task, current revision, authenticated linked evidence and client continuation status. The connected AI supplies reasoning; continue with existing authorized tools and checkpoint before stopping.",
   "inputSchema":{"additionalProperties":false,"properties":{"goal_id":{"pattern":"^[0-9a-f]{32}$","type":"string"}},"required":["goal_id"],"type":"object"},
   "name":"goal_next"
 }"#

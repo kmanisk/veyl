@@ -85,7 +85,8 @@ impl NativeAuthority {
 
     pub fn guard(&self, owner: &str) -> Result<crate::http::operator::PolicyFile, String> {
         use crate::http::operator::{Mode, PolicyFile, parse_document};
-        let policy = PolicyFile::try_read(&self.config).map_err(|_| "Native authorization policy unavailable")?;
+        let policy = PolicyFile::admit_bounded(&self.config, std::time::Duration::from_millis(250))
+            .map_err(|_| "Native authorization policy unavailable")?;
         if policy.pending_client()?.is_some() {
             return Err("Policy update in progress".into());
         }
@@ -98,6 +99,42 @@ impl NativeAuthority {
                 && matches!(Mode::from_entry(entry, version), Ok(Mode::NativeYolo | Mode::Full))
         }));
         if !enabled { return Err("Native job authorization revoked".into()); }
+        Ok(policy)
+    }
+}
+
+/// Exact policy snapshot for an offline confined turn. Any policy change
+/// conservatively revokes the in-flight turn, including after gateway death.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfinedAuthority {
+    config: PathBuf,
+    owner: String,
+    root: PathBuf,
+    digest: [u8; 32],
+    expires_at: u64,
+}
+
+impl ConfinedAuthority {
+    pub(crate) fn new(config: &Path, policy: &crate::http::operator::PolicyFile,
+        owner: &str, root: &Path, expires_at: u64) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        Ok(Self { config: config.to_owned(), owner: owner.to_owned(),
+            root: root.to_owned(), digest: Sha256::digest(policy.bytes()?).into(),
+            expires_at })
+    }
+
+    pub(super) fn guard(&self, owner: &str, root: &Path)
+        -> Result<crate::http::operator::PolicyFile, String> {
+        use sha2::{Digest, Sha256};
+        use crate::http::operator::PolicyFile;
+        let policy = PolicyFile::admit_bounded(&self.config, std::time::Duration::from_millis(250))
+            .map_err(|_| "Confined authorization unavailable")?;
+        let digest: [u8; 32] = Sha256::digest(policy.bytes()?).into();
+        if owner != self.owner || root != self.root || digest != self.digest
+            || super::now() >= self.expires_at {
+            return Err("Confined authorization changed or expired".into());
+        }
         Ok(policy)
     }
 }

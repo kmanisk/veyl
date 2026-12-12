@@ -185,6 +185,15 @@ pub(super) fn supported(tool: Tool, client: &Client) -> bool {
         )
 }
 
+/// An explicitly granted Standard provider client can supply the same
+/// image-export authority to its matching OAuth workspace.
+pub(super) fn image_export_granted(client: &Client) -> bool {
+    supported(Tool::CosSaveImage, client)
+        && client.automatic_project_checkpoints
+        && [Tool::ReadFile, Tool::WriteFile, Tool::ProjectCheckpoint, Tool::CosUsage, Tool::CosSaveImage]
+            .iter().all(|tool| client.tools.contains(tool) && client.actions.contains(&tool.action()))
+}
+
 fn account(client: &Client, args: Option<&Value>) -> Result<Option<u64>, Value> {
     if !client.tools.contains(&Tool::CosUsage) {
         return Ok(None);
@@ -215,7 +224,7 @@ pub(super) fn observe_signed_read(
     }
     let bytes = account(client, args)?;
     let lease =
-        provider_sessions::begin(state.policy.path(), verified, None, now, bytes, |owner| {
+        provider_sessions::begin(state.policy.path(), verified, None, now, settings.digest, bytes, |owner| {
             let owner = crate::jobs::cos_exec::Owner {
                 client: client.id.clone(),
                 transport: transport.to_owned(),
@@ -267,19 +276,23 @@ pub(super) fn dispatch(
     tool: Tool,
     args: Option<&Value>,
     now: u64,
-    is_oauth: bool,
+    oauth_identity: Option<&mcp_gateway::http_common::oauth_http::Identity>,
     transport: &str,
     command_request: Option<&str>,
     cancellation: Option<&crate::upstream::Cancellation>,
 ) -> Value {
     let deny = || tool_text(true, super::PROVIDER_TURN_UNVERIFIED);
-    if is_oauth || !supported(tool, client) {
+    let is_oauth = oauth_identity.is_some();
+    if is_oauth && tool != Tool::CosSaveImage || !supported(tool, client) {
         return deny();
     }
     let audited = super::audit("policy.checked");
     let permits =
         |tool| super::permit_tool(tool, client, state, settings, audited, now, is_oauth).is_ok();
-    if !permits(tool) || !permits(Tool::ProjectCheckpoint) || !permits(Tool::ReadFile) {
+    // OAuth export uses checkpoint capture internally without advertising the
+    // standalone checkpoint or usage tools to the OAuth connection.
+    let capture = |tool| super::permit_tool(tool, client, state, settings, audited, now, false).is_ok();
+    if !permits(tool) || !capture(Tool::ProjectCheckpoint) || !permits(Tool::ReadFile) {
         return deny();
     }
     let Some(root) = client
@@ -297,8 +310,9 @@ pub(super) fn dispatch(
                 .as_ref()
                 .is_some_and(|o| path.starts_with(&o.state_dir))
     };
+    let workspace_str = root.path().to_string_lossy();
     let control = if tool.is_cos_session() {
-        match Control::session_tool(tool, args, &root, &allowed) {
+        match Control::session_tool(tool, args, &root, &allowed, client.max_workers, &workspace_str) {
             Ok(control) => Some(control),
             Err(error) => return session_error(error),
         }
@@ -356,6 +370,7 @@ pub(super) fn dispatch(
         verified,
         control,
         now,
+        settings.digest,
         bytes,
         |owner| {
             if state
@@ -377,11 +392,16 @@ pub(super) fn dispatch(
         }
     };
     if let Some(reply) = lease.take_reply() {
+        let notification = lease.take_notification();
+        drop(lease);
         if tool.is_cos_session() && !record(super::AuditPhase::Success) {
             return tool_text(
                 true,
                 r#"{"code":"PROVIDER_OUTCOME_UNCERTAIN","message":"Session control published; audit outcome unavailable"}"#,
             );
+        }
+        if let Some(event) = notification {
+            crate::notifications::enqueue(state.policy.path(), event);
         }
         return tool_text(false, &reply.to_string());
     }
@@ -392,13 +412,38 @@ pub(super) fn dispatch(
             return provider_artifact(args, &root, &allowed, cancellation, verified.claims().expires_at);
         }
         if tool == Tool::CosSaveImage {
-            if !permits(Tool::WriteFile) || !permits(Tool::CosUsage) {
+            if !permits(Tool::WriteFile) || !capture(Tool::CosUsage) {
+                return deny();
+            }
+            let owner_id = oauth_identity.map(super::oauth::job_owner);
+            let principal = owner_id.as_deref().unwrap_or(&client.id);
+            let original = match crate::tools::image_export::generated_index(args, &allowed) {
+                Ok(None) => None,
+                Ok(Some(nth)) => {
+                    let owner = crate::goals::Owner { id: principal, workspace: &client.root };
+                    match crate::goals::browser::image_export::request(state.policy.path(), &owner,
+                        (&verified.claims().conversation, &settings.digest), nth,
+                        verified.claims().expires_at, cancellation)
+                    {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => return tool_text(true, error),
+                    }
+                }
+                Err(error) => return tool_text(true, error),
+            };
+            let now = super::unix_seconds();
+            if cancellation.is_some_and(|token| token.check().is_err())
+                || oauth_identity.is_some_and(|identity| now >= identity.expires_at
+                    || !state.oauth.as_ref()
+                        .and_then(|oauth| oauth.admit_family(settings, identity, now))
+                        .is_some_and(|(_, current)| current == *identity && now < current.expires_at))
+            {
                 return deny();
             }
             return state.mutations.save_image(
-                args,
+                (args, original),
                 &root,
-                &client.id,
+                principal,
                 now,
                 (&owner, &request, &allowed),
                 verified.claims().expires_at,
@@ -517,10 +562,12 @@ pub(super) fn dispatch(
             (&owner, &request, &allowed),
         )
     })();
+    let success = result["isError"] == false
+        || (tool == Tool::CosApplyPatch && result.get("isError").is_none());
+    let session = hex(&lease.owner());
     if lease
         .finish(
-            result["isError"] == false
-                || (tool == Tool::CosApplyPatch && result.get("isError").is_none()),
+            success,
             Some(&result),
         )
         .is_err()
@@ -544,6 +591,12 @@ pub(super) fn dispatch(
         if !record(phase) {
             return tool_text(true, "Provider artifact audit outcome unavailable");
         }
+    }
+    if !success {
+        use crate::notifications::{Event, Kind};
+        crate::notifications::enqueue(state.policy.path(), Event {
+            kind: Kind::Failure, session, elapsed: None, detail: None,
+        });
     }
     result
 }

@@ -132,6 +132,11 @@ impl Protocol {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn is_ready(&self) -> bool {
+        self.session.is_ready()
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn dispatch_with_tools(
         &mut self,
         message: Value,

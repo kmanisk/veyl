@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
+pub(super) mod event_stream;
+
 use super::operator::{PolicyFile, verify_approvals};
 use super::{Reply, State, json_response, simple, unix_seconds};
 use crate::tools::registry::Tool;
@@ -34,6 +36,8 @@ pub(super) struct Admin {
     pub(super) addr: SocketAddr,
     config: PathBuf,
     sessions: Mutex<HashMap<String, AdminSession>>,
+    event_slots: Arc<tokio::sync::Semaphore>,
+    event_auth_changes: tokio::sync::watch::Sender<u64>,
     cpu_sample: Mutex<Option<(Instant, u64)>>,
     pub(super) trace: Arc<std::sync::Mutex<super::trace::Trace>>,
     pub(super) activity: Arc<super::activity::Activity>,
@@ -58,6 +62,8 @@ impl Admin {
             addr,
             config,
             sessions: Mutex::new(HashMap::new()),
+            event_slots: event_stream::slots(),
+            event_auth_changes: tokio::sync::watch::channel(0).0,
             cpu_sample: Mutex::new(None),
             trace: Arc::default(),
             activity: Arc::default(),
@@ -362,6 +368,7 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         // This endpoint can only end the caller's own session. Exact Origin is required.
         if let Some(key) = key {
             admin.sessions.lock().await.remove(key);
+            admin.event_auth_changes.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
         if let Ok(mut trace) = admin.trace.lock() {
             trace.set(&csrf, false);
@@ -370,6 +377,55 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
     }
     if method == Method::POST && !csrf_matches {
         return forbidden();
+    }
+    if !remote && csrf_matches && method == Method::POST {
+        crate::notifications::note_local_activity();
+    }
+    if path == "/api/dashboard/notifications" {
+        let headers = request.headers();
+        if remote || !csrf_matches || request.uri().query().is_some()
+            || headers.get_all(header::COOKIE).iter().count() != 1
+            || ["forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"]
+                .iter().any(|h| headers.contains_key(*h))
+        {
+            return forbidden();
+        }
+        let key = key.map(str::to_owned);
+        let data = if method == Method::GET {
+            None
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(headers, "origin") == Some(format!("http://{local}").as_str())
+            && mcp_gateway::http_common::one(headers, "content-type") == Some("application/json")
+        {
+            let Ok(data) = body(request).await else { return bad(); };
+            if data["confirm"] != true {
+                return forbidden();
+            }
+            Some(data)
+        } else {
+            return forbidden();
+        };
+        let sessions = admin.sessions.lock().await;
+        if !key.as_deref().and_then(|key| sessions.get(key))
+            .is_some_and(|s| !s.remote && s.active_at(Instant::now()) && s.csrf == csrf)
+        {
+            return forbidden();
+        }
+        let state = state.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            let (_policy, settings) = state.policy.read().map_err(|_| "NOTIFICATIONS_POLICY_UNAVAILABLE")?;
+            match data {
+                Some(data) => crate::notifications::action(
+                    state.policy.path(), &settings, data, state.jobs.as_ref()),
+                None => crate::notifications::get(state.policy.path()),
+            }
+        }).await;
+        drop(sessions);
+        return match response {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error":error}), None),
+            Err(_) => unavailable(),
+        };
     }
     // All extension mutations, including compatibility routes, are local operator actions.
     if method == Method::POST && (matches!(path.as_str(), "/api/dashboard/servers" | "/api/dashboard/skills" | "/api/dashboard/clients/grants") || path.starts_with("/api/dashboard/marketplace/"))
@@ -948,6 +1004,173 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         .await;
         return result;
     }
+    if path == "/api/dashboard/goal-worker" {
+        if remote { return forbidden(); }
+        let value = if method == Method::GET {
+            let Some(id) = parameter(&query, "goal_id") else { return bad(); };
+            json!({"action":"status","goal_id":id})
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
+        {
+            let Ok(value) = body(request).await else { return bad(); };
+            value
+        } else { return forbidden(); };
+        let config = state.policy.path().to_owned();
+        return match tokio::task::spawn_blocking(move || crate::goals::workers::dashboard(&config, value)).await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error":error}), None),
+            Err(_) => unavailable(),
+        };
+    }
+    if path == "/api/dashboard/ssh-projects" {
+        if remote || method != Method::GET {
+            return forbidden();
+        }
+        let state = state.clone();
+        return match tokio::task::spawn_blocking(move || {
+            let (_policy, settings) = state.policy.read().map_err(|_| "Policy unavailable")?;
+            Ok::<_, String>(settings.ssh_projects.dashboard())
+        }).await {
+            Ok(Ok(value)) => ok(value),
+            _ => unavailable(),
+        };
+    }
+    if path == "/api/dashboard/goal-schedule" {
+        if remote {
+            return forbidden();
+        }
+        let value = if method == Method::GET {
+            let Some(id) = parameter(&query, "goal_id") else { return bad(); };
+            json!({"action":"inspect","goal_id":id})
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
+        {
+            let Ok(value) = body(request).await else { return bad(); };
+            value
+        } else {
+            return forbidden();
+        };
+        let config = state.policy.path().to_owned();
+        return match tokio::task::spawn_blocking(move || crate::goals::schedule_dashboard(&config, value)).await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error":error}), None),
+            Err(_) => unavailable(),
+        };
+    }
+    if matches!(path.as_str(), "/api/dashboard/goal-session/events" | "/api/dashboard/goal-session/events/stream") {
+        let headers = request.headers();
+        let origin = mcp_gateway::http_common::one(headers, "origin");
+        if remote || !csrf_matches || headers.get_all(header::COOKIE).iter().count() != 1
+            || (headers.contains_key(header::ORIGIN) && origin != Some(format!("http://{local}").as_str()))
+            || headers.keys().any(|h| h.as_str().starts_with("x-forwarded-")
+                || matches!(h.as_str(), "forwarded" | "cf-connecting-ip" | "x-real-ip"))
+        {
+            return forbidden();
+        }
+        let Some(key) = key else { return forbidden(); };
+        let Some(query) = crate::goals::chronological::Query::parse(&query, None) else { return bad(); };
+        return event_stream::chronology(state, &request, query,
+            event_stream::Scope::Local(key.to_owned()), path.ends_with("/stream")).await;
+    }
+    if path == "/api/dashboard/goal-session/transcript" {
+        if remote || request.headers().get_all(header::COOKIE).iter().count() != 1
+            || ["forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-for"]
+                .iter().any(|name| request.headers().contains_key(*name))
+        {
+            return forbidden();
+        }
+        let Some(id) = query.strip_prefix("goal_id=").filter(|id| id.len() == 32
+            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) else {
+            return bad();
+        };
+        let clear = if method == Method::GET {
+            None
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
+        {
+            let Ok(value) = body(request).await else { return bad(); };
+            let Ok(clear) = serde_json::from_value(value) else { return bad(); };
+            Some(clear)
+        } else {
+            return forbidden();
+        };
+        let config = state.policy.path().to_owned();
+        let id = id.to_owned();
+        return match tokio::task::spawn_blocking(move ||
+            crate::goals::browser::transcript::dashboard(&config, &id, clear)
+        ).await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error":error}), None),
+            Err(_) => unavailable(),
+        };
+    }
+    if matches!(path.as_str(), "/api/dashboard/goal-session" | "/api/dashboard/goal-session/timeline") {
+        if remote || method != Method::GET
+            || request.headers().get_all(header::COOKIE).iter().count()!=1
+            || ["forwarded","x-forwarded-host","x-forwarded-proto","x-forwarded-for"]
+                .iter().any(|h|request.headers().contains_key(*h)) {
+            return forbidden();
+        }
+        let Some(id)=query.strip_prefix("goal_id=").filter(|id|id.len()==32
+            && id.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))) else {return bad();};
+        let id=id.to_owned();
+        let config=state.policy.path().to_owned();
+        let read = if path.ends_with("/timeline") {
+            crate::goals::sessions::timeline
+        } else {
+            crate::goals::sessions::inspect
+        };
+        return match tokio::task::spawn_blocking(move || read(&config,&id)).await {
+            Ok(Ok(value))=>ok(value),
+            Ok(Err(error))=>json_response(Status::CONFLICT,json!({"error":error}),None),
+            Err(_)=>unavailable(),
+        };
+    }
+    if path == "/api/dashboard/goal-browser/events/stream" {
+        if remote || method != Method::GET
+            || request.headers().get_all(header::COOKIE).iter().count() != 1
+            || ["forwarded","x-forwarded-host","x-forwarded-proto","x-forwarded-for"]
+                .iter().any(|h|request.headers().contains_key(*h)) {
+            return forbidden();
+        }
+        let Some(key)=key else {return forbidden();};
+        let Some(mut value)=event_page_query(&format!("view=events&{query}")) else {return bad();};
+        if request.headers().get_all("last-event-id").iter().count()>1 {return bad();}
+        if let Some(last)=request.headers().get("last-event-id") {
+            let Ok(last)=last.to_str() else {return bad();};
+            if last.is_empty() || last.len()>20 || !last.bytes().all(|b|b.is_ascii_digit())
+                || (last.len()>1 && last.starts_with('0')) {return bad();}
+            value["after"]=json!(last);
+        }
+        return event_stream::prepare(state,key,value).await;
+    }
+    if path == "/api/dashboard/goal-browser" {
+        if remote { return forbidden(); }
+        let value = if method == Method::GET {
+            if parameter(&query,"view")==Some("events") {
+                let Some(value)=event_page_query(&query) else {return bad();};
+                value
+            } else if let Some(id)=parameter(&query,"goal_id"){json!({"action":"status","goal_id":id})}
+            else if parameter(&query,"view")==Some("organization"){json!({"action":"organization_overview"})}
+            else if let Some(scope)=parameter(&query,"related_folders"){json!({"action":"related_folders","project_scope":scope})}
+            else{json!({"action":"capacity"})}
+        } else if method == Method::POST
+            && mcp_gateway::http_common::one(request.headers(), "origin")
+                == Some(format!("http://{local}").as_str())
+        {
+            let Ok(value) = body(request).await else { return bad(); };
+            value
+        } else { return forbidden(); };
+        let config = state.policy.path().to_owned();
+        return match tokio::task::spawn_blocking(move || crate::goals::browser::dashboard(&config, value)).await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(error)) => json_response(Status::CONFLICT, json!({"error":error}), None),
+            Err(_) => unavailable(),
+        };
+    }
     if path == "/api/dashboard/goal-autonomy" {
         if remote {
             return forbidden();
@@ -1007,7 +1230,7 @@ async fn route(request: Request<Incoming>, state: &Arc<State>) -> Reply {
         }
         let state = state.clone();
         return match tokio::task::spawn_blocking(move || {
-            let (_policy, settings) = state.policy.read()?;
+            let (_policy, settings) = state.policy.read().map_err(|_| "Policy unavailable")?;
             let goal =
                 crate::goals::operator_call(state.policy.path(), &settings, None, tool, args)?;
             if let Some(jobs) = state.jobs.as_ref() {
@@ -1358,7 +1581,30 @@ async fn body(request: Request<Incoming>) -> Result<Value, ()> {
     let bytes = super::bounded_body(request.into_body(), 8192)
         .await
         .map_err(|_| ())?;
-    serde_json::from_slice(&bytes).map_err(|_| ())
+    crate::http::operator::parse_unique_json(&bytes).map_err(|_| ())
+}
+
+// Replay queries are strict: malformed/duplicate cursors must never
+// silently turn into a replay from zero.
+fn event_page_query(query: &str) -> Option<Value> {
+    let (mut goal, mut after, mut limit, mut view) = (None, None, None, false);
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=')?;
+        match key {
+            "view" if value == "events" && !view => view = true,
+            "goal_id" if goal.is_none() && value.len() == 32
+                && value.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) => goal = Some(value),
+            "after" if after.is_none() && !value.is_empty() && value.len() <= 20
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && (value.len()==1 || !value.starts_with('0'))
+                && value.parse::<u64>().is_ok() => after = Some(value),
+            "limit" if limit.is_none() && !value.is_empty() && value.len() <= 2
+                && value.bytes().all(|b| b.is_ascii_digit()) => limit = Some(value.parse::<usize>().ok()?),
+            _ => return None,
+        }
+    }
+    if !view {return None;}
+    Some(json!({"action":"events","goal_id":goal?,"after":after.unwrap_or("0"),"limit":limit.unwrap_or(32)}))
 }
 
 fn parameter<'a>(query: &'a str, key: &str) -> Option<&'a str> {

@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_ORIGINAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_DECODED: u64 = 32 * 1024 * 1024;
 const INVALID: &str = "Invalid, unsupported or oversized export image";
@@ -26,6 +27,7 @@ struct Input<'a> {
     data: Option<&'a str>,
     source_path: Option<&'a str>,
     expected_sha256: Option<&'a str>,
+    nth: Option<u8>,
     #[serde(default)]
     overwrite: bool,
 }
@@ -36,8 +38,8 @@ struct Metadata {
     width: u32,
     height: u32,
 }
-pub(super) struct Export<'a> {
-    pub(super) path: &'a str,
+pub(super) struct Export {
+    pub(super) path: String,
     bytes: Vec<u8>,
     overwrite: bool,
     metadata: Metadata,
@@ -54,26 +56,64 @@ fn path_valid(path: &str) -> bool {
         })
 }
 fn extension(path: &str) -> Option<&'static str> {
-    std::path::Path::new(path)
-        .extension()?
-        .to_str()?
-        .eq_ignore_ascii_case("png")
-        .then_some("png")
+    let ext = std::path::Path::new(path).extension()?.to_str()?;
+    [
+        ("png", "png"),
+        ("jpg", "jpeg"),
+        ("jpeg", "jpeg"),
+        ("webp", "webp"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, format)| ext.eq_ignore_ascii_case(suffix).then_some(format))
 }
-impl<'a> Export<'a> {
+
+fn input(raw: Option<&Value>) -> Result<Input<'_>, MutationError> {
+    let raw = raw.ok_or(Rejected(INVALID))?;
+    if raw
+        .as_object()
+        .is_none_or(|m| m.values().any(Value::is_null))
+    {
+        return Err(Rejected(INVALID));
+    }
+    Input::deserialize(raw).map_err(|_| Rejected(INVALID))
+}
+
+pub(crate) fn generated_index(
+    raw: Option<&Value>,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<Option<u8>, &'static str> {
+    let args = input(raw).map_err(|_| INVALID)?;
+    if args.data.is_some() || args.source_path.is_some() {
+        return if args.nth.is_none() {
+            Ok(None)
+        } else {
+            Err(INVALID)
+        };
+    }
+    let nth = args.nth.unwrap_or(1);
+    if !path_valid(args.path)
+        || !allowed(args.path)
+        || std::path::Path::new(args.path).extension().is_some() && extension(args.path).is_none()
+        || args.overwrite
+        || !(1..=100).contains(&nth)
+    {
+        return Err("Generated image export requires a new path and nth from 1 to 100");
+    }
+    Ok(Some(nth))
+}
+
+impl Export {
     pub(super) fn prepare(
-        args: Option<&'a Value>,
+        args: Option<&Value>,
         root: &MutationRoot,
         allowed: &dyn Fn(&str) -> bool,
+        original: Option<Vec<u8>>,
     ) -> Result<Self, MutationError> {
-        let raw = args.ok_or(Rejected(INVALID))?;
-        if raw
-            .as_object()
-            .is_none_or(|m| m.values().any(Value::is_null))
-        {
+        let a = input(args)?;
+        let generated = generated_index(args, allowed).map_err(Rejected)?.is_some();
+        if generated != original.is_some() {
             return Err(Rejected(INVALID));
         }
-        let a = Input::deserialize(raw).map_err(|_| Rejected(INVALID))?;
         if a.expected_sha256.is_some_and(|s| {
             s.len() != 64
                 || !s
@@ -82,18 +122,22 @@ impl<'a> Export<'a> {
         }) {
             return Err(Rejected("Invalid expected image SHA-256"));
         }
-        let format = extension(a.path).ok_or(Rejected(INVALID))?;
+        let format = extension(a.path);
+        if !generated && format != Some("png") {
+            return Err(Rejected(INVALID));
+        }
         if !path_valid(a.path) || !allowed(a.path) {
             return Err(Rejected("Export path denied"));
         }
-        let bytes = match (a.data, a.source_path) {
-            (Some(data), None) => {
+        let bytes = match (a.data, a.source_path, original) {
+            (None, None, Some(bytes)) => bytes,
+            (Some(data), None, None) => {
                 if data.is_empty() || data.len() > MAX_BYTES.div_ceil(3) * 4 {
                     return Err(Rejected(INVALID));
                 }
                 STANDARD.decode(data).map_err(|_| Rejected(INVALID))?
             }
-            (None, Some(source)) => {
+            (None, Some(source), None) => {
                 if !path_valid(source) || !allowed(source) || source == a.path {
                     return Err(Rejected("Export source denied"));
                 }
@@ -115,7 +159,12 @@ impl<'a> Export<'a> {
             }
             _ => return Err(Rejected(INVALID)),
         };
-        if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        let max = if generated {
+            MAX_ORIGINAL_BYTES
+        } else {
+            MAX_BYTES
+        };
+        if bytes.is_empty() || bytes.len() > max {
             return Err(Rejected(INVALID));
         }
         let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -138,11 +187,27 @@ impl<'a> Export<'a> {
             return Err(Rejected(INVALID));
         }
         let metadata: Metadata = serde_json::from_slice(&out).map_err(|_| Rejected(INVALID))?;
-        if metadata.format != format || !dimensions(metadata.width, metadata.height) {
+        if format.is_some_and(|format| metadata.format != format)
+            || !dimensions(metadata.width, metadata.height)
+        {
             return Err(Rejected(INVALID));
         }
+        let path = if format.is_some() {
+            a.path.to_owned()
+        } else {
+            let ext = match metadata.format.as_str() {
+                "png" => "png",
+                "jpeg" => "jpg",
+                "webp" => "webp",
+                _ => return Err(Rejected(INVALID)),
+            };
+            format!("{}.{ext}", a.path)
+        };
+        if !path_valid(&path) || !allowed(&path) {
+            return Err(Rejected("Export path denied"));
+        }
         Ok(Self {
-            path: a.path,
+            path,
             bytes,
             overwrite: a.overwrite,
             metadata,
@@ -154,7 +219,7 @@ impl<'a> Export<'a> {
         root: &MutationRoot,
         stage: &mut super::write::RecordStage<'_>,
     ) -> Result<Value, MutationError> {
-        super::write::publish_image(root, self.path, &self.bytes, self.overwrite, stage)?;
+        super::write::publish_image(root, &self.path, &self.bytes, self.overwrite, stage)?;
         Ok(
             json!({"path":self.path,"format":self.metadata.format,"width":self.metadata.width,"height":self.metadata.height,
             "bytes":self.bytes.len(),"sha256":self.digest}),
@@ -218,7 +283,7 @@ fn inflate_complete(compressed: &[u8], expected: usize) -> Result<Option<Vec<u8>
     let mut limits = Limits::default();
     limits.max_image_width = Some(1);
     limits.max_image_height = Some(1);
-    limits.max_alloc = Some((expected + 2 * MAX_BYTES + 65536) as u64);
+    limits.max_alloc = Some((expected + 2 * MAX_ORIGINAL_BYTES + 65536) as u64);
     let mut decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(&capsule), limits)
         .map_err(|_| INVALID)?;
     // png's ICC parser intentionally suppresses malformed profile errors;
@@ -416,24 +481,41 @@ fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
 }
 
 fn validate(data: &[u8]) -> Result<Metadata, &'static str> {
-    if data.is_empty() || data.len() > MAX_BYTES {
+    if data.is_empty() || data.len() > MAX_ORIGINAL_BYTES {
         return Err(INVALID);
     }
-    let expected = png(data)?;
+    let format = image::guess_format(data).map_err(|_| INVALID)?;
+    let (label, expected) = match format {
+        ImageFormat::Png => ("png", Some(png(data)?)),
+        ImageFormat::Jpeg if data.ends_with(&[0xff, 0xd9]) => ("jpeg", None),
+        ImageFormat::WebP
+            if data.get(4..8).is_some_and(|size| {
+                let mut length = [0; 4];
+                length.copy_from_slice(size);
+                u32::from_le_bytes(length) as usize + 8 == data.len()
+            }) =>
+        {
+            ("webp", None)
+        }
+        _ => return Err(INVALID),
+    };
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(48 * 1024 * 1024);
-    let mut reader = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
     reader.limits(limits);
     let decoder = reader.into_decoder().map_err(|_| INVALID)?;
     let (width, height) = decoder.dimensions();
-    if (width, height) != expected || decoder.total_bytes() > MAX_DECODED {
+    if expected.is_some_and(|expected| (width, height) != expected)
+        || !dimensions(width, height)
+        || decoder.total_bytes() > MAX_DECODED
+    {
         return Err(INVALID);
     }
     DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
     Ok(Metadata {
-        format: "png".into(),
+        format: label.into(),
         width,
         height,
     })
@@ -446,7 +528,7 @@ pub(crate) fn worker() -> Result<(), &'static str> {
     super::image_view::limit(Resource::Core, 0)?;
     let mut bytes = Vec::new();
     io::stdin()
-        .take(MAX_BYTES as u64 + 1)
+        .take(MAX_ORIGINAL_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| INVALID)?;
     let metadata = validate(&bytes)?;
@@ -480,10 +562,10 @@ mod tests {
             DynamicImage::new_rgb8(8, 6)
                 .write_to(&mut data, format)
                 .unwrap();
-            assert!(
-                validate(data.get_ref()).is_err(),
-                "unsupported valid codec {format:?}"
-            );
+            let metadata = validate(data.get_ref()).unwrap();
+            assert_eq!((metadata.width, metadata.height), (8, 6));
+            data.get_mut().push(0);
+            assert!(validate(data.get_ref()).is_err());
         }
         assert!(validate(&vec![0; MAX_BYTES + 1]).is_err());
         assert!(!dimensions(4096, 4096));
@@ -501,9 +583,10 @@ mod tests {
         }
         assert!(path_valid("images/a.PNG"));
         assert_eq!(extension("images/a.PNG"), Some("png"));
-        for path in ["x.gif", "x.jpg", "x.webp"] {
-            assert_eq!(extension(path), None);
-        }
+        assert_eq!(extension("x.gif"), None);
+        assert_eq!(extension("x.jpg"), Some("jpeg"));
+        assert_eq!(extension("x.JPEG"), Some("jpeg"));
+        assert_eq!(extension("x.webp"), Some("webp"));
     }
     #[test]
     fn complete_zlib_required_even_with_valid_chunk_crc() {

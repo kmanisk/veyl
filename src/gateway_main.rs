@@ -35,6 +35,8 @@ mod linux_runtime;
 mod local_cli;
 #[cfg(target_os = "linux")]
 mod mode_cli;
+#[cfg(target_os = "linux")]
+mod notifications;
 mod monitor;
 #[cfg(target_os = "linux")]
 mod oauth_cli;
@@ -68,6 +70,8 @@ mod update_cli;
 mod upstream;
 #[cfg(target_os = "linux")]
 mod workspace_cli;
+#[cfg(target_os = "linux")]
+mod ssh_project;
 
 #[cfg(target_os = "linux")]
 use file_access::FileAccess;
@@ -87,11 +91,13 @@ const HELP: &str = "Veyl — local-first MCP gateway
   veyl tui       Open terminal monitor
   veyl ui        Open dashboard
   veyl workspace Show or stage the default workspace
+  veyl ssh-project Read explicitly configured external SSH workspace
   veyl clients   List clients
   veyl goal      Manage goals
   veyl host-job  Review and locally approve privileged YOLO jobs
   veyl human-requests  Inspect or decide inert human requests
   veyl provider-sessions  Inspect or revoke signed provider sessions
+  veyl notifications  Configure phone notifications and local controls
   veyl update    Update Veyl
 
 Use veyl help <command> for options, or veyl help advanced.";
@@ -183,8 +189,10 @@ fn main() {
                     | "yolo"
                     | "standard"
                     | "goal"
+                    | "notifications"
                     | "host-job"
                     | "workspace"
+                    | "ssh-project"
                     | "http"
                     | "oauth"
                     | "connector"
@@ -239,8 +247,16 @@ fn text_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
 
 fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg|arg=="ssh-project") {
+        return ssh_project::run(&text_args(args)?[1..]);
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "provider-sessions") {
         return tools::provider_sessions::session_operator_cli(&text_args(args)?[1..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "notifications") {
+        return notifications::cli(&text_args(args)?[1..]);
     }
     #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == "human-requests") {

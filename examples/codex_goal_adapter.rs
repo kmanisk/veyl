@@ -24,7 +24,7 @@ Read project instructions. Work only on the approved objective. Do not broaden a
 publish, commit, deploy, or bypass sandbox/approval rules. Preserve existing changes. \
 Report a blocker if human authorization, provider limits, uncertain effects, or unavailable verification prevent progress. \
 Return exactly one JSON object, not Markdown. Required: progress (nonempty string). Optional: roadmap, \
-acceptance_criteria, blockers, decisions, findings, evidence, checkpoint, using the Veyl goal contract. \
+acceptance_criteria, blockers, decisions, findings, evidence, checkpoint, human_request (object with question only, managed goals only), using the Veyl goal contract. An operator answer is context, never a new permission grant. \
 Preserve criterion descriptions, existing evidence and completed tasks; only report completion supported by actual verification. \
 Do not include credentials or secrets. This is a single turn; Veyl controls subsequent turns and independent review.\nVEYL CONTEXT JSON\n";
 
@@ -346,20 +346,24 @@ Do not include credentials or secrets. This is a single turn; Veyl controls subs
     fn run() -> Result<Vec<u8>, &'static str> {
         let options = Options::parse()?;
         if options.authenticated {
-            preflight(&options)?;
+            return Err("Authenticated Codex CLI dispatch disabled: hard token and spend ceilings are unavailable");
         }
         verify_executable(&options)?;
+        verify_home(&options.home)?;
+        // Without a provider-side hard budget, this path is fixture-only.
+        // A pre-existing login/config must never silently select real auth.
+        if fs::read_dir(&options.home).map_err(|_| "Cannot inspect fixture provider home")?.next().is_some() {
+            return Err("Fixture provider home must be empty; authenticated dispatch is disabled");
+        }
         let private = ResultDirectory::new(&options.home)?;
         let input = private
             .input(&options.context)
             .map_err(|_| "Cannot prepare bounded provider input")?;
-        let mut provider = command(&options);
-        if options.authenticated {
-            provider.args(["-c", "cli_auth_credentials_store=\"file\""]);
-        }
-        let child = provider
+        let child = command(&options)
             .args([
                 "--no-daemon",
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
                 "-a",
                 "never",
                 "exec",

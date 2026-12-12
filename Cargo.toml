@@ -9,7 +9,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["mcp", "linux", "gateway", "agents"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "assets/veyl.svg", "LICENSE*", "docs/*.md", "docs/development/TWO_MODE_ACCEPTANCE.md", "tests/**", "examples/**"]
+include = ["src/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "assets/veyl.svg", "LICENSE*", "docs/*.md", "docs/development/TWO_MODE_ACCEPTANCE.md", "tests/**", "examples/**", "browser-extension/**"]
 autobins = false
 
 [lib]
@@ -45,3 +45,7 @@ unicode-width = { version = "=0.2.2", default-features = false }
 jiff = { version = "=0.2.38", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

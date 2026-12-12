@@ -35,6 +35,41 @@ limit and up to twelve recent checkpoints per goal. Each goal is limited
 to 48 KB. The caller can reread the current revision after interrupted
 delivery. Malformed records fail closed.
 
+## ChatGPT-first continuation (client-driven)
+
+Use the existing authorized ChatGPT MCP connection, not a separately billed
+model backend. Veyl does not call a model or require an inference API key for
+this workflow. A model turn is supplied by the connected client. The gateway
+cannot observe ChatGPT's thinking state or independently start a new turn.
+
+- Start with `goal_list` to locate an existing goal; use a stable request ID
+  for `goal_create` when creating a new one.
+- `goal_next` returns the current revision, next item, latest checkpoint,
+  blockers, acceptance criteria and authenticated captured job evidence.
+  The advisory `client_continuation` object distinguishes ordinary client
+  progress from terminal, paused, blocked, review and unreconciled work.
+  It does not grant authority or imply a live model session.
+- Read project instructions and load relevant authorized skills. Discover
+  existing tools and upstream MCP servers rather than expanding permission.
+  Run bounded durable jobs with stable request IDs. Link them and inspect
+  signed receipts before starting replacement jobs.
+- Use `goal_update` with optional `handoff` to save progress, job links and
+  the next action in one revision. The existing `goal_checkpoint` permission
+  is also required for this combined operation. Stale or unauthorized writes
+  fail without changing the goal.
+- Continue within the client's supported task execution window; checkpoint
+  before ending the turn. Completion is never inferred from model silence.
+  Respect pause, cancellation, blockers, independent review and provider limits.
+
+The dashboard labels ordinary goals as client-driven and provides a
+selectable resume prompt containing only the goal ID. Copy it into an
+authorized ChatGPT or Work session to resume. The model must retrieve the
+latest revision and respect the existing permissions. A different OAuth
+grant family does not inherit access. Scheduled or long-running client
+execution requires the client's own supported continuation mechanism.
+No automatic browser control, private API, cookie handling, usage-limit
+bypass, model credential or additional resident service is introduced.
+
 ## Operator access
 
 ```sh
@@ -182,8 +217,29 @@ not inherited from a native preset. The local operator can offer work:
 veyl goal worker offer ID REVISION WORKER 'Review the specified task' --confirm-offer
 ```
 
-The worker calls `worker_inbox` with action poll, goal_id and sequence; it
-receives a persisted claim. A subsequent ack with the same goal_id, sequence,
+The paired local dashboard also offers a worker-selection panel with exact
+goal revision, explicit operator confirmation, bounded task context, and an
+optional configured fixed job profile. Remote dashboards cannot use it.
+
+OAuth-owned goals can offer work while their original grant family is active.
+The worker keeps a separate, explicitly authorized Standard credential
+scoped to the goal workspace. Revoking the owner family stops access to its
+worker offers. OAuth refresh within the same authorized family preserves
+ownership.
+
+The local dashboard shows recent offer sequences, workers and phases.
+Cancel an offered or claimed assignment before dispatch with the dashboard
+or `veyl goal worker cancel ID REVISION SEQUENCE --confirm-cancel`.
+Cancellation invalidates the claim and frees its slot for a new follow-up.
+Inspect any job already dispatched and use its normal job controls.
+
+An already authenticated worker calls `worker_inbox` with action discover to
+list only its eligible active offers (up to 32 metadata entries, no task
+context, claim tokens or credential bindings), or action next to acquire the
+next authorized offer atomically. Existing dispatching/claimed offers take
+precedence over new offers; repeat calls reconcile the same claim rather than
+launch a new process. Exact poll by goal_id and sequence remains supported.
+The worker receives a persisted claim. A subsequent ack with the same goal_id, sequence,
 claim and bounded result records reported context. Exact retransmission is
 idempotent; stale claims, credential rotation, pause and cancellation reject
 further delivery. Up to three distinct active workers and twelve retained
@@ -321,6 +377,25 @@ it. Veyl launches neither provider until an operator selects and confirms its
 adapter. Use a small, private adapter that keeps credentials out of logs and
 budgets provider spend separately from Veyl's time and turn limits.
 
+## Wait for one scheduled occurrence
+
+Use `veyl goal schedule wait-next` to wait for the earliest pending
+occurrence in the current policy. The foreground command exits idle if
+nothing is pending. At most one waiter owns a policy at a time. It uses the
+earliest approved UTC deadline and wakes
+when the schedule registry or autonomy settings change. It releases policy
+and goal locks while waiting, then invokes the same audited claim and
+runner path as `tick-next`. This permits at most one eligible dispatch per
+invocation. Expired occurrences are recorded according to the existing
+missed-run policy.
+
+An operator can disable autonomy while the command is waiting. The pending
+occurrence stays available for a later explicitly invoked wait within its
+approved time window. Killing the waiter before it claims an occurrence
+leaves the occurrence pending. Once a claim is durable, inspect its goal
+and receipts if delivery is uncertain. For local inspection and confirmed
+cancellation of a pending occurrence, see [Dashboard](DASHBOARD.md).
+
 ## Managed controller liveness (autonomy development checkpoint)
 
 Goal lifecycle state is durable intent. The `state` field stays compatible
@@ -350,13 +425,14 @@ excludes transient controller observations. Manual MCP users can continue
 normal goal calls, and an external agent's reasoning state is not observable
 through MCP. The opt-in native supervisor described below can own a managed goal.
 
-Ordinary OAuth jobs have bounded per-owner retention. Linking a job to a
-manual goal does not currently pin its signed receipt, so a retained goal
-can reference a job removed by retention. Existing continuation and scoped
-operation pins protect their own pending receipts but are not general
-goal-evidence retention. Autonomous evidence-gated completion must preserve
-or atomically capture verified receipt evidence before eviction, with a
-bounded storage policy. Missing receipts are not successful evidence.
+Ordinary OAuth jobs have bounded per-owner retention. In this isolated
+candidate, terminal linked receipts are captured as authenticated metadata
+bound to the goal, owner and job. Active links receive bounded signed pins.
+The capture is published before its pin is released; explicit unlink/cancel
+and safe startup reconciliation can also release pins. The candidate limits
+pending links to 32 per job and 64 globally. Captured metadata is not a copy
+of the logs or independent acceptance. Already-evicted historical receipts
+cannot be reconstructed.
 
 ## Gateway-managed native autonomy (isolated development candidate)
 
@@ -399,6 +475,30 @@ runner. Pause, cancel and global disable stop further dispatch. Disabling
 autonomy persists the kill switch; enabling creates a new epoch, not a replay
 of prior approvals.
 
+The same persisted switch governs the browser companion. Disable blocks new
+reservations, launch, resume and authorization checks. Enabling changes the
+epoch, so a claim from before the transition cannot authorize a later send.
+A send already authorized by the native host can still deliver its matching
+acknowledgement. Inspect held receipts before rearming. Settings that cannot
+be read or validated block new browser dispatch.
+
+Completion requires authenticated terminal evidence for every current job
+link. Completed, failed and canceled jobs can provide that evidence. A running,
+uncertain or missing receipt keeps the goal open. After an ordinary receipt
+expires, its authenticated compact evidence remains usable if Veyl captured
+it before expiry. Pause and cancel remain available during evidence recovery.
+
+A foreground runner that finishes the reported work while a linked receipt
+is pending records the turn and pauses. Inspect or wait for the job, then
+resume and complete the goal using its current revision. A signed independent
+review also requires the goal owner's linked receipts. Once they settle,
+repeat review acceptance at the same unchanged revision. The original
+independent review job and its signed result remain bound to that revision.
+An authorized automatic review can wait for the pending linked receipt using
+the existing managed deadline and receipt notification. Restart recovery
+reuses the same signed review. Missing or uncertain linked evidence stops
+automatic acceptance and requires reconciliation.
+
 `--resume-on-restart` opts into same-boot recovery of the existing generation
 and remaining budget. It does not permit automatic recovery across a host
 reboot. Explicit `goal autonomy recover` takes the same goal ID, revision,
@@ -416,13 +516,315 @@ dispatch and accept protocol remains required. A reported blocker stops the
 controller. Neither text evidence nor provider success alone authorizes
 completion.
 
+### Operator input and isolated preview
+
+Managed turns can return a structured human question. The goal durably
+blocks until the local operator answers the matching request. Answer and
+resume uses the existing generation and unexpired budget, including after
+same-boot restart. A revoked or expired run requires a separately confirmed
+new budget. Answers provide context only, never new permissions. Stale,
+replayed and wrong-request answers are rejected. Pause/cancel remain
+available even if evidence verification fails.
+
+From a normal user terminal:
+
+```bash
+P="$HOME/.local/share/veyl-development/candidates/autonomous-goals-20261209"
+python3 -B "$P/source/tests/autonomy_preview.py" --binary "$P/evidence/answer-hardened/veyl"
+```
+
+Use the printed loopback dashboard URL and pairing code. The three disposable
+goals demonstrate unattended turns, an operator question and cancellation.
+Use the printed fixture runner path and hash. The question fixture expects
+the answer `Use verified fixture`. Disable autonomy before Ctrl+C.
+The private preview directory remains for inspection. No actual provider
+call, production credential or production state is used.
+
+### Confined offline adapters
+
+A managed goal owned by an explicitly provisioned `veyl-model-*` Standard
+principal can be started with `--confirm-confined-runner` instead of
+`--confirm-native-runner`. The confirmations are mutually exclusive.
+The principal has only goal and job-observation/cancellation grants, not
+arbitrary command execution, native authority, upstreams, skills or extra
+workspace roots. The approved executable must be inside the authorized
+workspace; the operator confirms its digest. The signed job uses the existing
+kernel sandbox and enforced resource scope, with no network or ambient
+provider credentials. Admission rejects unsupported filesystem aliases and
+protected roots. The dedicated worker revalidates the exact policy snapshot
+before spawn and during execution; any policy change conservatively revokes
+the active turn, even if the gateway has stopped. Recovery retains the
+existing generation, limits and authority. The dashboard exposes this mode.
+The configured independent reviewer remains distinct from the goal owner.
+
+This is an offline adapter boundary, not an authenticated LLM integration.
+The approved workspace is trusted to contain only data intended for the
+adapter. A separate unsandboxed process with the same host UID is outside
+the isolation threat model. Existing explicitly trusted native adapters
+remain available under their separate native confirmation.
+
 ### Remaining gates
 
-This candidate supports explicitly trusted native adapters only. The existing
-Codex adapter example was tested with a fake CLI, not a real authenticated
-provider invocation. Dedicated least-privilege MCP identities and a confined
-model adapter, provider cost enforcement, structured human requests and
-approval-triggered resumption, automated independent-check orchestration,
-and generic ordinary-job evidence retention remain open. No ChatGPT web
-adapter, automatic privilege escalation or provider spending was added.
-No existing goal is automatically converted to managed autonomy.
+Authenticated Codex dispatch is refused: no enforceable hard token/spend
+ceiling has been established for the installed CLI. The fixture adapter
+also rejects preexisting credentials in its private home. Real provider
+verification and enforceable provider-budget reservation/settlement remain
+open. Offline fixtures consume no model credits; this is not a provider
+budget implementation. Independent AGY acceptance and the full locked
+regression gate remain required. No existing goal is enrolled automatically,
+and no production deployment is authorized.
+
+
+## Optional browser continuation preview
+
+The separate browser-extension companion uses native messaging and explicit local goal/conversation enrollment. See browser-extension/README.md for preview setup. It supplies bounded prompts only; ChatGPT and authorized MCP tools own reasoning and execution. Do not use private provider APIs, credentials or quota bypass. Unknown delivery must be reconciled before rearming.
+
+
+### Multiple browser conversations and explicit context rebind
+
+The native browser ledger supports eight distinct explicitly enrolled goal/conversation pairs and bounded history. `goal browser bundle` produces an uninstalled native messaging wrapper/manifest bound to the extension ID. `goal browser rebind OLD NEW --confirm` preserves the original goal and budget after the previous conversation is stopped and settled. See browser-extension/README.md. No hidden-tab sends, automatic model selection or account usage interception. The subsequent bootstrap implementation supports opt-in fresh standard chats and checkpoint-based rotation.
+
+
+### Fresh-chat bootstrap and Compact & Resume
+
+Browser companion 0.2.0: `goal browser prepare GOAL --turns N --seconds N --confirm` produces a one-shot prepared ticket. An explicit popup launch reserves a turn and requires actual observed delivery before binding a new chat. `goal browser arm ... --compact-every N` enables checkpoint-gated automatic fresh-chat rotation; Compact & Resume is available in the popup. The new conversation inherits the original goal, deadline and remaining turns. Source intent is preserved until acknowledged; uncertain sends stop. An optional exact ChatGPT host permission is required for new-tab injection. No cookie/credential access, private endpoints, hidden-tab sends or account quota inference. Visible model/effort and limit warnings are advisory. See browser-extension/README.md and tests/browser_companion_preview.py for personal isolated acceptance. Prepared worker goals do not confer independent worker credentials. The combined browser-window integration and live signed-in acceptance remain open.
+
+
+### Fresh-chat permission preflight correction
+
+A normal or explicit compact request must pass the extension-controlled fresh-chat permission and settled-source preflight before Rust reserves a bootstrap turn. A missing or false preflight returns fresh_chat_permission_required without altering the ledger. Recheck before side effects; a post-reservation race remains uncertain. The popup distinguishes optional site access from ordinary continuation.
+
+
+### Local dashboard browser orchestration
+
+The paired local goal panel offers inspect, prepare, enroll and stop over /api/dashboard/goal-browser. Mutations require the existing local Origin and CSRF checks plus explicit confirmation, and share the exact CLI enrollment policy and locked ledger. It cannot dispatch native prompts, override uncertain sends, change configuration paths or authorize MCP tools. Archived source status reports goal_moved without granting actions.
+
+
+### Prepared browser goal queue
+
+The extension popup can explicitly discover eligible prepared goal enrollments through a bounded read-only native request. The exact popup is the only extension message sender allowed to list tickets. Selecting an item does not dispatch; launch and fresh-chat grants remain explicit. No new worker authority or model selection.
+
+
+### Combined retention and browser regression checkpoint
+
+CLI goal runner prints the same goal view as MCP goal_get, dashboard JSON parsing rejects duplicate keys before admission, and controller lock acquisition has a bounded 500 ms retry. Project-scoped browser rotation is rejected without a reservation and reports a distinct reason. TimeShift file-history rollover and age expiry are described in docs/development/TIMESHIFT.md. No changes to live permissions or deployment.
+
+
+### Existing project chat controls
+
+The local dashboard accepts an exact existing project conversation URL, validates the path and disables rotation by explicit operator choice. Project-scoped automatic fresh-chat creation remains unsupported; the extension never redirects a project conversation to an unrelated chat. A visible model/effort change parks local continuation until explicit start. Provider warnings are not retried. No inferred quota or automated model switching.
+
+
+### Model continuity across standard-chat rotation
+
+A settled source controller supplies a validated visible model/effort snapshot. The worker compares the source again after admission; the new tab checks the known values before editing or sending and before auto-start. Unknown metadata stays unknown. No provider selection clicks, durable cross-restart pin, or retry/refund of uncertain reservations. Project rotation remains disabled.
+
+
+### Same-project browser rotation (supersedes earlier project limitations)
+
+Canonical project IDs explicitly enrolled through local dashboard are pinned in Rust. Rotation requires exact visible same-project link preflight and destination route/receipt scope verification. Legacy and unrecognized project routes cannot rotate. No fallback to root, no private provider API, no new grants.
+
+Worker acquisition uses an existing, separately authenticated Standard
+identity. The goal owner can use an authorized static client or an active
+OAuth grant family. The worker initiates the next, dispatch and
+acknowledgement calls under its own grants. Browser tabs sharing an account
+cannot establish independent worker authentication.
+
+
+### Browser enrollment pause and capacity
+
+A separate persisted pause flag stops future claim/check/launch authorization without resetting the enrollment. Exact already authorized receipt ACK is accepted while paused; resume is explicit and rechecks policy, goal eligibility, budget/deadline, uncertainty and global active-enrollment cap. Auto-start never resumes a pause. Paired local dashboard capacity 1–8 applies to unpaused, unexpired enrollments with remaining budget or an uncertain receipt; no provider-generation queue. Browser operations reuse bounded 500 ms goal-lock acquisition before state transitions, not a retry of Send.
+
+### Optional concurrent automatic-generation admission (2026-12-10)
+
+The local paired dashboard configures a separate generation limit (0 disabled,
+1–8 enabled). Enable before the first automatic send; existing untracked
+delivery records block enabling rather than guessing whether a generation has
+finished. A slot is reserved atomically with the existing receipt and turn
+decrement. Waiting admissions use a persisted monotonic FIFO sequence and
+30-second observation lease, without reserving prompts or spending turns.
+Only visible, settled eligible adapters retry queued automatic claims (1.5 s
+interval); an explicitly launched prepared ticket must be retried by the operator.
+Paused, stopped or expired waiters are excluded; a hidden or idle waiter loses its position after the 30-second lease.
+A held slot is never expired by time, pause or stop. It moves with the exact
+bootstrap receipt and is released only by a matching delivered user turn and
+a fresh visible final assistant turn, or explicit paired local operator
+reconciliation after pause/stop/expiry and inspection. No refund, new dispatch
+or replay follows reconciliation. Disabling or lowering the limit below held
+slots is rejected. These bounds apply only to Veyl-originated sends, not manual
+provider conversations. Provider quotas/safety restrictions remain authoritative.
+No additional permissions, dependencies or resident service are required.
+
+The browser adapter handles same-document navigation using a current trusted
+top-frame route and browser document ID when the message sender URL is stale.
+Stale document IDs, foreign origins and unverified routes fail closed. The
+extension never uses hidden provider state or private endpoints.
+
+### Browser recovery timeline and missing ordinary receipt (2026-12-10)
+
+The local paired dashboard exposes a per-goal projection of the bounded
+128-event browser ledger. Events are atomically persisted with enrollment
+changes, include monotonic sequence, timestamp, phase, remaining budget and
+pause/stop/slot flags, and never include prompt text, message IDs, checkpoint
+contents or policy hashes. Older diagnostic events roll out without deleting
+delivery receipts or changing admission. The private browser snapshot bound
+is 64 KiB. Legacy snapshots have no fabricated historical events. Last
+transition age is not a provider generation-duration estimate.
+
+Use the extension's Recover missing send receipt control after the old
+controller has parked or the operator has explicitly paused and reopened the
+enrolled chat. For an ordinary authorized Sending record, the host reconstructs
+only the original fixed prompt and recorded turn IDs. The visible adapter
+requires the exact latest user text, its unique ID, and its exact preceding
+user/assistant identities in the same conversation/project. Missing,
+different or ambiguous evidence changes nothing. Successful recovery
+atomically acknowledges the existing receipt and pauses continuation. It
+does not click Send, create a new receipt, refund turns or release a held
+generation slot. Settlement is separate. Explicit resume requires the
+existing admission gates and a new eligible checkpoint. This is an
+acknowledgment-only recovery path, not automatic reload or retry of a
+provider request. Bootstrap/rotation receipt recovery remains manual.
+
+### Rotation receipt recovery and browser park diagnostics (2026-12-10)
+
+An explicitly selected destination tab can now recover an already authorized
+missing bootstrap receipt. The isolated adapter requires a visible first
+user turn with a unique ID, no second user turn, and the exact fixed prompt
+shape. It hashes that prompt locally and sends only the goal, receipt ID,
+user ID and SHA-256 digest; the native host recomputes the fixed prompt.
+The extension validates the current active top-frame conversation and
+canonical project scope, rejects unknown routes and an active transfer.
+Rust requires a matching BootstrapSending record, an unoccupied destination,
+and the exact digest and project identity. It atomically archives the old
+source and transfers the existing receipt, deadline, budget, selection
+and held slot to the destination, then pauses. This grants no new send,
+refund or automatic resume. If a normal ACK won the race, recovery does
+not transfer again. The existing normal ACK replay is still idempotent.
+An explicit matching settled-turn action releases a held generation slot.
+Recovery evidence is advisory visible DOM, not independent provider-signed
+proof; it never substitutes for MCP authentication or grant admission.
+
+The browser adapter also reports allowlisted park reasons to the existing
+bounded diagnostic timeline. Identical consecutive per-goal observations
+are deduplicated; no raw provider text, credentials or arbitrary error
+strings are persisted. The dashboard labels the reason as last reported,
+not current provider truth. These diagnostics never grant or deny a send.
+Automatic reload/reopen and broader model/worker lifecycle remain open.
+
+### Explicit safe reload of a paused chat (2026-12-10)
+
+The extension's Reload paused chat safely action requires explicit operator
+confirmation and a known current standard/project conversation. The isolated
+controller must be parked with no pending operation, held slot or draft.
+It requires the visible final-turn copy control, a unique composer, no
+streaming, pending attachment, dialog, alert or provider limit warning.
+It reads the existing Rust enrollment and requires status paused, matching
+project scope, and no waiting/held generation. It then rechecks the same
+conversation, document route, composer identity, and final turn before
+calling the current document's reload. It does not target an arbitrary tab,
+send a prompt, clear a receipt, write provider selection or re-inject/start
+the controller automatically. The operator must explicitly inspect and
+resume. Unknown/busy pages, uncertain receipts and drafts fail closed.
+This is an explicit settled-page reload, not automatic stuck-generation
+recovery or reopening a missing tab. No Rust/manifest changes.
+
+### Explicit reopen of a missing paused chat (2026-12-10)
+
+The popup accepts an exact existing HTTPS ChatGPT standard or canonical
+project conversation URL after explicit confirmation and existing optional
+site permission. The extension worker validates the route, UUID and active
+window, reads the Rust status for that enrollment and requires a matching
+project scope, paused state and no uncertain/held/waiting receipt. It checks
+existing matching tabs before and after the status request, and serializes
+concurrent reopen requests for the same UUID in the current service worker.
+Only then does it create a tab at the supplied URL. No new receipt, budget
+change, provider API call, automatic controller injection, send or resume.
+If already open, select the existing tab. The operator supplies the exact
+URL; no project slug is guessed. Manual navigation races and provider
+redirects remain possible; inspect the opened tab before resuming.
+
+Provider model/effort observation in both the continuation controller and
+fresh-chat bootstrap excludes message, conversation-turn, article and
+markdown ancestors. Ambiguous visible controls cannot establish a pin.
+This guards the existing observation boundary; no automatic selection or
+pin update is added.
+
+The fresh-chat and existing-chat browser adapters require a genuinely empty
+composer before insertion. Modern exchange markers block blank-chat
+admission; a shared exchange key is not a pair of independent receipt IDs.
+Whitespace and unknown rich editor structure are preserved without a new send.
+
+The browser companion can explicitly select an already open paused chat
+in the current window after exact route, unique target, permission and
+native state checks. This does not reserve a continuation or change any
+goal state. It is not a general tab-management tool.
+
+For a follow-up, add `--follow-up SEQUENCE` to a confirmed worker offer,
+or enter the previous acknowledged sequence in the paired local dashboard.
+Only the latest acknowledged retained assignment for the same worker and
+current credential on this goal qualifies. The new offer has its own
+sequence, claim and independently authorized optional job profile.
+Lineage does not transfer permission or automatically replay prior context.
+
+An independently authenticated worker can call `worker_inbox` with
+`{"action":"history","goal_id":"<exact goal ID>"}` to inspect its own
+retained assignment metadata under its current credential. This is a
+bounded read of up to twelve records, not a claim or context replay.
+It returns sequence, phase, profile presence and optional follow-up
+lineage. History remains available after a goal pauses or is cancelled
+while the owner and the worker's original credential remain authorized.
+Unavailable, unrelated or revoked grants return empty history.
+Discovery includes optional follow-up lineage and remains limited to
+active offers.
+
+A separately confirmed cross-window selection can activate an existing
+unique loaded paused chat without navigation or reload. It requests
+window focus only with verified source focus and reports unconfirmed
+target focus explicitly. It does not reserve or resume a turn.
+### Remote goal status events
+
+A Standard OAuth client with the existing goal_get grant can open
+one of two concurrent goal streams on the configured OAuth MCP URL.
+Use an initialized MCP session. Send GET with Authorization: Bearer
+<access token>, Mcp-Session-Id, Accept: text/event-stream, and
+Veyl-Goal-Id containing the goal's 32-character ID. Other transports and
+tools are unchanged.
+
+Each goal_state event contains the goal ID, persisted state and update
+time. The SSE id is the goal's decimal revision. Reconnect with
+Last-Event-ID set to the last applied revision. A history_gap event
+reports when more than one revision elapsed between snapshots. Read
+goal_get for authoritative details. Old status snapshots and provider
+transcripts are outside this stream's contract.
+
+The stream rechecks the access token, credential family, mode, live
+MCP session, goal grant and workspace. Refresh and reconnect with a
+valid access token when needed. Revocation closes the stream, as do
+shutdown, expiry and backpressure. A client can close its HTTP
+connection to release the slot. Heartbeats carry no goal or client data.
+Use the revision-fenced MCP goal controls for operator actions.
+
+### Save a visible ChatGPT turn locally
+
+Pause the enrolled ChatGPT chat and wait for the last response to settle.
+Open the Veyl Goal Companion and confirm **Save latest visible turn**.
+The companion uses the visible conversation, rendered text and provider
+message IDs or visible conversation turn key. It stores a bounded copy
+of the user and assistant text for local inspection. A saved turn
+does not advance a goal or supply provider dispatch or completion
+evidence.
+
+Use **Read saved visible turns** in the paired local dashboard’s
+session history. The gateway accepts up to 16 captures across its goal
+store, with at most 1,536 UTF-8 bytes per side. Entries leave the view
+after seven days. The next successful transcript mutation reclaims
+expired rows. **Clear this goal’s saved turns** requires confirmation
+of the current sequence and leaves other goals intact. A repeated exact
+capture returns the recorded sequence. Different text for the same
+provider identity requires review and preserves the retained copy.
+
+The private transcript file is separate from goal execution and browser
+receipts. Older production binaries ignore it on rollback, so preserve
+the file with the goal directory. The capture covers text visible in the
+active tab. Provider-generated attachments, hidden output and tool
+payloads require their own capture paths and authorization.

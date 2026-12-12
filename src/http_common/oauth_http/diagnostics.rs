@@ -234,6 +234,7 @@ impl Event {
         };
         let route = match public_route(request.uri().path()) {
             Some(Route::Mcp) => "mcp",
+            Some(Route::GoalEvents) => "goal_events",
             Some(Route::ProtectedResource) => "protected_resource",
             Some(Route::AuthorizationServer) => "authorization_server",
             Some(Route::Register) => "register",

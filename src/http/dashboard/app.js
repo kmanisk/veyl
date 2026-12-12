@@ -2,6 +2,15 @@
 
 const byId = id => document.getElementById(id);
 const api = "/dashboard/api/";
+let browserEventStream=null,browserEventResume=null;
+function closeBrowserEvents(message="Live events stopped."){
+  const current=browserEventStream;
+  if(!current)return;
+  browserEventStream=null;
+  current.source.close();
+  current.finish(message);
+}
+window.addEventListener("pagehide",()=>closeBrowserEvents());
 const notice = byId("notice");
 const remote = location.protocol === "https:";
 const proofKey = "veyl-session-proof";
@@ -318,6 +327,7 @@ function selectTab(id, focus = false) {
   if (!available.some(tab => tab.hash === "#" + id)) id = "health";
   const changed = activeTab !== id;
   activeTab = id;
+  if(changed&&id!=="goals")closeBrowserEvents();
   if (changed) { diagnosticsRequest++; diagnosticsBusy = false; }
   for (const tab of tabs) {
     const key = tab.hash.slice(1);
@@ -382,8 +392,11 @@ async function request(path, body) {
 }
 
 function showPair() {
+  closeBrowserEvents();
+  browserEventResume=null;
   oauthGeneration++;
   goalGeneration++;
+  clearProjectOverview();
   goalSelection = undefined;
   renderedGoalRevision = undefined;
   oauthClients = [];
@@ -413,6 +426,7 @@ function showPair() {
   clearTimeout(liveTimer);
   liveTimer = undefined;
   liveGeneration++;
+  refreshGeneration++;
   activityRenderKey = jobRenderKey = protectedRenderKey = undefined;
   jobsActive = activityActive = false;
   liveFailures = 0;
@@ -877,7 +891,36 @@ async function changeClient(action, client, mode, oauth = false) {
   if (oauth) await loadOAuthClients(true);
 }
 
+byId("ssh-projects-refresh").onclick = async (event) => {
+  const button = event.currentTarget;
+  const message = byId("ssh-projects-message");
+  const list = byId("ssh-projects-list");
+  button.disabled = true;
+  list.replaceChildren();
+  message.textContent = "";
+  try {
+    const {projects} = await request("ssh-projects");
+    for (const project of projects) {
+      const row = document.createElement("li");
+      row.textContent = project.id + " · " + (project.inspect ? "Read and inspect" : "Read")
+        + " · " + project.clients.join(", ")
+        + (project.writers?.length ? " · Write: " + project.writers.join(", ") : "")
+        + (project.job_clients?.length ? " · Jobs: " + project.job_clients.join(", ") : "")
+        + (project.oauth_readers ? " · OAuth readers: " + project.oauth_readers : "")
+        + (project.oauth_writers ? " · OAuth writers: " + project.oauth_writers : "")
+        + (project.oauth_jobs ? " · OAuth job clients: " + project.oauth_jobs : "");
+      list.append(row);
+    }
+    if (!projects.length) message.textContent = "No external projects configured.";
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
 function renderClients(state) {
+  byId("ssh-projects-card").hidden = remote;
   const visibleOAuth = !remote && state.oauth_preview;
   const all = state.clients.map(client => ({
     ...client, name:client.id, auth:"Bearer",
@@ -1120,9 +1163,13 @@ byId("default-workspace-cancel").addEventListener("click", async () => {
   } catch (error) { byId("default-workspace-result").textContent = error.message; }
 });
 
+let refreshGeneration = 0;
 async function refresh() {
+  const generation = ++refreshGeneration;
+  const session = csrf;
   notice.textContent = "Loading gateway status…";
   const state = await request("status");
+  if (generation !== refreshGeneration || (session && csrf && csrf !== session)) return;
   csrf = state.csrf;
   byId("pair").hidden = true;
   byId("dashboard").hidden = false;
@@ -1174,9 +1221,10 @@ async function refresh() {
     tasks.push(loadSkills());
   }
   await Promise.allSettled(tasks).then(results => {
+    if (generation !== refreshGeneration || byId("dashboard").hidden) return;
     for (const result of results) if (result.status === "rejected") notice.textContent = result.reason.message;
   });
-  if (!liveInitialized && !byId("dashboard").hidden) {
+  if (generation === refreshGeneration && !liveInitialized && !byId("dashboard").hidden) {
     lastSlowRefresh = performance.now();
     liveInitialized = true;
     startLive();
@@ -1766,7 +1814,10 @@ async function liveTick() {
     }
 }
 
+let pairingInFlight = false;
 async function pairBrowser(token) {
+  if (pairingInFlight) return;
+  pairingInFlight = true;
   try {
     const pairing = await request("pair", { pairing_token: token });
     csrf = pairing.csrf;
@@ -1777,6 +1828,8 @@ async function pairBrowser(token) {
   } catch (error) {
     showPair();
     notice.textContent = error.message;
+  } finally {
+    pairingInFlight = false;
   }
 }
 byId("pair").addEventListener("submit", event => {
@@ -1970,6 +2023,7 @@ let goalPage;
 let nextGoalPage;
 let goalSelection;
 let goalGeneration = 0;
+let projectOverviewGeneration = 0;
 let renderedGoalRevision;
 function goalError(error) {
   byId("goal-message").textContent = error.message;
@@ -1986,8 +2040,8 @@ async function refreshGoalAutonomy() {
     button.textContent = status.disabled ? "Enable autonomy" : "Disable autonomy";
     button.onclick = async () => {
       if (!window.confirm(status.disabled
-        ? "Enable new explicitly approved autonomous runs? Old approvals will not be restored."
-        : "Stop managed controllers and prevent new autonomous runs? Other jobs are unchanged.")) return;
+        ? "Enable autonomy for new approved runs and eligible pending schedules?"
+        : "Disable autonomy and stop managed runs and active scheduled jobs?")) return;
       button.disabled = true;
       try {
         await request("goal-autonomy", {operation:status.disabled ? "enable" : "disable", confirm:true});
@@ -2001,13 +2055,18 @@ async function refreshGoalAutonomy() {
   }
 }
 function renderAutonomyForm(parent, goal) {
+  const human = goal.execution?.human_request;
+  const awaiting = human && human.answer === null;
   if (remote || !goal.require_review || goal.controller
-      || !["pending", "running", "paused"].includes(goal.state) || goal.blockers?.length) return;
+      || !["pending", "running", "paused", "blocked"].includes(goal.state)
+      || (goal.blockers?.length && !awaiting) || (goal.state === "blocked" && !awaiting)) return;
   const existing = goal.execution?.budget;
-  const recovery = Boolean(existing?.managed && goal.state === "running");
+  const pendingReview = goal.state === "paused" && existing?.managed?.review?.ready_revision
+    && (goal.review?.automatic || goal.revision === existing.managed.review.ready_revision);
+  const recovery = Boolean(existing?.managed && (goal.state === "running" || awaiting || pendingReview));
   const section = add(parent, "details", "");
-  add(section, "summary", recovery ? "Recover managed run" : "Start autonomous run");
-  add(section, "p", "Local operator only. This uses an explicitly trusted native runner with the goal owner's existing grants. No automatic permission upgrade. The runner may incur provider charges; independent review is required.");
+  add(section, "summary", awaiting ? "Answer and resume" : recovery ? "Recover managed run" : "Start autonomous run");
+  add(section, "p", "Local operator only. Confined mode uses a dedicated Standard owner and offline workspace; native mode trusts the executable with existing host-user authority. No automatic permission upgrade. Independent review is required.");
   const form = add(section, "form", "");
   const field = (label, type, value, min, max) => {
     const row = add(form, "label", label + " ");
@@ -2019,6 +2078,13 @@ function renderAutonomyForm(parent, goal) {
     if (max !== undefined) input.max = max;
     return input;
   };
+  let answer;
+  if (awaiting) {
+    add(form, "p", human.question);
+    add(form, "p", "Your answer supplies context only. It cannot grant new tools or authorize commands.");
+    answer = field("Answer", "text", "");
+    answer.maxLength = 1024;
+  }
   const runner = field("Approved absolute executable", "text", existing?.runner || "");
   const digest = field("Exact SHA-256", "text", existing?.digest || "");
   digest.pattern = "[0-9a-f]{64}";
@@ -2028,7 +2094,12 @@ function renderAutonomyForm(parent, goal) {
   const restartLabel = add(form, "label", "Allow same-boot gateway restart recovery ");
   const restart = add(restartLabel, "input", "");
   restart.type = "checkbox";
-  const confirmLabel = add(form, "label", "I authorize this exact native executable, budget and goal revision ");
+  const confinedLabel = add(form, "label", "Confined offline adapter (dedicated Standard owner) ");
+  const confined = add(confinedLabel, "input", "");
+  confined.type = "checkbox";
+  confined.checked = existing?.managed?.confined === true;
+  confined.disabled = recovery;
+  const confirmLabel = add(form, "label", "I authorize this exact executable, isolation mode, budget and goal revision ");
   const confirm = add(confirmLabel, "input", "");
   confirm.type = "checkbox";
   confirm.required = true;
@@ -2036,25 +2107,238 @@ function renderAutonomyForm(parent, goal) {
     for (const input of [runner, digest, iterations, seconds, retries, restart]) input.disabled = true;
     add(form, "p", "Recovery reuses the existing signed generation and remaining budget; it cannot authorize a new run.");
   }
-  const start = add(form, "button", recovery ? "Recover" : "Start");
+  let renew;
+  if (awaiting) {
+    const row = add(form, "label", "Explicitly authorize a new budget if the original has expired or was revoked ");
+    renew = add(row, "input", "");
+    renew.type = "checkbox";
+    renew.onchange = () => {
+      for (const input of [runner, digest, iterations, seconds, retries, restart, confined]) input.disabled = !renew.checked;
+    };
+  }
+  let reviewer, profile, expected;
+  if (!recovery || awaiting) {
+    reviewer = field("Automatic reviewer (optional)", "text", "");
+    profile = field("Check profile", "text", "");
+    expected = field("Expected check stdout SHA-256", "text", "");
+    for (const input of [reviewer, profile, expected]) input.required = false;
+    expected.pattern = "[0-9a-f]{64}";
+  }
+  const start = add(form, "button", awaiting ? "Answer and resume" : recovery ? "Recover" : "Start");
   start.type = "submit";
   form.onsubmit = async event => {
     event.preventDefault();
     if (!confirm.checked) return;
     start.disabled = true;
     try {
+      const recover = recovery && !renew?.checked;
       await request("goal-autonomy", {
-        operation: recovery ? "recover" : "start",
+        operation: recover ? "recover" : "start",
         request: {
           goal_id: goal.id, revision: goal.revision, runner:runner.value,
           runner_sha256:digest.value, iterations:Number(iterations.value),
-          seconds:Number(seconds.value), retries:Number(retries.value), recover:recovery,
-          confirm_native_runner:true, resume_on_restart:restart.checked
+          seconds:Number(seconds.value), retries:Number(retries.value), recover,
+          confirm_native_runner:!confined.checked, confirm_confined_runner:confined.checked,
+          resume_on_restart:restart.checked,
+          ...(!recover && (reviewer?.value || profile?.value || expected?.value) ? {
+            auto_review:{reviewer:reviewer.value,profile:profile.value,stdout_sha256:expected.value}
+          } : {}),
+          ...(awaiting ? {answer:{request_id:human.id,text:answer.value}} : {})
         }
       });
       await loadGoals(goalPage);
     } catch (error) { goalError(error); start.disabled = false; }
   };
+}
+// Local-only, explicit, bounded snapshot across all retained enrolled
+// project conversations, independent of the current goals-list page.
+function clearProjectOverview() {
+  projectOverviewGeneration++;
+  byId("project-overview-refresh").hidden = true;
+  byId("project-overview-refresh").disabled = false;
+  byId("project-overview").hidden = true;
+  byId("project-overview-list").replaceChildren();
+  byId("project-overview-status").textContent = "";
+}
+async function mutateProjectCatalog(project,change) {
+  if(remote||byId("project-overview-refresh").disabled||
+    byId("project-overview").hidden||!project||
+    !/^[0-9a-f]{64}$/.test(project.catalog_token||""))return;
+  const message=change.kind==="delete"?
+    "Remove this local group and ungroup its chats? No provider chats will be deleted.":
+    "Change the local project group? Provider projects and continuation authority are unchanged.";
+  if(!confirm(message))return;
+  const refresh=byId("project-overview-refresh");
+  const generation=++projectOverviewGeneration;
+  refresh.disabled=true;
+  byId("project-overview-list").replaceChildren();
+  byId("project-overview-status").textContent="Updating local groups…";
+  try{
+    await request("goal-browser",{action:"group_catalog",project_scope:project.project_scope,
+      expected:project.catalog_token,change,confirm:true});
+    if(generation!==projectOverviewGeneration)return;
+    const result=await request("goal-browser?view=organization");
+    if(generation===projectOverviewGeneration)renderProjectOverview(result);
+  }catch(error){
+    if(generation===projectOverviewGeneration)byId("project-overview-status").textContent=error.message;
+  }finally{
+    if(generation===projectOverviewGeneration)refresh.disabled=false;
+  }
+}
+function addRelatedFolderControls(projectRow, scope) {
+  const open=add(projectRow,"button","Related folders");
+  open.type="button";
+  const editor=add(projectRow,"section","");
+  const status=add(editor,"p","");
+  status.setAttribute?.("role","status");
+  const form=add(editor,"div","");
+  const snapshot=projectOverviewGeneration;
+  const current=()=>snapshot===projectOverviewGeneration;
+  const validPath=path=>typeof path==="string"&&path.startsWith("/")&&
+    path.length<1024&&!/[\x00-\x1f\x7f-\x9f]/.test(path);
+  function render(result) {
+    form.replaceChildren();
+    if(!/^[0-9a-f]{64}$/.test(result?.token||"")||
+      !Array.isArray(result.available)||result.available.length>16||
+      !result.available.every(validPath)||!Array.isArray(result.folders)||result.folders.length>10||
+      !result.folders.every(row=>validPath(row?.path)&&typeof row.available==="boolean"))
+      throw Error("Invalid related folders");
+    const selected=new Map(result.folders.map(row=>[row.path,row.available]));
+    const choices=new Set([...result.available,...selected.keys()]);
+    if(!choices.size){status.textContent="No approved related folders for this project.";return;}
+    const group=add(form,"fieldset","");
+    add(group,"legend","Approved workspace folders");
+    const checks=[];
+    for(const path of choices){
+      const option=add(group,"div","");
+      const label=add(option,"label","");
+      const check=add(label,"input","");
+      check.type="checkbox";check.value=path;check.checked=selected.has(path);
+      add(label,"span",path+(selected.get(path)===false?" (saved folder unavailable)":""));
+      checks.push(check);
+    }
+    const save=add(form,"button","Save related folders");
+    save.type="button";
+    save.onclick=async()=>{
+      if(!current()||save.disabled)return;
+      const folders=checks.filter(check=>check.checked).map(check=>check.value);
+      if(folders.length>10){status.textContent="Choose at most ten related folders.";return;}
+      if(!confirm("Save related folders for this project?"))return;
+      save.disabled=open.disabled=true;
+      try{
+        const updated=await request("goal-browser",{action:"update_related_folders",
+          project_scope:scope,expected:result.token,folders,confirm:true});
+        if(current()){render(updated);status.textContent="Related folders saved.";}
+      }catch(error){if(current())status.textContent=error.message;}
+      finally{if(current())open.disabled=false;}
+    };
+    status.textContent="Choose related folders from the owner's approved workspace roots.";
+  }
+  open.onclick=async()=>{
+    if(!current()||open.disabled)return;
+    open.disabled=true;form.replaceChildren();
+    try{
+      const data=await request("goal-browser?related_folders="+encodeURIComponent(scope));
+      if(current())render(data);
+    }catch(error){if(current())status.textContent=error.message;}
+    finally{if(current())open.disabled=false;}
+  };
+}
+function renderProjectOverview(result) {
+  const list=byId("project-overview-list");
+  const status=byId("project-overview-status");
+  list.replaceChildren();
+  if(!Array.isArray(result?.projects)||result.projects.length>8)throw Error("Invalid project overview");
+  let count=0;
+  const ids=new Set(),scopes=new Set();
+  // Validate the bounded projection in full before displaying any entries.
+  for(const project of result.projects){
+    if(!/^g-p-[0-9a-f]{32}$/.test(project?.project_scope||"")||
+      scopes.has(project.project_scope)||!Array.isArray(project.groups)||!project.groups.length||project.groups.length>24||
+      (project.catalog_token!==undefined&&!/^[0-9a-f]{64}$/.test(project.catalog_token)))
+      throw Error("Invalid project overview");
+    scopes.add(project.project_scope);
+    const names=new Set();
+    for(const group of project.groups){
+      if(!group||(group.group!==null&&(typeof group.group!=="string"||!group.group||[...group.group].length>60))||
+        names.has(group.group)||!Array.isArray(group.chats)||
+        (group.group===null&&!group.chats.length)||group.chats.length>8)
+        throw Error("Invalid project overview");
+      names.add(group.group);
+      for(const row of group.chats){
+        if(++count>8||!row||!/^[0-9a-f]{32}$/.test(row.goal_id||"")||ids.has(row.goal_id)||
+          typeof row.description!=="string"||[...row.description].length>256||
+          !["stopped","uncertain","exhausted","paused","prepared","armed"].includes(row.status))
+          throw Error("Invalid project overview");
+        ids.add(row.goal_id);
+      }
+    }
+  }
+  for(const project of result.projects){
+    const projectRow=add(list,"li","");
+    add(projectRow,"h3","Project "+project.project_scope);
+    if(!remote&&project.related_folders_supported===true)addRelatedFolderControls(projectRow,project.project_scope);
+    if(!remote&&/^[0-9a-f]{64}$/.test(project.catalog_token||"")){
+      const editor=add(projectRow,"section","");
+      const nameLabel=add(editor,"label","New group name ");
+      const name=add(nameLabel,"input","");
+      name.type="text";name.maxLength=120;
+      const create=add(editor,"button","Create group");create.type="button";
+      const groupLabel=add(editor,"label","Existing group ");
+      const select=add(groupLabel,"select","");
+      for(const entry of project.groups){
+        if(entry.group===null)continue;
+        const option=add(select,"option",entry.group);option.value=entry.group;
+      }
+      const rename=add(editor,"button","Rename group");rename.type="button";
+      const remove=add(editor,"button","Delete group");remove.type="button";
+      const selected=()=>project.groups.some(g=>g.group!==null&&g.group===select.value);
+      const validName=()=>{
+        const value=String(name.value||"").trim();
+        if(!value||[...value].length>60||/[\x00-\x1f\x7f-\x9f]/.test(value)){
+          status.textContent="Enter a valid group name of 1–60 characters.";return null;
+        }
+        return value;
+      };
+      create.onclick=()=>{const value=validName();if(value)void mutateProjectCatalog(project,{kind:"create",name:value});};
+      rename.onclick=()=>{const value=validName();if(value&&selected())void mutateProjectCatalog(project,{kind:"rename",group:select.value,name:value});};
+      remove.onclick=()=>{if(selected())void mutateProjectCatalog(project,{kind:"delete",group:select.value});};
+      rename.disabled=remove.disabled=!project.groups.some(g=>g.group!==null);
+    }
+    const groups=add(projectRow,"ul","");
+    for(const group of project.groups){
+      const groupRow=add(groups,"li","");
+      add(groupRow,"h4",group.group===null?"Ungrouped":group.group);
+      if(!group.chats.length)add(groupRow,"p","Empty group");
+      const chats=add(groupRow,"ul","");
+      for(const row of group.chats){
+        const item=add(chats,"li","");
+        const button=add(item,"button",row.description);
+        button.type="button";
+        button.onclick=()=>showGoal(row.goal_id).catch(goalError);
+        add(item,"span"," · "+row.status);
+      }
+    }
+  }
+  status.textContent=count?count+" retained project enrollments. Refresh to inspect current membership.":"No retained project enrollments.";
+}
+async function inspectProjectOverview() {
+  if(remote)return;
+  const refresh=byId("project-overview-refresh");
+  if(refresh.disabled||refresh.hidden)return;
+  const generation=++projectOverviewGeneration;
+  refresh.disabled=true;
+  byId("project-overview").hidden=false;
+  byId("project-overview-list").replaceChildren();
+  byId("project-overview-status").textContent="Inspecting project groups…";
+  try{
+    const result=await request("goal-browser?view=organization");
+    if(generation===projectOverviewGeneration)renderProjectOverview(result);
+  }catch(error){
+    if(generation===projectOverviewGeneration)byId("project-overview-status").textContent=error.message;
+  }finally{
+    if(generation===projectOverviewGeneration)refresh.disabled=false;
+  }
 }
 async function loadGoals(cursor) {
   const generation = ++goalGeneration;
@@ -2063,6 +2347,7 @@ async function loadGoals(cursor) {
   goalPage = cursor;
   nextGoalPage = page.next_cursor;
   byId("goals-next").hidden = !nextGoalPage;
+  byId("project-overview-refresh").hidden = remote;
   const list = byId("goals-list");
   list.replaceChildren();
   byId("goal-message").textContent = page.goals.length ? "" : "No goals.";
@@ -2072,7 +2357,7 @@ async function loadGoals(cursor) {
     if (goal.id === goalSelection) button.setAttribute("aria-current", "true");
     button.type = "button";
     button.onclick = () => showGoal(goal.id).catch(goalError);
-    add(item, "span", " " + (goal.live_state || goal.state) + " · " + goal.completed_milestones + "/" + goal.milestones + " milestones"
+    add(item, "span", " " + goalDisplayState(goal) + " · " + goal.completed_milestones + "/" + goal.milestones + " milestones"
       + (goal.iterations ? " · " + goal.iterations + " iterations" : ""));
   }
   await refreshGoalAutonomy();
@@ -2146,32 +2431,798 @@ function renderGoalOrchestration(parent, goal) {
     });
   }
 }
+function goalDisplayState(goal) {
+  const continuation = goal.client_continuation;
+  if (continuation?.driver === "client" && !["completed","cancelled","failed","paused","blocked"].includes(goal.state)) {
+    return "Client-driven · " + continuation.status.replaceAll("_", " ");
+  }
+  return goal.live_state || goal.state;
+}
+function renderClientContinuation(parent, goal) {
+  const continuation = goal.client_continuation;
+  if (continuation?.driver !== "client" || ["completed","failed","cancelled"].includes(goal.state)) return;
+  const section = add(parent, "section", "");
+  add(section, "h3", "Continue in ChatGPT");
+  add(section, "p", "ChatGPT supplies reasoning through the connected MCP tools. Veyl cannot start a model turn.");
+  add(section, "p", continuation.next_action);
+  const brief = add(section, "textarea", "");
+  brief.readOnly = true;
+  brief.rows = 4;
+  brief.value = "Resume Veyl goal " + goal.id + " via the existing authorized MCP connection. Call goal_get and goal_next, inspect linked jobs before retrying, use applicable project context and skills, keep working within the approved scope, and persist progress with a handoff. Respect pause, cancellation, review gates and provider limits. Stop only when verified complete or genuinely blocked.";
+  const button = add(section, "button", "Select resume prompt");
+  button.type = "button";
+  button.onclick = () => { brief.focus(); brief.select(); };
+  add(section, "p", "Copy into ChatGPT or Work. The prompt contains the goal ID, not your private checkpoint or credentials.");
+}
+function renderSessionSummary(parent, goal) {
+  if(remote)return;
+  const section=add(parent,"section","");
+  add(section,"h3","Session history");
+  add(section,"p","Inspect one consistent snapshot of retained goal, browser, worker and native execution records. This is not a transcript or a live job receipt verification.");
+  const status=add(section,"p","No session snapshot loaded.");
+  status.setAttribute("role","status");
+  const button=add(section,"button","Inspect session history");button.type="button";
+  const timeline=add(section,"button","Show chronological events");timeline.type="button";
+  const transcript = add(section, "button", "Read saved visible turns");
+  transcript.type = "button";
+  const transcriptResult = add(section, "section", "");
+  transcript.onclick = async () => {
+    const path = "goal-session/transcript?goal_id=" + encodeURIComponent(goal.id);
+    transcript.disabled = true;
+    transcriptResult.replaceChildren();
+    try {
+      const view = await request(path);
+      if (view?.goal_id !== goal.id || !Array.isArray(view.turns) || view.turns.length > 16
+          || typeof view.sequence !== "string" || !/^[0-9]{1,20}$/.test(view.sequence)) {
+        throw Error("Invalid transcript response");
+      }
+      if (view.turns.length === 0) {
+        add(transcriptResult, "p", "No saved visible turns.");
+        return;
+      }
+      for (const turn of view.turns) {
+        if (turn?.source !== "chatgpt_visible_turn" || !Number.isSafeInteger(turn.captured_at)
+            || typeof turn.user_text !== "string" || turn.user_text.length > 1536
+            || typeof turn.assistant_text !== "string" || turn.assistant_text.length > 1536) {
+          throw Error("Invalid transcript entry");
+        }
+        add(transcriptResult, "h4", new Date(turn.captured_at * 1000).toLocaleString());
+        add(transcriptResult, "p", "User");
+        add(transcriptResult, "pre", turn.user_text);
+        add(transcriptResult, "p", "Assistant");
+        add(transcriptResult, "pre", turn.assistant_text);
+      }
+      const clear = add(transcriptResult, "button", "Clear this goal’s saved turns");
+      clear.type = "button";
+      clear.onclick = async () => {
+        if (!confirm("Clear all saved visible turns for this goal?")) return;
+        clear.disabled = true;
+        try {
+          await request(path, {confirm:true, sequence:view.sequence});
+          transcriptResult.replaceChildren();
+          add(transcriptResult, "p", "Saved turns cleared.");
+        } catch (error) {
+          add(transcriptResult, "p", error.message || "Unable to clear saved turns.");
+          clear.disabled = false;
+        }
+      };
+    } catch (error) {
+      transcriptResult.replaceChildren();
+      add(transcriptResult, "p", error.message || "Saved turns unavailable.");
+    } finally {
+      transcript.disabled = false;
+    }
+  };
+  const result=add(section,"section","");
+  let pending=false;
+  const decimal=value=>typeof value==="string"&&/^(0|[1-9][0-9]{0,19})$/.test(value)&&BigInt(value)<=18446744073709551615n;
+  const count=value=>Number.isSafeInteger(value)&&value>=0;
+  const rows=(value,total)=>Array.isArray(value)&&value.length<=16&&count(total)&&value.length<=total;
+  const timestamp=value=>Number.isSafeInteger(value)&&value>0;
+  const jobId=value=>value===null||typeof value==="string"&&/^[a-f0-9]{32}$/.test(value);
+  const bounded=value=>typeof value==="string"&&value.length<=256;
+  const phase=value=>value===null||bounded(value);
+  const state=value=>["pending","running","paused","blocked","completed","failed","cancelled"].includes(value);
+  const enrollment=row=>row&&decimal(row.revision)&&bounded(row.status)&&count(row.remaining)&&row.remaining<=32&&
+    (row.project_scope===null||bounded(row.project_scope))&&typeof row.generation_held==="boolean";
+  button.onclick=async()=>{
+    if(pending)return;
+    pending=true;button.disabled=true;timeline.disabled=true;result.replaceChildren();
+    status.textContent="Reading session history…";
+    try{
+      const view=await request("goal-session?goal_id="+encodeURIComponent(goal.id));
+      if(!view||view.goal_id!==goal.id||!decimal(view.revision)||!state(view.state)||
+        !timestamp(view.created_at)||!timestamp(view.updated_at))throw Error("Invalid session snapshot");
+      const c=view.checkpoints,j=view.linked_jobs,n=view.native,w=view.workers,b=view.browser;
+      if(!c||!j||!n||!w||!b||!rows(c.recent,c.total)||!rows(j.recent,j.total)||
+        !rows(n.recent,n.total)||!rows(w.recent,w.retained)||!rows(b.archived_recent,b.archived_retained)||
+        !decimal(w.high_watermark)||!count(w.active)||w.active>w.retained||
+        typeof n.managed!=="boolean"||typeof n.awaiting_answer!=="boolean"||
+        !(b.current===null||enrollment(b.current))||
+        b.archived_recent.some(row=>!enrollment(row))||
+        c.recent.some(row=>!count(row?.index)||row.index===0||!timestamp(row.at))||
+        j.recent.some(row=>!row||!jobId(row.job_id)||row.job_id===null||typeof row.has_retained_receipt!=="boolean")||
+        n.recent.some(row=>!row||!count(row.number)||!timestamp(row.started_at)||!timestamp(row.ended_at)||
+          !jobId(row.job_id)||!phase(row.phase)||!bounded(row.outcome))||
+        !(n.active===null||(n.active&&count(n.active.number)&&timestamp(n.active.started_at)&&jobId(n.active.job_id)&&phase(n.active.phase)))||
+        w.recent.some(row=>!row||!decimal(row.sequence)||!bounded(row.worker)||!bounded(row.phase)||
+          !(row.follow_up_of===null||decimal(row.follow_up_of))||
+          typeof row.has_profile!=="boolean"||typeof row.has_retained_proof!=="boolean"))
+        throw Error("Invalid retained session records");
+      const events=b.events;
+      if(!events||events.goal_id!==goal.id||!decimal(events.next_after)||!decimal(events.high_watermark)||
+        typeof events.history_gap!=="boolean"||typeof events.has_more!=="boolean"||
+        !Array.isArray(events.events)||events.events.length>16)throw Error("Invalid session event page");
+      let previous=0n;
+      for(const row of events.events){
+        if(!row||row.goal!==goal.id||!decimal(row.sequence)||BigInt(row.sequence)<=previous||
+          BigInt(row.sequence)>BigInt(events.next_after)||!timestamp(row.at)||!bounded(row.kind))
+          throw Error("Invalid session event row");
+        previous=BigInt(row.sequence);
+      }
+      const group=(heading,lines)=>{
+        add(result,"h4",heading);
+        const list=add(result,"ul","");
+        for(const line of lines)add(list,"li",line);
+        if(!lines.length)add(list,"li","No retained records");
+      };
+      const date=at=>new Date(at*1000).toLocaleString();
+      status.textContent="Goal revision "+view.revision+" · "+view.state+" · updated "+date(view.updated_at)+". Refresh explicitly for current state.";
+      group("Native iterations ("+n.total+")",[
+        ...(n.active?["Active iteration #"+n.active.number+" · "+(n.active.phase||"running")]:[]),
+        ...n.recent.map(row=>"#"+row.number+" · "+row.outcome+" · "+date(row.ended_at)+(row.job_id?" · job "+row.job_id:""))]);
+      if(n.awaiting_answer)add(result,"p","Native execution awaits operator input.");
+      group("Worker assignments ("+w.retained+" retained)",w.recent.map(row=>
+        "#"+row.sequence+" · "+row.worker+" · "+row.phase+(row.follow_up_of?" · follows #"+row.follow_up_of:"")));
+      group("Browser enrollments",[
+        ...(b.current?["Current: "+b.current.status+" · "+b.current.remaining+" turns left"]:[]),
+        ...b.archived_recent.map(row=>"Archived: "+row.status+" · "+row.remaining+" turns left")]);
+      group("Retained browser transitions",events.events.map(row=>"#"+row.sequence+" · "+row.kind.replaceAll("_"," ")+" · "+date(row.at)));
+      if(events.history_gap||events.has_more)add(result,"p","History is partial. Use browser event replay for cursor-based navigation.");
+      group("Linked jobs ("+j.total+")",j.recent.map(row=>row.job_id+(row.has_retained_receipt?" · retained receipt summary":" · no retained receipt summary")));
+      group("Goal checkpoints ("+c.total+")",c.recent.map(row=>"#"+row.index+" · "+date(row.at)));
+    }catch(error){result.replaceChildren();status.textContent=error.message||"Session history unavailable.";}
+    finally{pending=false;button.disabled=false;timeline.disabled=false;}
+  };
+  timeline.onclick=async()=>{
+    if(pending)return;
+    pending=true;button.disabled=true;timeline.disabled=true;result.replaceChildren();
+    status.textContent="Reading chronological events…";
+    try{
+      const view=await request("goal-session/timeline?goal_id="+encodeURIComponent(goal.id));
+      if(view?.goal_id!==goal.id||typeof view.older_retained!=="boolean"||
+        !Array.isArray(view.events)||view.events.length>32||
+        view.events.some((row,i)=>!row||!timestamp(row.at)||
+          i>0&&row.at<view.events[i-1].at||!decimal(row.sequence)||
+          !["goal","checkpoint","native","browser"].includes(row.source)||!bounded(row.kind)))
+        throw Error("Invalid session timeline");
+      const list=add(result,"ol","");
+      for(const row of view.events)add(list,"li",new Date(row.at*1000).toLocaleString()+
+        " · "+row.source+" · "+row.kind.replaceAll("_"," "));
+      status.textContent=view.older_retained?"Showing the latest 32 events.":"Showing timestamped goal, checkpoint, native and browser events.";
+    }catch(error){result.replaceChildren();status.textContent=error.message||"Session timeline unavailable.";}
+    finally{pending=false;button.disabled=false;timeline.disabled=false;}
+  };
+}
+
+function renderBrowserControls(parent, goal) {
+  if (remote || goal.client_continuation?.driver !== "client") return;
+  const section = add(parent, "section", "");
+  add(section, "h3", "Browser continuation");
+  add(section, "p", "Use the Veyl Goal Companion extension in your existing authorized ChatGPT session. No separate model API key.");
+  const status = add(section, "p", "Inspect the current enrollment.");
+  status.setAttribute("role", "status");
+  const ticket = add(section, "input", "");
+  ticket.readOnly = true;
+  ticket.hidden = true;
+  ticket.setAttribute("aria-label", "Prepared goal ticket");
+  const refresh = add(section, "button", "Inspect browser status");
+  refresh.type = "button";
+  const pause = add(section,"button","Pause browser continuation");pause.type="button";
+  const resume = add(section,"button","Resume paused continuation");resume.type="button";
+  const stop = add(section, "button", "Stop browser continuation");
+  stop.type = "button";
+  const release=add(section,"button","Reconcile generation slot");release.type="button";
+  release.onclick=()=>{
+    if(confirm("Confirm the provider has no active generation for this conversation. This frees capacity only; it does not replay or refund the reserved turn. Pause or stop first."))
+      void perform(async()=>{await request("goal-browser",{action:"release_generation",goal_id:goal.id,confirm:true});return inspect();});
+  };
+  const recovery=add(section,"section","");
+  add(recovery,"h4","Recovery and recent transitions");
+  const reason=add(recovery,"p","Inspect browser status to see durable recovery information.");
+  reason.setAttribute("role","status");
+  const timeline=add(recovery,"ol","");
+  const replay=add(recovery,"section","");
+  add(replay,"h4","Retained browser event history");
+  const replayStatus=add(replay,"p","Read a bounded page of durable browser transitions. No live polling.");
+  replayStatus.setAttribute("role","status");
+  const replayFirst=add(replay,"button","Read retained events");replayFirst.type="button";
+  const replayNext=add(replay,"button","Read next event page");replayNext.type="button";replayNext.disabled=true;
+  const replayList=add(replay,"ol","");
+  let replayCursor=null,replayPending=false;
+  const validCursor=value=>typeof value==="string"&&/^(0|[1-9][0-9]{0,19})$/.test(value)&&BigInt(value)<=18446744073709551615n;
+  const readReplay=async after=>{
+    if(replayPending||!validCursor(after))return;
+    replayPending=true;replayFirst.disabled=true;replayNext.disabled=true;
+    replayStatus.textContent="Reading retained events…";
+    try{
+      const page=await request("goal-browser?view=events&goal_id="+encodeURIComponent(goal.id)+"&after="+after+"&limit=16");
+      if(!page||page.goal_id!==goal.id||!Array.isArray(page.events)||page.events.length>16||
+         !validCursor(page.next_after)||!validCursor(page.high_watermark)||
+         (page.retained_from!==null&&!validCursor(page.retained_from))||
+         BigInt(page.next_after)<BigInt(after)||BigInt(page.high_watermark)<BigInt(page.next_after)||
+         typeof page.has_more!=="boolean"||typeof page.history_gap!=="boolean")throw Error("Invalid event replay page");
+      let previous=BigInt(after);
+      for(const event of page.events){
+        if(!event||event.goal!==goal.id||!validCursor(event.sequence)||BigInt(event.sequence)<=previous||
+           BigInt(event.sequence)>BigInt(page.next_after)||!Number.isSafeInteger(event.at)||event.at<=0||
+           typeof event.kind!=="string"||!Number.isInteger(event.remaining)||event.remaining<0||event.remaining>32||
+           (event.park_reason!==undefined&&typeof event.park_reason!=="string"))throw Error("Invalid event replay page");
+        previous=BigInt(event.sequence);
+      }
+      if(page.has_more&&(page.events.length!==16||previous!==BigInt(page.next_after)))throw Error("Invalid event replay cursor");
+      replayList.replaceChildren();
+      for(const event of page.events){
+        add(replayList,"li","#"+event.sequence+" · "+new Date(event.at*1000).toLocaleString()+" · "+
+          event.kind.replaceAll("_"," ")+(event.park_reason?": "+event.park_reason.replaceAll("_"," "):"")+" · "+event.remaining+" turns left");
+      }
+      replayCursor=page.next_after;
+      replayStatus.textContent=(page.history_gap?"Older events have rolled out; history may be incomplete. ":"")+
+        (page.events.length?page.events.length+" retained events. ":"No newer retained events. ")+
+        (page.has_more?"More retained events available. ":"")+"Cursor "+replayCursor+".";
+    }catch(error){replayCursor=null;replayList.replaceChildren();replayStatus.textContent=error.message||"Event replay unavailable. Read from beginning.";}
+    finally{replayPending=false;replayFirst.disabled=false;replayNext.disabled=replayCursor===null;}
+  };
+  replayFirst.onclick=()=>readReplay("0");
+  replayNext.onclick=()=>{if(replayCursor!==null)return readReplay(replayCursor);};
+  const liveEvents=add(recovery,"section","");
+  add(liveEvents,"h4","Live browser transitions");
+  const liveStatus=add(liveEvents,"p","Open a live stream only when needed. Closing or leaving this goal stops the connection.");
+  liveStatus.setAttribute("role","status");
+  const startLive=add(liveEvents,"button","Follow live events");startLive.type="button";
+  const stopLive=add(liveEvents,"button","Stop live events");stopLive.type="button";stopLive.disabled=true;
+  const liveList=add(liveEvents,"ol","");
+  let liveCursor=browserEventResume?.goal===goal.id?browserEventResume.cursor:"0",liveGap=false;
+  const rememberCursor=cursor=>{
+    liveCursor=cursor;
+    browserEventResume={goal:goal.id,cursor};
+  };
+  startLive.onclick=()=>{
+    if(typeof EventSource!=="function"||!validCursor(liveCursor)){
+      liveStatus.textContent="Live events unavailable.";return;
+    }
+    closeBrowserEvents();
+    if(liveCursor==="0"&&replayCursor!==null)rememberCursor(replayCursor);
+    let source;
+    try{
+      source=new EventSource(api+"goal-browser/events/stream?goal_id="+encodeURIComponent(goal.id)+"&after="+liveCursor+"&limit=16");
+    }catch(error){liveStatus.textContent=error.message||"Live events unavailable.";return;}
+    startLive.disabled=true;stopLive.disabled=false;
+    liveStatus.textContent="Connecting from cursor "+liveCursor+"…";
+    browserEventStream={source,finish:message=>{
+      liveStatus.textContent=message+" Resume from cursor "+liveCursor+".";
+      startLive.disabled=false;stopLive.disabled=true;
+    }};
+    const current=()=>browserEventStream?.source===source;
+    const fail=()=>{if(current())closeBrowserEvents("Invalid live event; disconnected.");};
+    const decode=event=>{try{return JSON.parse(event.data);}catch{return null;}};
+    const connected=()=>{liveStatus.textContent=(liveGap?"Earlier history may be incomplete. ":"")+"Live at cursor "+liveCursor+".";};
+    source.addEventListener("browser_transition",event=>{
+      if(!current())return;
+      const row=decode(event);
+      if(!row||row.goal!==goal.id||!validCursor(row.sequence)||event.lastEventId!==row.sequence||
+         BigInt(row.sequence)<=BigInt(liveCursor)||!Number.isSafeInteger(row.at)||row.at<=0||
+         typeof row.kind!=="string"||!Number.isInteger(row.remaining)||row.remaining<0||row.remaining>32||
+         (row.park_reason!==undefined&&typeof row.park_reason!=="string")){fail();return;}
+      rememberCursor(row.sequence);
+      add(liveList,"li","#"+row.sequence+" · "+row.kind.replaceAll("_"," ")+" · "+row.remaining+" turns left");
+      if(liveList.children.length>128)liveList.firstElementChild.remove();
+      connected();
+    });
+    source.addEventListener("cursor",event=>{
+      if(!current())return;
+      const row=decode(event);
+      if(!row||!validCursor(row.next_after)||!validCursor(row.high_watermark)||
+        event.lastEventId!==row.next_after||BigInt(row.next_after)<BigInt(liveCursor)||
+        BigInt(row.high_watermark)<BigInt(row.next_after)||typeof row.history_gap!=="boolean"||
+        typeof row.has_more!=="boolean"){fail();return;}
+      rememberCursor(row.next_after);
+      liveGap=liveGap||row.history_gap;
+      connected();
+    });
+    source.addEventListener("history_gap",event=>{
+      if(!current())return;
+      const row=decode(event);
+      if(!row||!validCursor(row.retained_from)){fail();return;}
+      liveGap=true;connected();
+    });
+    source.addEventListener("end",event=>{
+      if(!current())return;
+      const row=decode(event);
+      closeBrowserEvents("Stream ended: "+(typeof row?.reason==="string"?row.reason:"unknown")+".");
+    });
+    // Explicit reconnect only: a revoked or unavailable session cannot
+    // create an unbounded automatic EventSource retry loop.
+    source.onerror=()=>{if(current())closeBrowserEvents("Live connection closed.");};
+  };
+  stopLive.onclick=()=>closeBrowserEvents();
+  const organization = add(section,"section","");
+  organization.hidden = true;
+  add(organization,"h4","Local project group");
+  const groupStatus=add(organization,"p","");
+  groupStatus.setAttribute("role","status");
+  const groupName=add(organization,"textarea","");
+  groupName.rows=1;groupName.maxLength=120;groupName.setAttribute("aria-label","Project group name");
+  const moveGroup=add(organization,"button","Move to group");
+  const clearGroup=add(organization,"button","Remove from group");
+  const undoGroup=add(organization,"button","Undo group change");
+  for(const button of [moveGroup,clearGroup,undoGroup]){button.type="button";button.disabled=true;}
+  let groupSnapshot=null;
+  const describeGroup=result=>{
+    const o=result?.organization;
+    groupSnapshot=null;
+    organization.hidden=true;
+    for(const button of [moveGroup,clearGroup,undoGroup])button.disabled=true;
+    if(!o||!/^g-p-[0-9a-f]{32}$/.test(result.project_scope||"")||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(result.conversation||"")||
+      !Number.isSafeInteger(o.revision)||o.revision<0||
+      (o.group!==null&&typeof o.group!=="string")||typeof o.undo_available!=="boolean")return;
+    organization.hidden=false;
+    groupStatus.textContent=o.group===null?"Ungrouped":"Group: "+o.group;
+    groupName.value=o.group||"";
+    if(result.status==="uncertain")return;
+    groupSnapshot={conversation:result.conversation,project_scope:result.project_scope,revision:o.revision};
+    moveGroup.disabled=false;clearGroup.disabled=o.group===null;undoGroup.disabled=!o.undo_available;
+  };
+  const outbox=add(section,"section","");
+  outbox.hidden=true;
+  add(outbox,"h4","Queued operator input");
+  const outboxStatus=add(outbox,"p","");
+  outboxStatus.setAttribute("role","status");
+  add(outbox,"p","Queued text is added to authorized turns in order. After a goal checkpoint, review the current goal and confirm the remaining inputs before they can be used.");
+  const outboxText=add(outbox,"textarea","");
+  outboxText.rows=3;outboxText.maxLength=2048;outboxText.setAttribute("aria-label","Next continuation input");
+  const queueInput=add(outbox,"button","Append operator input");queueInput.type="button";
+  const cancelInput=add(outbox,"button","Cancel next input");cancelInput.type="button";
+  const confirmInputs=add(outbox,"button","Confirm remaining inputs");confirmInputs.type="button";
+  let outboxSnapshot=null;
+  const describeOutbox=result=>{
+    outboxSnapshot=null;outbox.hidden=true;
+    queueInput.disabled=true;cancelInput.disabled=true;confirmInputs.disabled=true;
+    const row=result?.outbox;
+    if(!row||!validCursor(row.revision)||!validCursor(row.goal_revision)||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.conversation)||
+      !["empty","queued","stale","reserved","delivered"].includes(row.phase)||
+      !Number.isSafeInteger(row.bytes)||row.bytes<0||row.bytes>2048||
+      !Number.isSafeInteger(row.pending_count)||row.pending_count<0||row.pending_count>8||
+      typeof row.can_append!=="boolean"||typeof row.can_cancel!=="boolean"||
+      typeof row.can_revalidate!=="boolean")return;
+    outbox.hidden=false;
+    outboxStatus.textContent=row.pending_count+" pending · "+row.phase+
+      (row.bytes?" · "+row.bytes+" bytes":"");
+    outboxSnapshot={conversation:row.conversation,revision:row.revision,goal_revision:row.goal_revision};
+    queueInput.disabled=!row.can_append;cancelInput.disabled=!row.can_cancel;
+    confirmInputs.disabled=!row.can_revalidate;
+  };
+  const changeInput=async change=>{
+    if(pending||!outboxSnapshot)return;
+    const prompts={
+      append:"Append this text to the authorized turns for this conversation?",
+      cancel:"Cancel the next unsent input?",
+      revalidate:"Confirm the remaining queued inputs for the current goal revision?"
+    };
+    if(!confirm(prompts[change.kind]))return;
+    const snapshot=outboxSnapshot;
+    describeOutbox(null);
+    await perform(async()=>{
+      await request("goal-browser",{action:"outbox",goal_id:goal.id,...snapshot,change,confirm:true});
+      if(change.kind==="append")outboxText.value="";
+      return inspect();
+    });
+  };
+  queueInput.onclick=()=>{
+    if(queueInput.disabled)return;
+    const text=String(outboxText.value||"");
+    if(!text.trim()||new TextEncoder().encode(text).length>2048){
+      outboxStatus.textContent="Enter 1–2048 UTF-8 bytes of input.";return;
+    }
+    return changeInput({kind:"append",text});
+  };
+  cancelInput.onclick=()=>{if(!cancelInput.disabled)return changeInput({kind:"cancel"});};
+  confirmInputs.onclick=()=>{if(!confirmInputs.disabled)return changeInput({kind:"revalidate"});};
+  const describe = result => {
+    describeOutbox(result);
+    describeGroup(result);
+    const parts = [result.status.replaceAll("_", " ")];
+    if (Number.isInteger(result.remaining)) parts.push("Remaining turns: " + result.remaining);
+    if(result.generation_held)parts.push("Generation slot held");
+    if(result.generation_waiting)parts.push("Waiting for generation slot");
+    if (Number.isSafeInteger(result.deadline)) parts.push("Deadline: " + new Date(result.deadline * 1000).toLocaleString());
+    if (result.conversation && result.status !== "prepared") parts.push("Conversation: " + result.conversation);
+    if (result.status === "prepared") parts.push("Paste the ticket into Veyl Goal Companion and select Launch prepared goal.");
+    status.textContent = parts.join(" · ");
+    ticket.hidden = !result.ticket;
+    ticket.value = result.ticket || "";
+    timeline.replaceChildren();
+    const view=result.recovery;
+    if(!view){reason.textContent="No recorded recovery state.";return;}
+    const parts2=[String(view.reason||"unknown").replaceAll("_"," ")];
+    if(Number.isSafeInteger(view.age_seconds))parts2.push("Last transition "+view.age_seconds+" seconds ago");
+    if(view.receipt_recovery_available)parts2.push("Open the enrolled tab and use Recover missing send receipt. Exact proof required; no resend.");
+    if(view.last_reported_park)parts2.push("Last reported browser park: "+view.last_reported_park.replaceAll("_"," "));
+    if(view.rotation_recovery_available)parts2.push("Open the actual destination tab and select Recover missing rotation receipt. Exact first message required; no resend.");
+    if(view.history_truncated)parts2.push("Older diagnostic events have rolled out; receipts are retained separately.");
+    reason.textContent=parts2.join(" · ");
+    for(const event of (view.timeline||[]).slice().reverse()){
+      add(timeline,"li",new Date(event.at*1000).toLocaleString()+" · "+event.kind.replaceAll("_"," ")+(event.park_reason?": "+event.park_reason.replaceAll("_"," "):"")+" · "+event.remaining+" turns left");
+    }
+
+  };
+  let pending = false;
+  const perform = async operation => {
+    if (pending) return;
+    pending = true;
+    try { describe(await operation()); }
+    catch (error) { status.textContent = error.message || "Browser control unavailable"; }
+    finally { pending = false; }
+  };
+  const inspect = () => request("goal-browser?goal_id=" + encodeURIComponent(goal.id));
+  const organize=change=>{
+    if(pending||!groupSnapshot)return;
+    if(!confirm("Change only this conversation's local project group? Provider project and continuation authority are unchanged."))return;
+    const snapshot=groupSnapshot;
+    describeGroup(null);
+    void perform(async()=>{
+      await request("goal-browser",{action:"organize",goal_id:goal.id,...snapshot,change,confirm:true});
+      return inspect();
+    });
+  };
+  moveGroup.onclick=()=>{
+    const group=String(groupName.value||"").trim();
+    if(!group||[...group].length>60||/[\x00-\x1f\x7f-\x9f]/.test(group)){
+      groupStatus.textContent="Enter a valid group name of 1–60 characters.";return;
+    }
+    organize({kind:"move",group});
+  };
+  clearGroup.onclick=()=>organize({kind:"clear"});
+  undoGroup.onclick=()=>organize({kind:"undo"});
+  refresh.onclick = () => {describeGroup(null);return perform(inspect);};
+  pause.onclick=()=>{
+    if(confirm("Pause future browser turns? Already authorized sends and MCP jobs may finish."))
+      void perform(async()=>{await request("goal-browser",{action:"pause",goal_id:goal.id,confirm:true});return inspect();});
+  };
+  resume.onclick=()=>{
+    if(confirm("Resume the existing budget and deadline? Start the extension in the enrolled tab if parked."))
+      void perform(async()=>{
+        const result=await request("goal-browser",{action:"resume",goal_id:goal.id,confirm:true});
+        if(result.status==="active_limit_reached"||result.status==="policy_changed"||result.status==="goal_not_actionable")return result;
+        return inspect();
+      });
+  };
+
+  stop.onclick = () => {
+    if (confirm("Stop browser continuation for this goal? Existing MCP jobs are not cancelled."))
+      void perform(async () => { await request("goal-browser", {action:"stop",goal_id:goal.id,confirm:true}); return inspect(); });
+  };
+  if (["completed","failed","cancelled","paused","blocked"].includes(goal.state)) return;
+  const field = (label, type, value) => {
+    const wrapper = add(section, "label", label + " ");
+    const input = add(wrapper, "input", "");
+    input.type = type; input.value = value;
+    return input;
+  };
+  const conversation = field("Existing conversation URL or UUID", "text", "");
+  const turns = field("Maximum continuation turns", "number", "8");
+  turns.min = 1; turns.max = 32;
+  const minutes = field("Time budget (minutes)", "number", "30");
+  minutes.min = 1; minutes.max = 240;
+  const compact = field("Rotate after turns (0 = off)", "number", "3");
+  compact.min = 0; compact.max = 32;
+  add(section,"p","Recognized project IDs can rotate only through a visible link to the same project. Otherwise set rotation to 0.");
+  const enroll = action => {
+    const n = Number(turns.value), seconds = Number(minutes.value)*60, rotation = Number(compact.value);
+    if (!Number.isInteger(n) || n<1 || n>32 || !Number.isInteger(seconds) || seconds<60 || seconds>14400 || !Number.isInteger(rotation) || rotation<0 || rotation>32) {
+      status.textContent = "Check the turn, time and rotation budgets."; return;
+    }
+    const body = {action,goal_id:goal.id,turns:n,seconds,compact_every:rotation || null,confirm:true};
+    if (action==="arm") {
+      const raw = conversation.value.trim();
+      const match = raw.match(/^https:\/\/chatgpt\.com(?:\/g\/(g-[A-Za-z0-9_-]{1,160}))?\/c\/([0-9a-f-]+)\/?$/);
+      const id = match ? match[2] : raw;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+        status.textContent = "Enter an existing ChatGPT conversation or project conversation URL, or UUID."; return;
+      }
+      if (match?.[1] && rotation !== 0 && !/^g-p-[0-9a-f]{32}(?:-[A-Za-z0-9_-]+)?$/.test(match[1])) {
+        status.textContent = "Unrecognized project ID. Set rotation to 0 before enrolling."; return;
+      }
+      body.conversation = match?.[1] ? raw : id;
+    }
+    if (!confirm("Authorize this goal for up to " + n + " browser turns? Start or launch explicitly in the extension.")) return;
+    void perform(async () => {
+      await request("goal-browser",body);
+      return inspect();
+    });
+  };
+  const arm = add(section,"button","Enroll existing conversation");
+  arm.type = "button"; arm.onclick = () => enroll("arm");
+  const prepare = add(section,"button","Prepare fresh chat");
+  prepare.type = "button"; prepare.onclick = () => enroll("prepare");
+  add(section,"p","Existing sessions are never replaced automatically. Inspect and stop the previous enrollment before creating a new one.");
+  const capacity=add(section,"p","Inspect global active-chat capacity.");capacity.setAttribute("role","status");
+  const cap=field("Maximum active browser enrollments (1–8)","number","8");cap.min=1;cap.max=8;
+  const inspectCap=add(section,"button","Inspect chat capacity");inspectCap.type="button";
+  const setCap=add(section,"button","Set active-chat limit");setCap.type="button";setCap.disabled=true;
+  const generation=field("Concurrent automatic generations (0 = off, 1–8)","number","0");
+  generation.min=0;generation.max=8;
+  const setGeneration=add(section,"button","Set generation limit");setGeneration.type="button";setGeneration.disabled=true;
+  const showCap=result=>{capacity.textContent="Active: "+result.active+" / "+result.active_limit+
+    " · Retained enrollments: "+result.enrolled+" / "+result.enrollment_limit+
+    " · Generation slots: "+result.generations_held+" / "+(result.generation_limit||"off")+
+    " · Waiting: "+result.generations_waiting;
+    cap.value=String(result.active_limit);generation.value=String(result.generation_limit);setCap.disabled=false;setGeneration.disabled=false;};
+  inspectCap.onclick=async()=>{try{showCap(await request("goal-browser"));}catch(error){capacity.textContent=error.message;}};
+  setCap.onclick=async()=>{
+    const n=Number(cap.value);
+    if(!Number.isInteger(n)||n<1||n>8){capacity.textContent="Enter a limit of 1–8.";return;}
+    if(!confirm("Set the shared active-enrollment limit to "+n+"?"))return;
+    setCap.disabled=true;
+    try{showCap(await request("goal-browser",{action:"set_capacity",active_limit:n,confirm:true}));}
+    catch(error){capacity.textContent=error.message;setCap.disabled=false;}
+  };
+  setGeneration.onclick=async()=>{
+    const n=Number(generation.value);
+    if(!Number.isInteger(n)||n<0||n>8){capacity.textContent="Enter a limit of 0–8.";return;}
+    if(!confirm("Set the limit for new automatic Veyl generations? Held slots cannot be disabled or silently discarded."))return;
+    setGeneration.disabled=true;
+    try{showCap(await request("goal-browser",{action:"set_generation_limit",generation_limit:n,confirm:true}));}
+    catch(error){capacity.textContent=error.message;setGeneration.disabled=false;}
+  };
+  add(section,"p","Enable the generation queue before the first automatic send. It bounds Veyl-originated turns, not manual provider chats. Missing receipts retain their slot until reconciled. Waiting tabs must stay visible and may lose their queue position when idle.");
+
+
+}
+function renderWorkerControls(parent, goal) {
+  if (remote || !["pending","running"].includes(goal.state)) return;
+  const section=add(parent,"section","");
+  add(section,"h3","Independent workers");
+  add(section,"p","Offer a bounded task to an existing distinct Standard MCP client. No account creation, permission inheritance or automatic model launch.");
+  const status=add(section,"p","Inspect eligible workers.");
+  status.setAttribute("role","status");
+  const refresh=add(section,"button","Find eligible workers");refresh.type="button";
+  const worker=add(add(section,"label","Worker "),"select","");
+  worker.setAttribute("aria-label","Worker identity");
+  const message=add(add(section,"label","Task context "),"textarea","");
+  message.maxLength=1024;message.rows=3;
+  const profile=add(add(section,"label","Configured job profile (optional) "),"input","");
+  profile.maxLength=128;profile.placeholder="Leave blank for context-only offer";
+  const followUp=add(add(section,"label","Follow up acknowledged assignment (optional sequence) "),"input","");
+  followUp.type="number";followUp.min="1";followUp.step="1";
+  followUp.placeholder="Leave blank for an independent assignment";
+  const submit=add(section,"button","Offer task");submit.type="button";submit.disabled=true;
+  const offers=add(section,"ul","");
+  offers.setAttribute("aria-label","Recent worker offers");
+  const familySection=add(section,"section","");
+  familySection.hidden=true;
+  let pending=false,revision=null,catalogRevision=null;
+  const inspect=()=>request("goal-worker?goal_id="+encodeURIComponent(goal.id));
+  function setFamilyStatus(result) {
+    familySection.replaceChildren();
+    const catalog=result.families;
+    catalogRevision=null;
+    familySection.hidden=true;
+    if(!catalog||!Number.isSafeInteger(catalog.revision)||catalog.revision<0||
+       !Array.isArray(catalog.entries)||catalog.entries.length>16)return;
+    catalogRevision=catalog.revision;
+    familySection.hidden=false;
+    add(familySection,"h4","Reusable worker families");
+    add(familySection,"p","Reserve existing distinct Standard clients for this owner and workspace. Limits count active assignments across goals; no provider accounts or credentials are created.");
+    const names=add(familySection,"ul","");
+    const select=add(add(familySection,"label","Family "),"select","");
+    const label=add(add(familySection,"label","Family name "),"input","");
+    label.maxLength=120;
+    const members=add(add(familySection,"label","Worker IDs (comma separated) "),"input","");
+    members.maxLength=1056;
+    const limit=add(add(familySection,"label","Concurrent assignments "),"input","");
+    limit.type="number";limit.min="1";limit.max="3";limit.value="1";
+    const save=add(familySection,"button","Save worker family");save.type="button";
+    const remove=add(familySection,"button","Remove idle family");remove.type="button";
+    const route=add(familySection,"button","Offer to idle family member");route.type="button";
+    const rows=catalog.entries.filter(f=>typeof f?.name==="string"&&Array.isArray(f.members)&&
+      Number.isSafeInteger(f.available)&&Number.isSafeInteger(f.active)&&Number.isSafeInteger(f.limit));
+    for(const f of rows){
+      add(names,"li",f.name+" · "+f.active+"/"+f.limit+" active · "+f.available+" available · "+f.members.join(", "));
+      const option=add(select,"option",f.name);option.value=f.name;
+    }
+    const selected=()=>rows.find(f=>f.name===select.value);
+    select.onchange=()=>{
+      const f=selected();
+      if(!f)return;
+      label.value=f.name;members.value=f.members.join(", ");limit.value=String(f.limit);
+      remove.disabled=f.active!==0;
+      route.disabled=!result.available||f.available===0;
+    };
+    remove.disabled=!rows.length;
+    route.disabled=!result.available||!rows.some(f=>f.available>0);
+    const change=async payload=>{
+      if(pending||!Number.isSafeInteger(catalogRevision)||!Number.isSafeInteger(revision))return;
+      if(!confirm("Confirm local worker family change? Existing client grants will not change."))return;
+      pending=true;save.disabled=true;remove.disabled=true;route.disabled=true;submit.disabled=true;
+      try{
+        await request("goal-worker",{action:"family_change",goal_id:goal.id,catalog_revision:catalogRevision,
+          change:payload,confirm:true});
+        setStatus(await inspect());
+      }catch(error){revision=null;catalogRevision=null;status.textContent=error.message||"Family change failed. Inspect again.";}
+      finally{pending=false;}
+    };
+    save.onclick=()=>{
+      const name=label.value.trim(),ids=members.value.split(",").map(x=>x.trim()),capacity=Number(limit.value);
+      if(!name||[...name].length>60||ids.length>8||ids.some(id=>!id||id.length>128)||
+         new Set(ids).size!==ids.length||!Number.isSafeInteger(capacity)||capacity<1||capacity>Math.min(3,ids.length)){
+        status.textContent="Enter a name, distinct eligible worker IDs, and a valid limit (1–3).";return;
+      }
+      return change({kind:"set",name,members:ids,limit:capacity});
+    };
+    remove.onclick=()=>{
+      const f=selected();
+      if(f&&f.active===0)return change({kind:"remove",name:f.name});
+    };
+    route.onclick=async()=>{
+      if(pending||!Number.isSafeInteger(catalogRevision)||!Number.isSafeInteger(revision))return;
+      const f=selected(),context=message.value.trim(),selectedProfile=profile.value.trim();
+      if(!result.available||!f||f.available===0||!context||context.length>1024||followUp.value.trim()){
+        status.textContent="Select an available family and enter task context. Use direct worker offers for explicit follow-ups.";return;
+      }
+      if(!confirm("Offer one task to an idle eligible member of "+f.name+" using its existing grants?"))return;
+      pending=true;route.disabled=true;submit.disabled=true;
+      try{
+        const offered=await request("goal-worker",{action:"family_offer",goal_id:goal.id,revision,
+          family:f.name,catalog_revision:catalogRevision,message:context,profile:selectedProfile||null,confirm:true});
+        message.value="";
+        setStatus(await inspect());
+        status.textContent="Offer #"+offered.sequence+" created for "+offered.worker+". "+status.textContent;
+      }catch(error){revision=null;catalogRevision=null;status.textContent=error.message||"Family offer failed. Inspect again.";}
+      finally{pending=false;}
+    };
+  }
+  const setStatus=result=>{
+    revision=result.revision;
+    worker.replaceChildren();
+    for(const item of result.workers||[]){
+      const option=add(worker,"option",item.id);option.value=item.id;
+    }
+    submit.disabled=!result.available||!(result.workers||[]).length;
+    status.textContent=result.available
+      ? "Remaining worker slots: "+result.capacity+". "+((result.workers||[]).length?"Select a distinct worker.":"No eligible unused worker.")
+      : "Goal unavailable for new worker offers.";
+    setFamilyStatus(result);
+    offers.replaceChildren();
+    for(const offer of result.offers||[]){
+      const item=add(offers,"li","#"+offer.sequence+" · "+offer.worker+" · "+offer.phase+(Number.isSafeInteger(offer.follow_up_of)?" · follows #"+offer.follow_up_of:"")+" ");
+      if(offer.phase!=="offered"&&offer.phase!=="claimed")continue;
+      const cancel=add(item,"button","Cancel offer #"+offer.sequence);
+      cancel.type="button";
+      cancel.onclick=async()=>{
+        if(pending||!Number.isSafeInteger(revision))return;
+        if(!confirm("Cancel offer #"+offer.sequence+" to "+offer.worker+"?"))return;
+        pending=true;cancel.disabled=true;submit.disabled=true;
+        try{
+          await request("goal-worker",{action:"cancel",goal_id:goal.id,revision,
+            sequence:offer.sequence,confirm:true});
+          setStatus(await inspect());
+          status.textContent="Offer #"+offer.sequence+" cancelled. "+status.textContent;
+        }catch(error){revision=null;status.textContent=error.message||"Cancellation unavailable. Inspect again.";}
+        finally{pending=false;}
+      };
+    }
+  };
+  refresh.onclick=async()=>{
+    if(pending)return;
+    pending=true;submit.disabled=true;
+    try{setStatus(await inspect());}
+    catch(error){revision=null;status.textContent=error.message||"Worker discovery unavailable";}
+    finally{pending=false;}
+  };
+  submit.onclick=async()=>{
+    if(pending||submit.disabled||!Number.isSafeInteger(revision))return;
+    const context=message.value.trim(),name=worker.value,selectedProfile=profile.value.trim();
+    if(!name||!context||context.length>1024){status.textContent="Select a worker and enter task context.";return;}
+    const prior=followUp.value.trim();
+    const sequence=prior===""?null:Number(prior);
+    if(prior!==""&&(!/^[1-9][0-9]*$/.test(prior)||!Number.isSafeInteger(sequence))){
+      status.textContent="Enter a valid acknowledged assignment sequence.";return;
+    }
+    if(!confirm("Offer this task to "+name+(sequence===null?"":" as a follow-up to #"+sequence)+" using its own existing grants?"))return;
+    pending=true;submit.disabled=true;
+    try{
+      const result=await request("goal-worker",{action:"offer",goal_id:goal.id,revision,
+        worker:name,message:context,profile:selectedProfile||null,...(sequence===null?{}:{follow_up_of:sequence}),confirm:true});
+      status.textContent="Offer #"+result.sequence+" created for "+result.worker+
+        ". The authenticated worker can call worker_inbox with action next.";
+      message.value="";followUp.value="";revision=null;
+    }catch(error){status.textContent=error.message||"Worker offer failed; inspect again.";}
+    finally{pending=false;}
+  };
+}
+function renderGoalSchedule(parent, id) {
+  if(remote)return;
+  const controls=add(parent,"section","");
+  const inspect=add(controls,"button","Inspect schedule");
+  inspect.type="button";
+  const status=add(controls,"p","");
+  status.setAttribute("role","status");
+  const cancel=add(controls,"button","Cancel pending schedule");
+  cancel.type="button";
+  cancel.hidden=true;
+  let token;
+  function render(schedule) {
+    token=undefined;
+    cancel.hidden=true;
+    if(schedule?.scheduled===false){status.textContent="No schedule.";return;}
+    if(schedule?.scheduled!==true||
+      !["pending","claimed","finished","held","missed","cancelled"].includes(schedule.state)||
+      !Number.isSafeInteger(schedule.at)||schedule.at<1)throw Error("Invalid schedule status");
+    status.textContent=schedule.state+" · "+new Date(schedule.at*1000).toLocaleString();
+    if(["pending","claimed"].includes(schedule.state)&&schedule.recurrence?.remaining)
+      status.textContent+=" · "+schedule.recurrence.remaining+" occurrences remaining";
+    if(schedule.state==="pending"&&/^[0-9a-f]{64}$/.test(schedule.token||"")){
+      token=schedule.token;cancel.hidden=false;
+    }
+  }
+  async function load(action) {
+    if(!controls.isConnected||inspect.disabled)return;
+    if(action==="cancel"&&(!token||!confirm("Cancel this pending schedule?")))return;
+    inspect.disabled=cancel.disabled=true;
+    try{
+      const snapshot=action==="cancel"?
+        await request("goal-schedule",{action,goal_id:id,expected:token,confirm:true}):
+        await request("goal-schedule?goal_id="+encodeURIComponent(id));
+      if(controls.isConnected)render(snapshot);
+    }catch(error){
+      if(controls.isConnected){
+        token=undefined;cancel.hidden=true;status.textContent=error.message;
+      }
+    }finally{inspect.disabled=cancel.disabled=false;}
+  }
+  inspect.onclick=()=>load("inspect");
+  cancel.onclick=()=>load("cancel");
+}
 async function showGoal(id, live = false) {
   const generation = ++goalGeneration;
   const goal = await request("goals?goal_id=" + encodeURIComponent(id));
   if (generation !== goalGeneration || live && activeTab !== "goals") return;
-  const renderKey = JSON.stringify([goal.revision, goal.live_state, goal.controller, goal.continuation_hint]);
+  const renderKey = JSON.stringify([goal.revision, goal.live_state, goal.controller, goal.continuation_hint, goal.client_continuation]);
   if (live && renderedGoalRevision === renderKey && goalSelection === id) return;
   if (live && byId("goal-detail").contains(document.activeElement)) return;
   renderedGoalRevision = renderKey;
   goalSelection = id;
   const detail = byId("goal-detail");
+  closeBrowserEvents();
   detail.replaceChildren();
   add(detail, "h2", goal.description);
-  const state = add(detail, "p", (goal.live_state || goal.state) + " · " + goal.owner + " · " + goal.workspace);
+  const state = add(detail, "p", goalDisplayState(goal) + " · " + goal.owner + " · " + goal.workspace);
   state.className = "muted";
-  if (goal.continuation_hint) add(detail, "p", goal.continuation_hint);
+  renderClientContinuation(detail, goal);
+  renderSessionSummary(detail, goal);
+  renderBrowserControls(detail, goal);
+  renderGoalSchedule(detail, id);
+  if (goal.continuation_hint && goal.client_continuation?.driver !== "client") add(detail, "p", goal.continuation_hint);
   const execution = goal.execution;
   if (execution?.active) {
     add(detail, "p", (goal.live_state === "running" ? "Active iteration " : "Unreconciled iteration ") + execution.active.number
       + (execution.active.job_id ? " · Job " + execution.active.job_id.slice(0, 8) : " · No attached receipt"));
   }
   if (execution?.stop_reason) add(detail, "p", execution.stop_reason);
+  if (execution?.human_request) {
+    add(detail, "h3", "Operator question");
+    add(detail, "p", execution.human_request.question);
+    if (execution.human_request.answer !== null) add(detail, "p", "Answer: " + execution.human_request.answer);
+  }
   if (execution?.budget && !execution.stop_reason) {
     add(detail, "p", "Budget through iteration " + execution.budget.through
       + " · deadline " + new Date(execution.budget.deadline * 1000).toLocaleString());
   }
   renderGoalOrchestration(detail, goal);
+  renderWorkerControls(detail, goal);
   if (goal.progress) add(detail, "p", goal.progress);
   if (goal.active_task) {
     const find = tasks => {
@@ -2222,6 +3273,15 @@ async function showGoal(id, live = false) {
     }
   });
   goalItems(detail, "Jobs", goal.jobs, (row, job) => {
+    const proof = goal.job_receipts?.[job];
+    if (proof) {
+      add(row, "p", "Captured receipt · " + proof.state +
+        (proof.exit_code === null ? "" : " · exit " + proof.exit_code));
+      add(row, "p", "Receipt SHA-256: " + proof.receipt_sha256);
+      if (proof.stdout_sha256) add(row, "p", "Recorded stdout SHA-256: " + proof.stdout_sha256);
+      if (proof.output_truncated) add(row, "p", "Output truncated");
+      add(row, "p", "Recorded terminal metadata, not independent acceptance. Logs may have expired.");
+    }
     const button = add(row, "button", "Logs for " + job.slice(0, 8));
     button.title = job;
     button.type = "button";
@@ -2243,3 +3303,4 @@ async function showGoal(id, live = false) {
 }
 byId("goals-refresh").onclick = () => loadGoals(goalPage).catch(goalError);
 byId("goals-next").onclick = () => loadGoals(nextGoalPage).catch(goalError);
+byId("project-overview-refresh").onclick = () => inspectProjectOverview();

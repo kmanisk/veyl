@@ -6,6 +6,7 @@ mod config_import;
 mod cancellation;
 pub(crate) use cancellation::Cancellation;
 mod http;
+pub(crate) use http::system_tls;
 mod oauth;
 mod remote_policy;
 pub(crate) use oauth::Principal as OAuthPrincipal;

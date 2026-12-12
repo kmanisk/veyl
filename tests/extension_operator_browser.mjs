@@ -28,9 +28,10 @@ try {
   const page=await until(async()=>(await(await fetch("http://127.0.0.1:"+port+"/json/list")).json()).find(p=>p.type==="page"),"page");
   ws=new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
-  let serial=0; const pending=new Map(); const exceptions=[];
+  let serial=0; let navEpoch=0; const pending=new Map(); const exceptions=[];
   ws.onmessage=event=>{
     const m=JSON.parse(event.data);
+    if(m.method==="Page.frameNavigated" && !m.params.frame.parentId)navEpoch++;
     if(m.method==="Runtime.exceptionThrown")exceptions.push(m.params.exceptionDetails.text);
     if(m.id&&pending.has(m.id)){const {resolve,reject,timer}=pending.get(m.id);pending.delete(m.id);clearTimeout(timer);if(m.error)reject(Error("CDP command failed"));else resolve(m.result);}
   };
@@ -46,6 +47,7 @@ try {
     return r.result.value;
   }
   await send("Runtime.enable");
+  await send("Page.enable");
   await send("Page.navigate",{url:fixture.url});
   await until(()=>ev("!document.querySelector('#dashboard')?.hidden && !!document.querySelector('[role=tab][aria-selected=true]')"),"pair");
   await ev("document.querySelector('nav a[href=\"#servers\"]').click()");
@@ -54,13 +56,23 @@ try {
   // Approve in the browser, never by calling the backend directly.
   await ev("window.confirm=()=>true");
   async function submit(key,values) {
+    const startEpoch=navEpoch;
     await ev(`extensionAction.value=${JSON.stringify(key)};extensionAction.dispatchEvent(new Event('change'));`);
     const entered=await ev(`${JSON.stringify(values)}.forEach((v,i)=>{const el=byId('extension-input-'+i);el.value=v;el.dispatchEvent(new Event('input'));}); Array.from(byId('extension-fields').querySelectorAll('input,textarea'),x=>x.value)`);
     assert.deepEqual(entered,values,"entered fields");
     assert.equal(await ev("byId('extension-submit').form?.id"),"extension-form");
     await ev("byId('extension-submit').click()");
     try {
-      await until(()=>ev("!extensionBusy && !byId('extension-review').hidden"),key);
+      const done=await until(()=>ev("(!extensionBusy && !byId('extension-review').hidden) ? 'done' : ''").then(v=>v || (navEpoch!==startEpoch ? 'reloaded' : '')),key);
+      if (done==="reloaded") {
+        await until(()=>ev("!document.querySelector('#dashboard')?.hidden && !byId('extension-manager').hidden && byId('extension-inventory').children.length"),"reload dashboard");
+        const preserved=await ev("({action:extensionAction.value,values:Array.from(byId('extension-fields').querySelectorAll('input,textarea'),x=>x.value)})");
+        assert.equal(preserved.action,key,"preserved action across reload");
+        assert.deepEqual(preserved.values,values,"preserved fields across reload");
+        await ev("window.confirm=()=>true");
+        await ev("byId('extension-submit').click()");
+        await until(()=>ev("!extensionBusy && !byId('extension-review').hidden"),key+" after reload");
+      }
     } catch(error) {
       const state=await ev("({status:byId('extension-status').textContent,notice:byId('notice').textContent,busy:extensionBusy,review:byId('extension-review').hidden,disabled:byId('extension-submit').disabled,valid:extensionForm.checkValidity(),fields:Array.from(byId('extension-fields').querySelectorAll('input'),x=>({valid:x.validity.valid,length:x.value.length})),action:extensionAction.value})");
       throw Error(error.message+" "+JSON.stringify(state)+" JS exceptions "+JSON.stringify(exceptions));

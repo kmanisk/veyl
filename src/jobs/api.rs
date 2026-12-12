@@ -502,13 +502,35 @@ impl Jobs {
     }
 
     fn wait_for_end(&self, owner: &str, id: &str, timeout: Duration) -> io::Result<Receipt> {
+        self.wait_for_receipt(owner, id, timeout, |_| false)
+    }
+
+    /// A one-shot SSH helper must survive until the scope has resolved its
+    /// pinned executable and the runner has saved its signed identity.
+    pub(crate) fn confirm_ssh_handoff(&self, owner: &str, id: &str) -> io::Result<Value> {
+        let receipt = self.wait_for_receipt(owner, id, Duration::from_secs(5), |receipt| {
+            receipt.runner.is_some()
+        })?;
+        if receipt.state.active() && receipt.runner.is_none() {
+            return Err(io::Error::from(ErrorKind::TimedOut));
+        }
+        Ok(self.present_status(&receipt))
+    }
+
+    fn wait_for_receipt(
+        &self,
+        owner: &str,
+        id: &str,
+        timeout: Duration,
+        ready: impl Fn(&Receipt) -> bool,
+    ) -> io::Result<Receipt> {
         let deadline = Instant::now() + timeout;
         loop {
             {
                 let _transaction = self.store.lock(false)?;
                 let job = self.store.job(id)?;
                 let receipt = self.owned_receipt(&job, owner)?;
-                if !receipt.state.active() || Instant::now() >= deadline {
+                if !receipt.state.active() || ready(&receipt) || Instant::now() >= deadline {
                     return Ok(receipt);
                 }
             }
@@ -584,6 +606,16 @@ impl Jobs {
         }
         self.reconcile(job, &mut receipt)?;
         Ok(receipt)
+    }
+
+    pub(crate) fn owned_receipt_state(
+        &self,
+        id: &str,
+        owner: &str,
+    ) -> io::Result<mcp_gateway::core::lifecycle::JobState> {
+        let _transaction = self.store.lock(false)?;
+        let job = self.store.job(id)?;
+        Ok(self.owned_receipt(&job, owner)?.state)
     }
 
     /// A detached runner remains responsible for finishing the job after an
@@ -998,7 +1030,11 @@ impl Jobs {
                         || !receipt.goal_pending || receipt.head_tail
                         || receipt.profile != "task_run")
                     || receipt.root != workspace || receipt.cwd != workspace
-                    || !receipt.full || receipt.yolo || receipt.isolated
+                    || receipt.yolo
+                    || !(receipt.full && !receipt.isolated
+                        || binding.is_some() && !receipt.full && receipt.isolated
+                            && receipt.native_authority.is_none() && receipt.confined_authority.is_some() && receipt.broad.is_none()
+                            && receipt.sandbox_roots.is_empty() && !receipt.native_sudo)
                     || receipt.oauth_family || receipt.ephemeral_worktree
                     || receipt.session.is_some() || receipt.oauth.is_some()
                 {

@@ -39,6 +39,8 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_authority: Option<super::session::NativeAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_authority: Option<super::ConfinedAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<super::host::Approval>,
     pub cwd: std::path::PathBuf,
     pub timeout_seconds: u64,
@@ -66,6 +68,8 @@ pub(super) struct Receipt {
     pub goal_binding: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goal_pending: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_goals: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_operation: Option<super::ScopedOperation>,
     pub runner: Option<Identity>,
@@ -101,7 +105,7 @@ pub(super) struct Receipt {
 impl Receipt {
     pub(super) fn goal_binding_matches(&self, expected: &str) -> bool {
         self.goal_binding.as_deref() == Some(expected)
-            && goal_binding(self.native_authority.as_ref(), self.timeout_seconds,
+            && goal_binding(self.native_authority.as_ref(), self.confined_authority.as_ref(), self.timeout_seconds,
                 self.cpu_percent, self.memory_bytes, self.max_output_bytes) == expected
     }
     pub fn status(&self) -> Value {
@@ -122,6 +126,10 @@ impl Receipt {
             "resource_ceilings": super::resources::status(self.resource_ceilings_enforced, self.cpu_percent, self.memory_bytes)
         });
         if self.full { status["execution_mode"] = json!("yolo"); }
+        if self.goal_binding.is_some() && !self.full && self.isolated {
+            status["execution_mode"] = json!("standard");
+            status["confined_goal"] = json!(true);
+        }
         if self.native_sudo { status["native_sudo"] = json!(true); }
         if let Some(host) = &self.host {
             status["privileged"] = json!(true);
@@ -167,11 +175,14 @@ impl Receipt {
 }
 
 pub(super) fn goal_binding(
-    authority: Option<&super::session::NativeAuthority>, timeout: u64,
+    authority: Option<&super::session::NativeAuthority>, confined: Option<&super::ConfinedAuthority>, timeout: u64,
     cpu: u64, memory: u64, output: usize,
 ) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(json!([
-        "veyl-goal-receipt-v1", authority, timeout, cpu, memory, output
-    ]).to_string().as_bytes()))
+    let binding = if let Some(confined) = confined {
+        json!(["veyl-confined-goal-receipt-v1", confined, timeout, cpu, memory, output])
+    } else {
+        json!(["veyl-goal-receipt-v1", authority, timeout, cpu, memory, output])
+    };
+    format!("{:x}", Sha256::digest(binding.to_string().as_bytes()))
 }

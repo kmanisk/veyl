@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """TimeShift integration: real authenticated gateway and protected disposable state."""
 import hashlib
+import hmac
+import time
 import json
 import os
 import unittest
@@ -145,8 +147,13 @@ class TimeShift(unittest.TestCase):
         for i in range(63):
             self.write(f"version {i}")
         self.assertEqual(self.history()["retained"],64)
-        self.denied("write_file",{"path":self.path,"content":"overflow","overwrite":True})
-        self.assertEqual(self.file.read_text(),"version 62")
+        self.write("overflow")
+        history=self.history()
+        self.assertEqual(self.file.read_text(),"overflow")
+        self.assertEqual(history["retained"],64)
+        self.assertEqual(history["archived"],1)
+        self.assertEqual(len(history["checkpoints"]),65)
+        self.assertIn(id,{r["checkpoint"] for r in history["checkpoints"]})
         self.ok("rewind_clear",{"path":self.path,"checkpoint":id,"confirm":True})
         self.write("after clear")
 
@@ -215,7 +222,9 @@ class TimeShift(unittest.TestCase):
         self.assertEqual({k:v for k,v in after[0].items() if k!="timeshift_retention_count"},before[0])
         self.assertEqual(self.history()["retained"],2)
         self.assertEqual(self.history()["limit"],1)
-        self.denied("write_file",{"path":self.path,"content":"overflow","overwrite":True})
+        self.write("overflow")
+        self.assertEqual(self.history()["retained"],1)
+        self.assertEqual(self.history()["archived"],2)
         self.assertEqual(set_limit(2)[0],200)
         self.ok("rewind_clear",{"path":self.path,"checkpoint":checkpoint,"confirm":True})
         self.write("fourth")
@@ -224,6 +233,103 @@ class TimeShift(unittest.TestCase):
         self.session = self.f.connect()
         self.assertEqual(self.history()["limit"],2)
         self.assertEqual(self.history()["retained"],2)
+
+    def test_rollover_stale_paths_and_large_archive_pagination(self):
+        headers=self.f.pair()
+        status,_,body=self.f.request(self.f.admin,"POST","/api/dashboard/clients/grants",
+            {"client":"primary","timeshift_retention_count":2,"confirm":True},**headers)
+        self.assertEqual(status,200,body)
+        parent=self.f.workspace/"obsolete"
+        parent.mkdir()
+        self.ok("write_file",{"path":"obsolete/old.txt","content":"before"})
+        stale=self.ok("rewind",{"path":"obsolete/old.txt","action":"list"})["checkpoints"][0]["checkpoint"]
+        parent.rename(self.f.workspace/"moved-obsolete")
+        self.write("start")
+        for i in range(260):
+            self.write(f"revision {i}")
+        history=self.history()
+        self.assertEqual(history["retained"],2)
+        self.assertEqual(history["archived"],260)
+        self.assertEqual(history["archive_limit"],16384)
+        self.assertEqual(len(history["checkpoints"]),256)
+        cursor=history["next_cursor"]
+        rest=self.ok("rewind",{"path":self.path,"action":"list","cursor":cursor})
+        self.assertEqual(len(rest["checkpoints"]),5)
+        self.assertNotIn("next_cursor",rest)
+        ids=[item["checkpoint"] for item in history["checkpoints"]+rest["checkpoints"]]
+        self.assertEqual(len(set(ids)),261)
+        archive=self.store.parent/("archive-"+self.store.name)
+        self.assertTrue((archive/(stale+".json")).is_file())
+        # Page bounds and invalid cursor are rejected, cross-owner stays private.
+        self.denied("rewind",{"path":self.path,"action":"list","limit":257})
+        self.denied("rewind",{"path":self.path,"action":"list","cursor":"f"*32})
+        first=self.ok("rewind",{"path":self.path,"action":"list","limit":1})
+        self.assertEqual(len(first["checkpoints"]),1)
+        self.assertEqual(first["next_cursor"],first["checkpoints"][0]["checkpoint"])
+        self.assertEqual(self.ok("rewind",{"path":self.path,"action":"list"},other=True)["archived"],0)
+        self.f.stop(self.process)
+        self.process=self.f.start()
+        self.session=self.f.connect()
+        self.assertEqual(self.history()["archived"],260)
+        old=rest["checkpoints"][-1]["checkpoint"]
+        preview=self.ok("rewind",{"path":self.path,"action":"preview","checkpoint":old})
+        self.assertTrue(preview["restorable"])
+        self.ok("rewind_restore",{"path":self.path,"checkpoint":old,
+            "current_checkpoint":preview["current_checkpoint"],"confirm":True})
+        self.assertEqual(self.history()["retained"],2)
+        self.assertEqual(self.history()["archived"],261)
+
+    def test_expiry_only_old_authenticated_archived_records(self):
+        headers=self.f.pair()
+        status,_,body=self.f.request(self.f.admin,"POST","/api/dashboard/clients/grants",
+            {"client":"primary","timeshift_retention_count":1,"confirm":True},**headers)
+        self.assertEqual(status,200,body)
+        for i in range(4): self.write(f"revision {i}")
+        history=self.history()
+        old=[r["checkpoint"] for r in history["checkpoints"] if r["archived"]]
+        self.assertEqual(len(old),3)
+        archive=self.store.parent/("archive-"+self.store.name)
+        key=(self.store/"key").read_bytes()
+        past=int(time.time())-31*86400
+        record=archive/(old[0]+".json")
+        envelope=json.loads(record.read_text())
+        payload=json.loads(envelope["payload"]);payload["at"]=past
+        envelope["payload"]=json.dumps(payload,separators=(",",":"))
+        envelope["mac"]=list(hmac.new(key,envelope["payload"].encode(),hashlib.sha256).digest())
+        record.write_text(json.dumps(envelope));os.utime(record,(past,past))
+        # Old mtime alone is not authority: signed time remains recent.
+        recent=archive/(old[1]+".json");os.utime(recent,(past,past))
+        # Restart to exercise lazy sweep without changing the real host clock.
+        self.f.stop(self.process);self.process=self.f.start();self.session=self.f.connect()
+        self.write("after expiry")
+        self.assertFalse(record.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue((archive/(old[2]+".json")).exists())
+        self.assertEqual(self.history()["archived"],3)
+        self.assertEqual(self.history()["retained"],1)
+        self.assertEqual(self.file.read_text(),"after expiry")
+
+    def test_expiry_refuses_tampered_old_archive(self):
+        headers=self.f.pair()
+        status,_,body=self.f.request(self.f.admin,"POST","/api/dashboard/clients/grants",
+            {"client":"primary","timeshift_retention_count":1,"confirm":True},**headers)
+        self.assertEqual(status,200,body)
+        self.write("second");self.write("third")
+        old=next(r["checkpoint"] for r in self.history()["checkpoints"] if r["archived"])
+        record=self.store.parent/("archive-"+self.store.name)/(old+".json")
+        original=record.read_bytes()
+        envelope=json.loads(original)
+        payload=json.loads(envelope["payload"]);payload["at"]=int(time.time())-31*86400
+        envelope["payload"]=json.dumps(payload,separators=(",",":"))
+        # Intentionally do not update the HMAC.
+        record.write_text(json.dumps(envelope));os.utime(record,(payload["at"],payload["at"]))
+        self.f.stop(self.process);self.process=self.f.start();self.session=self.f.connect()
+        self.denied("write_file",{"path":self.path,"content":"must not publish","overwrite":True})
+        self.assertTrue(record.exists())
+        self.assertEqual(self.file.read_text(),"third")
+        record.write_bytes(original)
+        self.assertEqual(self.history()["archived"],1)
+        self.write("recovered")
 
     def test_missing_signing_key_fails_closed(self):
         self.write("second")

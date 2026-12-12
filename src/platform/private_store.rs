@@ -37,6 +37,37 @@ impl Store {
         Self::open_goal_records(config, "goals.json", 2 * 1024 * 1024)
     }
 
+    /// Share the existing exclusive goal-directory lock; never open a second
+    /// independently locked directory while publishing a browser intent.
+    pub fn goal_browser_records(&self) -> Result<Self, String> {
+        self.goal_records_sibling("browser.json", 64 * 1024)
+    }
+
+    pub fn goal_autonomy_records(&self) -> Result<Self, String> {
+        self.goal_records_sibling("autonomy.json", 4096)
+    }
+
+    pub fn goal_schedule_records(&self) -> Result<Self, String> {
+        self.goal_records_sibling("schedules.json", 256 * 1024)
+    }
+
+    pub fn goal_related_folder_records(&self) -> Result<Self, String> {
+        self.goal_records_sibling("related-folders.json", 256 * 1024)
+    }
+
+    pub fn goal_transcript_records(&self) -> Result<Self, String> {
+        self.goal_records_sibling("transcripts.json", 128 * 1024)
+    }
+
+    fn goal_records_sibling(&self, name: &'static str, limit: usize) -> Result<Self, String> {
+        if self.1 != "goals.json" {
+            return Err("Goal records require the goal registry lock".into());
+        }
+        let fd = rustix::io::fcntl_dupfd_cloexec(&self.0, 3)
+            .map_err(|_| "Cannot share goal registry lock")?;
+        Ok(Self(fd, name, limit))
+    }
+
     pub fn open_goal_autonomy(config: &Path) -> Result<Self, String> {
         Self::open_goal_records(config, "autonomy.json", 4096)
     }
@@ -45,14 +76,27 @@ impl Store {
         Self::open_goal_records(config, "schedules.json", 256 * 1024)
     }
 
+    pub fn open_notifications(config: &Path) -> Result<Self, String> {
+        Self::open_policy_records(config, ".notifications", "notifications.json", 32 * 1024)
+    }
+
     fn open_goal_records(config: &Path, name: &'static str, limit: usize) -> Result<Self, String> {
+        Self::open_policy_records(config, ".goals", name, limit)
+    }
+
+    fn open_policy_records(
+        config: &Path,
+        suffix: &str,
+        name: &'static str,
+        limit: usize,
+    ) -> Result<Self, String> {
         let registry_name = name;
         let parent = config.parent().ok_or("Goal state parent unavailable")?;
         let directory = crate::security::linux_fs::open_operator_dir(parent)
             .map_err(|_| "Goal state parent unavailable")?;
         let mut name = std::ffi::OsString::from(".");
         name.push(config.file_name().ok_or("Goal policy name unavailable")?);
-        name.push(".goals");
+        name.push(suffix);
         match fs::mkdirat(&directory, &name, Mode::from_raw_mode(0o700)) {
             Ok(()) => fs::fsync(&directory).map_err(|_| "Goal state directory sync failed")?,
             Err(rustix::io::Errno::EXIST) => (),
@@ -68,17 +112,33 @@ impl Store {
         {
             return Err("Invalid goal run lock".into());
         }
-        self.controller_guard(&format!("runner-{id}.lock"))
+        self.controller_guard(
+            &format!("runner-{id}.lock"),
+            "Another controller already owns this goal run",
+        )
     }
 
     pub fn goal_autonomy_guard(&self) -> Result<OwnedFd, String> {
         if self.1 != "autonomy.json" {
             return Err("Invalid autonomy controller lock".into());
         }
-        self.controller_guard("autonomy-controller.lock")
+        self.controller_guard(
+            "autonomy-controller.lock",
+            "Another controller already owns this goal run",
+        )
     }
 
-    fn controller_guard(&self, name: &str) -> Result<OwnedFd, String> {
+    pub fn goal_schedule_wait_guard(&self) -> Result<OwnedFd, String> {
+        if self.1 != "schedules.json" {
+            return Err("Invalid schedule dispatcher lock".into());
+        }
+        self.controller_guard(
+            "schedule-dispatcher.lock",
+            "Another schedule waiter owns this policy",
+        )
+    }
+
+    fn controller_guard(&self, name: &str, contention: &str) -> Result<OwnedFd, String> {
         let fd = fs::openat(
             &self.0,
             name,
@@ -95,7 +155,7 @@ impl Store {
             return Err("Unsafe goal run lock".into());
         }
         fs::flock(&fd, fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| "Another controller already owns this goal run")?;
+            .map_err(|_| contention)?;
         Ok(fd)
     }
 
@@ -271,9 +331,20 @@ impl Store {
         if data.len() > self.2 {
             return Err("Registry too large".into());
         }
-        let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "Random failure")?;
-        let temp = format!(".stage-{:032x}", u128::from_le_bytes(nonce));
+        let temp = if self.1 == "transcripts.json" {
+            // The exclusive goal lock covers this fixed staging name. An
+            // interrupted capture can leave at most one unpublished copy.
+            let name = ".transcripts-stage";
+            match fs::unlinkat(&self.0, name, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => (),
+                Err(_) => return Err("Transcript staging recovery failed".into()),
+            }
+            name.to_owned()
+        } else {
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| "Random failure")?;
+            format!(".stage-{:032x}", u128::from_le_bytes(nonce))
+        };
         let fd = fs::openat(
             &self.0,
             temp.as_str(),
@@ -311,7 +382,12 @@ impl Store {
 
     #[cfg(feature = "test-hooks")]
     fn goal_crash_hook(&self, stage: &str) -> Result<(), String> {
-        if self.1 == "goals.json" && std::env::var("VEYL_TEST_GOAL_CRASH").as_deref() == Ok(stage) {
+        let hook = match self.1 {
+            "goals.json" => "VEYL_TEST_GOAL_CRASH",
+            "transcripts.json" => "VEYL_TEST_TRANSCRIPT_CRASH",
+            _ => return Ok(()),
+        };
+        if std::env::var(hook).as_deref() == Ok(stage) {
             rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
                 .map_err(|_| "Goal crash hook could not kill fixture process")?;
             return Err("Goal crash hook unexpectedly returned".into());

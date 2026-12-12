@@ -21,8 +21,9 @@ SESSION_OPT_INS = {"save_image":{"path":"image.png","data":"AA=="},"ask_user_to_
 
 # This is the legacy job-enabled grant inventory, not the opt-in CoS surface.
 # CoS read/find visibility and denial are exercised independently by cos_read_find.py.
+# Grant-gated external SSH tools are omitted from tools/list unless an ssh_projects grant exists.
 NATIVE = set(re.findall(r'Self::[A-Za-z]+\s*=>\s*"([a-z0-9_]+)"',
-                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear", "read", "find", "cos_apply_patch", "cos_exec_command", "cos_write_stdin"} - SESSION_OPT_INS.keys()
+                        (Path(__file__).resolve().parents[1] / "src/core/tools.rs").read_text())) - {"rewind", "rewind_restore", "rewind_clear", "read", "find", "cos_apply_patch", "cos_exec_command", "cos_write_stdin", "ssh_project", "ssh_project_mutate", "ssh_project_job"} - SESSION_OPT_INS.keys()
 
 
 class WorkspaceJobs(unittest.TestCase):

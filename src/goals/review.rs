@@ -1,6 +1,7 @@
 //! Optional independent evidence gate, using the existing signed Standard job
 //! receipt and an explicitly prepared local-operator check contract.
 mod grant;
+pub(super) mod automatic;
 
 use super::*;
 use crate::http::admission::{Client, Configuration};
@@ -29,6 +30,8 @@ pub(super) struct Review {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dispatching: bool,
     proof: Option<Proof>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -54,7 +57,12 @@ impl Review {
             self.expected_stdout_sha256, self.nonce
         ]).to_string().as_bytes()));
         if let Some(binding)=&self.credential_binding {
-            format!("{:x}",Sha256::digest(json!(["veyl-independent-review-v2",previous,binding]).to_string().as_bytes()))
+            let version = if self.automatic {
+                "veyl-automatic-review-v1"
+            } else {
+                "veyl-independent-review-v2"
+            };
+            format!("{:x}",Sha256::digest(json!([version,previous,binding]).to_string().as_bytes()))
         }else{previous}
     }
 
@@ -204,7 +212,20 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     }
     if !confirmed { return Err("Explicit --confirm-review required".into()); }
     let config = resolve_config(config)?;
-    let policy = PolicyFile::lock(&config, false)?;
+    println!("{}", publish_review(&config, id, revision, prepare, review_root.as_deref(), None)?);
+    Ok(())
+}
+
+fn publish_review(
+    config: &Path,
+    id: &str,
+    revision: u64,
+    prepare: Option<(&str, &str, &str)>,
+    review_root: Option<&Path>,
+    fence: Option<&automatic::Fence<'_>>,
+) -> Result<Value, String> {
+    let action = if prepare.is_some() { "prepare" } else { "accept" };
+    let policy = PolicyFile::lock(config, false)?;
     let settings = policy.snapshot()?;
     verify_approvals(&settings)?;
     let audit_path = settings.audit_log.as_ref().ok_or("Review audit unavailable")?;
@@ -212,17 +233,24 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         .map_err(|_| "Review audit unavailable")?;
     let (job_path, profiles) = settings.jobs.as_ref().ok_or("Review jobs unavailable")?;
     if !scoped_root_safe(&settings) { return Err("Private snapshot overlaps configured Standard roots".into()); }
-    let mut goal = snapshot(&config, id)?;
+    let mut goal = snapshot(config, id)?;
     if goal.revision != revision || !goal.require_review || goal.state.terminal()
         || goal.execution.is_active() || !goal.reported_ready()
     { return Err("Review requires the exact current gated goal, completed reported work and no active iteration".into()); }
+    if let Some(fence) = fence {
+        fence.check(&goal, &settings)?;
+    } else if goal.review.as_ref().is_some_and(|plan| plan.automatic)
+        || goal.execution.automatic_review_pending(revision)
+    {
+        return Err("Managed automatic review owns this revision".into());
+    }
     let next_revision = revision.checked_add(1).ok_or("Goal revision overflow")?;
     let (review, approved_root) = if let Some((reviewer_id, profile_name, expected)) = prepare {
-        let root = review_root.as_deref().unwrap_or(&goal.workspace);
+        let root = review_root.unwrap_or(&goal.workspace);
         if !root.starts_with(&goal.workspace) {
             return Err("Review root must belong to the goal workspace".into());
         }
-        validate_root(&config, &settings, root)?;
+        validate_root(config, &settings, root)?;
         let (commit, tree) = review_snapshot(root).map_err(|_| "Review requires the exact clean Git root")?;
         let profile = profiles.independent_review_profile(profile_name).ok_or("Bounded noninteractive check profile required")?;
         let principal=reviewer(&settings, &goal, Some(root), reviewer_id, &profile)?;
@@ -233,6 +261,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
             commit, tree, expected_stdout_sha256: expected.to_owned(),
             nonce: format!("{:032x}",u128::from_be_bytes(nonce)),
             request_id: String::new(), proof: None,credential_binding:None,dispatching:false,
+            automatic: fence.is_some(),
         };
         plan.credential_binding=Some(plan.binding(&goal, principal, profiles)?);
         plan.request_id = plan.key(&goal);
@@ -245,9 +274,9 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         if plan.credential_binding.as_deref()!=Some(&plan.binding(&goal, principal, profiles)?) || !plan.operation().eligible(principal) {
             return Err("Review principal or grant changed".into());
         }
-        validate_root(&config, &settings, root)?;
+        validate_root(config, &settings, root)?;
         let (commit, tree) = review_snapshot(root).map_err(|_| "Review requires the exact clean Git root")?;
-        if plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
+        if plan.automatic != fence.is_some() || plan.current_revision()!=Some(revision) || !plan.dispatching || plan.proof.is_some()
             || plan.commit != commit || plan.tree != tree
             || profiles.independent_review_profile(&plan.profile.name).as_ref() != Some(&plan.profile)
         { return Err("Review plan, Git snapshot or check profile changed".into()); }
@@ -262,12 +291,26 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         (plan, root)
     };
     // Hold the grant until the fenced goal publication is durable.
-    let _owner = owner_guard(&config, &settings, &goal)?;
-    let store = Store::open_goals(&config)?;
+    let _owner = owner_guard(config, &settings, &goal)?;
+    let store = Store::open_goals(config)?;
     let mut registry = load(&store)?;
     let current = registry.goals.get_mut(id).ok_or("Goal unavailable")?;
     if current.revision != revision || current.execution.is_active() || current.state.terminal() {
         return Err("Goal revision changed before review publication".into());
+    }
+    let _commit = fence.map(|f| f.run.review_commit()).transpose()?;
+    if let Some(fence) = fence {
+        fence.check(current, &settings)?;
+    }
+    // An independent check signs its own result. The goal owner's linked
+    // jobs still need terminal evidence before completion can release pins.
+    if review.accepted() && !current.jobs.is_empty() {
+        crate::jobs::goal_evidence::prepare(job_path, id, &current.owner, &current.jobs,
+            &mut current.job_receipts, &current.jobs, true)
+            .map_err(|_| "Goal evidence capture unavailable; inspect linked receipts")?;
+        if !current.all_linked_jobs_captured() {
+            return Err(LINKED_JOB_EVIDENCE_REQUIRED.into());
+        }
     }
     current.revision = next_revision;
     current.updated_at = crate::http::unix_seconds().max(current.updated_at);
@@ -280,7 +323,8 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
             "standard", phase, crate::http::unix_seconds()).is_ok()
     })?;
     result["review"]["review_root"] = json!(approved_root);
-    if let Some(plan)=registry.goals.get(id).and_then(|g|g.review.as_ref())
+    if let Some(completed)=registry.goals.get(id)
+        && let Some(plan)=completed.review.as_ref()
         && let Some(proof)=&plan.proof {
         #[cfg(feature="test-hooks")]
         if std::env::var_os("VEYL_TEST_SCOPED_PIN_CRASH").as_deref()==Some(std::ffi::OsStr::new("review")) {
@@ -289,9 +333,12 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         if release_review_pin(job_path,&plan.reviewer,&proof.job_id,&plan.operation(),&proof.receipt_sha256).is_err() {
             eprintln!("Review receipt pin retained; gateway restart can reconcile published proof");
         }
+        if crate::jobs::goal_evidence::release(job_path, id, &completed.owner, &[],
+            &completed.jobs, &completed.job_receipts, true).is_err() {
+            eprintln!("Goal evidence pin retained; gateway restart can reconcile published proof");
+        }
     }
-    println!("{result}");
-    Ok(())
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -301,6 +348,14 @@ struct LaunchRequest{goal_id:String,request_id:String}
 pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Option<&Jobs>,
     args:Value,record:impl Fn(&str,AuditPhase)->bool)->Result<Value,String>{
     let request:LaunchRequest=decode(args)?;
+    dispatch(config, settings, client, jobs, request, record, None)
+}
+
+fn dispatch(
+    config: &Path, settings: &Configuration, client: &Client, jobs: Option<&Jobs>,
+    request: LaunchRequest, record: impl Fn(&str, AuditPhase) -> bool,
+    fence: Option<&automatic::Fence<'_>>,
+) -> Result<Value, String> {
     let id=&request.goal_id;
     if !is_id(id)|| !hex(&request.request_id,64){return Err("Invalid review request".into());}
     let store=Store::open_goals(config)?;
@@ -309,7 +364,7 @@ pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Op
     let plan=goal.review.as_ref().ok_or("Review unavailable")?;
     let root = client.root.as_path();
     let (_, profiles) = settings.jobs.as_ref().ok_or("Scoped jobs unavailable")?;
-    if goal.state!=State::Paused || plan.proof.is_some() || plan.reviewer!=client.id
+    if plan.automatic != fence.is_some() || goal.state!=State::Paused || plan.proof.is_some() || plan.reviewer!=client.id
         || plan.request_id!=request.request_id
         || !plan.binding(goal,client,profiles).is_ok_and(|binding| plan.credential_binding == Some(binding))
         || reviewer(settings,goal,Some(root),&client.id,&plan.profile).is_err() || !plan.operation().eligible(client)
@@ -321,6 +376,10 @@ pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Op
     let _owner = owner_guard(config, settings, goal).inspect_err(|_| {
         let _ = record(&format!("{id}/denied"), AuditPhase::Failure);
     })?;
+    let _commit = fence.map(|f| f.run.review_commit()).transpose()?;
+    if let Some(fence) = fence {
+        fence.check(goal, settings)?;
+    }
     let jobs=jobs.ok_or("Scoped jobs unavailable")?;
     let operation=plan.operation();
     if plan.dispatching {
@@ -331,5 +390,9 @@ pub(crate) fn launch(config:&Path,settings:&Configuration,client:&Client,jobs:Op
     goal.revision=goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
     goal.updated_at=crate::http::unix_seconds().max(goal.updated_at);
     publish(&store,&registry,id,&|id,phase|record(&format!("{id}/dispatch"),phase))?;
+    if let Some(fence) = fence {
+        automatic::crash_at("dispatching");
+        fence.check_live()?;
+    }
     jobs.scoped_start(client,&operation)
 }

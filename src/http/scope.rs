@@ -18,6 +18,9 @@ pub(super) fn protected(
 ) -> bool {
     let overlaps = |location: &Path| root.starts_with(location) || location.starts_with(root);
     config.starts_with(root)
+        || config.parent().is_some_and(|p| {
+            overlaps(&p.join(crate::ssh_project::catalog::CREDENTIAL_DIRECTORY))
+        })
         || audit.and_then(Path::parent).is_some_and(overlaps)
         || jobs.is_some_and(overlaps)
 }

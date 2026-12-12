@@ -93,6 +93,12 @@
         </div>
         <p id="client-empty" hidden>No clients configured.</p>
         <p id="client-message" role="status"></p>
+        <details class="section-card" id="ssh-projects-card" hidden>
+          <summary>External SSH projects</summary>
+          <button id="ssh-projects-refresh" type="button">Inspect projects</button>
+          <p id="ssh-projects-message" role="status"></p>
+          <ul id="ssh-projects-list" aria-label="External projects and grants"></ul>
+        </details>
         <details class="section-card" id="client-grants-card">
           <summary>Static client tool grants</summary>
           <div class="row">
@@ -146,6 +152,7 @@
         <div class="actions">
           <button type="button" id="goals-refresh">Refresh</button>
           <button type="button" id="goals-next" hidden>Next page</button>
+          <button type="button" id="project-overview-refresh" hidden>Inspect grouped project chats</button>
         </div>
         <div id="goal-autonomy-controls" class="actions" hidden>
           <span id="goal-autonomy-status" role="status"></span>
@@ -153,6 +160,11 @@
         </div>
         <p id="goal-message" role="status"></p>
         <ul id="goals-list"></ul>
+        <section id="project-overview" aria-label="Local project groups" hidden>
+          <h2>Local project groups</h2>
+          <p id="project-overview-status" role="status"></p>
+          <ul id="project-overview-list"></ul>
+        </section>
         <div id="goal-detail"></div>
       </section>
       <section aria-labelledby="jobs" class="panel">

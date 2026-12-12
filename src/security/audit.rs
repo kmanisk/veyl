@@ -665,30 +665,40 @@ impl AuditSink {
             AuditAction::JobCancel => "job_cancel",
             AuditAction::StageCleanup => "stage_cleanup",
         };
-        let mut event = serde_json::json!({
-            "principal": principal,
-            "tool": tool,
-            "phase": phase.label(),
-            "unix_seconds": unix_seconds,
-        });
+        let make_event = || {
+            serde_json::json!({
+                "principal": principal,
+                "tool": tool,
+                "phase": phase.label(),
+                "unix_seconds": unix_seconds,
+            })
+        };
         match details {
             EventDetails::File {
                 proof,
                 yolo,
                 effective_mode,
-            } => {
-                if let Some(proof) = proof {
-                    event["staging"] = serde_json::to_value(proof)?;
-                }
-                if let Some(mode) = effective_mode {
-                    event["effective_mode"] = mode.into();
-                    event["yolo"] = yolo.into();
-                } else if yolo {
-                    event["yolo"] = true.into();
-                }
-                return self.0.record_file_event(event, principal, action, phase, proof);
-            }
+            } => self.0.record_file_event(
+                || {
+                    let mut event = make_event();
+                    if let Some(proof) = proof {
+                        event["staging"] = serde_json::to_value(proof)?;
+                    }
+                    if let Some(mode) = effective_mode {
+                        event["effective_mode"] = mode.into();
+                        event["yolo"] = yolo.into();
+                    } else if yolo {
+                        event["yolo"] = true.into();
+                    }
+                    Ok(event)
+                },
+                principal,
+                action,
+                phase,
+                proof,
+            ),
             EventDetails::Job(details) => {
+                let mut event = make_event();
                 event["effective_mode"] = details.effective_mode.into();
                 if details.yolo {
                     event["yolo"] = true.into();
@@ -701,9 +711,9 @@ impl AuditSink {
                 event["state"] = details.state.into();
                 event["stdout_bytes"] = details.stdout_bytes.into();
                 event["stderr_bytes"] = details.stderr_bytes.into();
+                self.0.append(event)
             }
         }
-        self.0.append(event)
     }
 }
 

@@ -21,6 +21,8 @@ pub(crate) mod registry;
 #[cfg(target_os = "linux")]
 mod write;
 #[cfg(target_os = "linux")]
+pub(crate) mod ssh_mutation;
+#[cfg(target_os = "linux")]
 mod timeshift;
 #[cfg(target_os = "linux")]
 pub(crate) use timeshift::provider_sessions;

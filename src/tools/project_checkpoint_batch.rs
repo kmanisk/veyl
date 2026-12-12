@@ -1,12 +1,12 @@
 //! Revision-confirmed, crash-recoverable batch restoration.
 //! Each file publication is atomic; the batch is intentionally not a global
 //! filesystem transaction. Immutable signed receipts never authorize replay.
-use super::super::{Envelope, child_dir, private_dir, read_private};
+use super::super::{Envelope, child_dir, open_private_record, private_dir};
 use super::{
     CHANGED, Entry, INVALID, Identity, MAX_TEXT_BYTES, MutationError, MutationRoot, Project,
     Rejected, Store, TREE_FILES, TREE_META_LIMIT, Uncertain, batch_dirs, binary, denied,
     fingerprint, id, quarantine_exists, recover_delete_at, remove_created_at, scoped,
-    storage::{Loaded, MAGIC, Range, hex_digest},
+    storage::{Loaded, MAGIC, Metadata, Range, hex_digest},
     tree, verify_target,
 };
 use crate::jobs::store::hmac;
@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -215,13 +216,23 @@ fn save<T: Serialize>(
     value: &T,
     limit: usize,
 ) -> Result<(), MutationError> {
-    let payload = serde_json::to_string(value).map_err(|_| INVALID)?;
-    let mac = hmac(&receipt_key(store), payload.as_bytes());
-    let bytes = serde_json::to_vec(&Envelope { payload, mac }).map_err(|_| INVALID)?;
-    if bytes.len() > limit {
-        return Err(INVALID);
+    // Small receipt/plan metadata uses the existing bounded inline
+    // serializer. Keep the exact legacy envelope and MAC bytes.
+    #[derive(Serialize)]
+    struct BorrowedEnvelope<'a> {
+        payload: &'a str,
+        mac: [u8; 32],
     }
-    publish_new(dir, OsStr::new(name), &bytes).map_err(|_| Uncertain)
+    let mut payload_inline = [0u8; 2048];
+    let mut payload = Metadata::new(&mut payload_inline, limit);
+    serde_json::to_writer(&mut payload, value).map_err(|_| INVALID)?;
+    let payload = std::str::from_utf8(payload.bytes()).map_err(|_| INVALID)?;
+    let mac = hmac(&receipt_key(store), payload.as_bytes());
+    let mut envelope_inline = [0u8; 2048];
+    let mut envelope = Metadata::new(&mut envelope_inline, limit);
+    serde_json::to_writer(&mut envelope, &BorrowedEnvelope { payload, mac })
+        .map_err(|_| INVALID)?;
+    publish_new(dir, OsStr::new(name), envelope.bytes()).map_err(|_| Uncertain)
 }
 
 fn read<T: DeserializeOwned>(
@@ -230,12 +241,27 @@ fn read<T: DeserializeOwned>(
     name: &str,
     limit: usize,
 ) -> Result<Option<T>, MutationError> {
-    let bytes = match read_private(dir, name, limit) {
-        Ok(bytes) => bytes,
+    let (mut file, size) = match open_private_record(dir, name, limit) {
+        Ok(record) => record,
         Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => return Ok(None),
         Err(_) => return Err(INVALID),
     };
-    let env: Envelope = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    let env: Envelope = {
+        let mut inline = [0u8; 2048];
+        let mut spill = Vec::new();
+        let bytes = if size <= inline.len() {
+            &mut inline[..size]
+        } else {
+            spill.resize(size, 0);
+            spill.as_mut_slice()
+        };
+        file.read_exact(bytes).map_err(|_| INVALID)?;
+        // Retain the original exact-length check, including growth.
+        if file.read(&mut [0u8; 1]).map_err(|_| INVALID)? != 0 {
+            return Err(INVALID);
+        }
+        serde_json::from_slice(bytes).map_err(|_| INVALID)?
+    };
     let actual = hmac(&receipt_key(store), env.payload.as_bytes());
     if actual
         .iter()
@@ -763,10 +789,14 @@ fn status(
         paths.push(json!({"path":item.path,"kind":"directory","status":phase,
             "retained_for_undo":retained,"recovered":recovery.is_some()}));
     }
-    Ok(
-        json!({"undo_checkpoint":undo.id,"source":source,"revision":plan.revision,
-        "state":if complete {"complete"} else {"interrupted_or_uncertain"},"paths":paths}),
-    )
+    // The rows are already JSON values. Move them into the response
+    // rather than reserializing and duplicating the entire result array.
+    let revision = plan.revision.clone();
+    drop(plan);
+    let mut result = json!({"undo_checkpoint":undo.id,"source":source,"revision":revision,
+        "state":if complete {"complete"} else {"interrupted_or_uncertain"}});
+    result["paths"] = Value::Array(paths);
+    Ok(result)
 }
 
 // A pruned directory retains its original inode at a reserved name. Explicit
@@ -1006,6 +1036,9 @@ fn restore(
             }
         }
     }
+    // Re-read and authenticate the durable plan as before, but don't
+    // retain the identical in-memory plan during result assembly.
+    drop(plan);
     let mut result = status(store, root, &undo, allowed)?;
     result["confirmed"] = Value::Bool(true);
     if !unavailable.is_empty() {

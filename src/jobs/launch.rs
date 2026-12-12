@@ -145,10 +145,19 @@ impl Jobs {
         {
             return Err(invalid());
         }
+        if policy.confined_authority.is_some() && policy.goal_binding.is_none() {
+            return Err(invalid());
+        }
         if let Some(expected) = policy.goal_binding
-            && (request_key.is_none() || name != "task_run" || !policy.full
-                || policy.native_authority.is_none()
-                || super::goal_binding(policy.native_authority, profile.timeout_seconds,
+            && (request_key.is_none() || name != "task_run"
+                || !(policy.full && policy.native_authority.is_some() && policy.confined_authority.is_none()
+                    || !policy.full && policy.native_authority.is_none() && policy.confined_authority.is_some()
+                        && !policy.yolo && policy.workspace_mounts.is_some_and(|r| r.is_empty())
+                        && policy.broad.is_none() && !policy.oauth_family && policy.session.is_none()
+                        && policy.oauth.is_none() && worktree_repo.is_none() && !host_approval
+                        && self.scopes.is_some() && !profile.interactive && !profile.head_tail
+                        && super::sandbox::verify_oauth_workspace(&handle).is_ok())
+                || super::goal_binding(policy.native_authority, policy.confined_authority, profile.timeout_seconds,
                     profile.cpu_percent, profile.memory_bytes, profile.max_output_bytes) != expected)
         {
             return Err(invalid());
@@ -180,6 +189,7 @@ impl Jobs {
                         || receipt.full != policy.full
                         || receipt.native_sudo != native_sudo
                         || receipt.native_authority != policy.native_authority.map(super::session::NativeAuthority::new)
+                        || receipt.confined_authority.as_ref() != policy.confined_authority
                         || receipt.broad.as_ref() != policy.broad
                         || receipt.isolated
                             != (policy.workspace_mounts.is_some() || policy.broad.is_some())
@@ -195,7 +205,7 @@ impl Jobs {
                 if receipt.state.active() || receipt.state == State::Uncertain {
                     global += 1;
                     owned += usize::from(receipt.client_id == owner);
-                } else if receipt.client_id == owner && !receipt.goal_pending {
+                } else if receipt.client_id == owner && !receipt.goal_pending && receipt.linked_goals.is_empty() {
                     finalized.push((receipt.created_at, receipt.job_id));
                 }
             }
@@ -253,6 +263,7 @@ impl Jobs {
             oauth_policy: policy.oauth.map(|oauth| oauth.config.to_owned()),
             oauth_launch: policy.session.and_then(super::session::LaunchAuthority::new),
             native_authority: policy.native_authority.map(super::session::NativeAuthority::new),
+            confined_authority: policy.confined_authority.cloned(),
             host: if host_approval {
                 Some(super::host::Approval::new(&profile, policy)?)
             } else {
@@ -274,6 +285,7 @@ impl Jobs {
             request_key,
             goal_binding: policy.goal_binding.map(str::to_owned),
             goal_pending: policy.goal_binding.is_some() || policy.scoped_operation.is_some(),
+            linked_goals: Vec::new(),
             scoped_operation: policy.scoped_operation.cloned(),
             runner: None,
             child: None,

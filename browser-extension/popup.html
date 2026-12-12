@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Veyl Goal Companion</title>
+<style>
+:root{color-scheme:light dark;font:13px/1.45 system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;width:350px;padding:16px;color:CanvasText;background:Canvas}
+h1{font-size:18px;letter-spacing:-.025em;margin:0}h2{font-size:12px;letter-spacing:.025em;margin:0 0 8px}
+p{margin:6px 0 10px}small,.muted{opacity:.75}section{border-top:1px solid color-mix(in srgb,CanvasText 18%,transparent);padding-top:12px;margin-top:12px}
+button,input{font:inherit;width:100%;border:1px solid color-mix(in srgb,CanvasText 28%,transparent);border-radius:6px;background:Canvas;color:CanvasText;padding:8px 10px}
+button{cursor:pointer;text-align:center;font-weight:500;margin:4px 0}button:hover:not(:disabled){background:color-mix(in srgb,CanvasText 7%,Canvas)}button:disabled{opacity:.45;cursor:default}
+button.primary{background:#2458b8;color:white;border-color:#2458b8}button.primary:hover:not(:disabled){background:#1f4995}
+button.stop{color:CanvasText;font-weight:650}button:focus-visible,input:focus-visible{outline:2px solid #6489e6;outline-offset:2px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:6px}.row button{margin:0}
+#status{overflow-wrap:anywhere;white-space:pre-line;background:color-mix(in srgb,CanvasText 5%,Canvas);border-radius:6px;padding:10px;margin-bottom:0;min-height:44px}
+#permission{margin:6px 0;font-size:12px}label{display:block;margin-bottom:5px}input{font-family:ui-monospace,monospace;font-size:11px}
+</style></head><body>
+<header><h1>Veyl Goal Companion</h1><p class="muted">Continue an enrolled ChatGPT goal using your existing MCP connection.</p></header>
+<section><h2>CONTINUATION</h2>
+<button id="start" class="primary">Start / resume enrolled goal</button>
+<button id="fresh-start">Start + allow fresh chats</button>
+<button id="pause">Pause continuation (keep budget)</button>
+<button id="reconcile">Reconcile settled generation</button>
+<button id="recover-receipt">Recover missing send receipt</button>
+<button id="recover-rotation">Recover missing rotation receipt</button>
+<button id="safe-reload">Reload paused chat safely</button>
+<p id="permission" class="muted" aria-live="polite">Checking fresh-chat permission…</p>
+<div class="row"><button id="compact">Compact &amp; Resume</button><button id="stop" class="stop">Stop continuation</button></div>
+</section><section><h2>Provider selection</h2>
+<button id="provider-choices">Inspect open model picker</button>
+<button id="collect-provider-views">Collect picker views</button>
+<button id="pin-selection">Pin current selection</button>
+<button id="capture-transcript">Save latest visible turn</button>
+<p class="muted">While paused, choose the model or effort in ChatGPT, then pin the visible selection here.</p>
+</section><section><h2>FIND OR REOPEN PAUSED CHAT</h2>
+<label for="reopen-url">Exact existing ChatGPT conversation URL</label>
+<input id="reopen-url" type="url" autocomplete="off" spellcheck="false" maxlength="260" placeholder="https://chatgpt.com/c/…">
+<button id="select-open-chat">Select existing chat in this window</button>
+<button id="select-open-chat-window">Select existing chat across windows</button>
+<button id="reopen">Reopen paused conversation</button>
+<button id="reopen-background">Reopen in background beside active tab</button>
+<p class="muted"><small>Select or reopen a verified paused enrollment. No automatic continuation.</small></p>
+</section><section><h2>PREPARED GOAL</h2>
+<button id="refresh-prepared">Find prepared Veyl goals</button>
+<label for="prepared-list">Prepared goals from Veyl</label>
+<select id="prepared-list" style="width:100%;padding:8px;color:CanvasText;background:Canvas;border:1px solid GrayText;border-radius:6px"><option value="">Select a prepared goal</option></select>
+<label for="ticket">Launch a new goal or worker chat</label>
+<input id="ticket" type="text" autocomplete="off" spellcheck="false" maxlength="36" placeholder="Paste prepared ticket UUID">
+<p class="muted"><small>Prepare the goal in Veyl Dashboard, then find and select it above. A ticket can also be pasted manually.</small></p>
+<button id="launch">Launch prepared goal</button>
+</section><section><h2>STATUS</h2><button id="status-button">Inspect status</button><p id="status" role="status" aria-live="polite">No action requested.</p></section>
+<script src="popup.js"></script></body></html>

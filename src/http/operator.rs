@@ -103,6 +103,10 @@ impl From<Mode> for ExecutionMode {
 
 pub(super) struct PolicyCache {
     path: PathBuf,
+    parent: PathBuf,
+    file_name: OsString,
+    lock_name: OsString,
+    pending_name: OsString,
     snapshot: Mutex<CachedPolicy>,
 }
 
@@ -186,9 +190,23 @@ impl PolicyCache {
         let policy = PolicyFile::lock(path, false)?;
         let (bytes, stamp) = policy.admitted_snapshot()?;
         let settings = Arc::new(parse_clients(path, &bytes)?);
+        let parent = path
+            .parent()
+            .ok_or("Private authorization storage unavailable")?
+            .to_owned();
+        let file_name = path
+            .file_name()
+            .ok_or("Private authorization storage unavailable")?
+            .to_owned();
+        let lock_name = companion(&file_name, ".policy-lock");
+        let pending_name = companion(&file_name, ".policy-pending");
         Ok((
             Self {
                 path: path.to_owned(),
+                parent,
+                file_name,
+                lock_name,
+                pending_name,
                 snapshot: Mutex::new(CachedPolicy {
                     bytes,
                     stamp,
@@ -199,8 +217,31 @@ impl PolicyCache {
         ))
     }
 
+    /// Non-blocking cache check for uncontended read-only fast paths.
+    /// Returns `None` when the policy lock is contended, policy changed, or
+    /// recovery is needed so callers fall back to blocking `read()`.
+    pub(super) fn try_read_fast(&self) -> Option<Arc<Configuration>> {
+        let (directory, _lock) =
+            PolicyFile::acquire_lock(&self.parent, &self.lock_name, false, true).ok()?;
+        let stamp =
+            PolicyFile::check_admitted_stamp(&directory, &self.file_name, &self.pending_name)
+                .ok()?;
+        let snapshot = self.snapshot.lock().ok()?;
+        (snapshot.stamp == stamp).then(|| Arc::clone(&snapshot.settings))
+    }
+
     pub(super) fn read(&self) -> Result<(PolicyFile, Arc<Configuration>), String> {
         let policy = PolicyFile::lock(&self.path, false)?;
+        let stamp = policy.admitted_stamp()?;
+        {
+            let snapshot = self
+                .snapshot
+                .lock()
+                .map_err(|_| "Policy cache unavailable")?;
+            if snapshot.stamp == stamp {
+                return Ok((policy, snapshot.settings.clone()));
+            }
+        }
         let (bytes, stamp) = policy.admitted_snapshot()?;
         let mut snapshot = self
             .snapshot
@@ -313,26 +354,31 @@ impl PolicyFile {
         Ok(guard)
     }
 
-    fn open(path: &Path, exclusive: bool, nonblocking: bool) -> io::Result<Self> {
-        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-            return Err(invalid());
-        }
-        let parent = path.parent().ok_or_else(invalid)?;
+    fn acquire_lock(
+        parent: &Path,
+        lock_name: &OsStr,
+        exclusive: bool,
+        nonblocking: bool,
+    ) -> io::Result<(OwnedFd, OwnedFd)> {
         let directory = open_operator_dir(parent)?;
         let meta = fs::fstat(&directory)?;
         if meta.st_uid != rustix::process::geteuid().as_raw() || meta.st_mode & 0o7022 != 0 {
             return Err(invalid());
         }
-        let name = path.file_name().ok_or_else(invalid)?;
-        let lock_name = companion(name, ".policy-lock");
-        let lock = match fs::openat(&directory, &lock_name, CREATE, PRIVATE) {
-            Ok(lock) => {
-                fs::fsync(&lock)?;
-                fs::fsync(&directory)?;
-                lock
+        let lock = match open_private(&directory, lock_name) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::openat(&directory, lock_name, CREATE, PRIVATE) {
+                    Ok(lock) => {
+                        fs::fsync(&lock)?;
+                        fs::fsync(&directory)?;
+                        lock
+                    }
+                    Err(rustix::io::Errno::EXIST) => open_private(&directory, lock_name)?,
+                    Err(error) => return Err(error.into()),
+                }
             }
-            Err(rustix::io::Errno::EXIST) => open_private(&directory, &lock_name)?,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         fs::flock(
             &lock,
@@ -344,7 +390,7 @@ impl PolicyFile {
                 FlockOperation::LockShared
             },
         )?;
-        let name_now = fs::statat(&directory, &lock_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let name_now = fs::statat(&directory, lock_name, AtFlags::SYMLINK_NOFOLLOW)?;
         let lock_meta = fs::fstat(&lock)?;
         let current = fs::fstat(open_operator_dir(parent)?)?;
         if (name_now.st_dev, name_now.st_ino) != (lock_meta.st_dev, lock_meta.st_ino)
@@ -352,6 +398,38 @@ impl PolicyFile {
         {
             return Err(invalid());
         }
+        Ok((directory, lock))
+    }
+
+    fn check_admitted_stamp(
+        directory: &OwnedFd,
+        file_name: &OsStr,
+        pending: &OsStr,
+    ) -> Result<ConfigStamp, String> {
+        match fs::statat(directory, pending, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {}
+            _ => return Err("Interrupted policy update requires local operator recovery".into()),
+        }
+        let meta = fs::statat(directory, file_name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| "credential config unavailable")?;
+        if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+            || meta.st_mode & 0o7177 != 0
+            || meta.st_uid != rustix::process::geteuid().as_raw()
+            || meta.st_nlink != 1
+        {
+            return Err("credential config must be private and owned by the gateway user".into());
+        }
+        Ok(ConfigStamp::from_stat(&meta))
+    }
+
+    fn open(path: &Path, exclusive: bool, nonblocking: bool) -> io::Result<Self> {
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(invalid());
+        }
+        let parent = path.parent().ok_or_else(invalid)?;
+        let name = path.file_name().ok_or_else(invalid)?;
+        let lock_name = companion(name, ".policy-lock");
+        let (directory, lock) = Self::acquire_lock(parent, &lock_name, exclusive, nonblocking)?;
 
         Ok(Self {
             path: path.to_owned(),
@@ -383,6 +461,11 @@ impl PolicyFile {
     pub(crate) fn snapshot(&self) -> Result<Configuration, String> {
         let (bytes, _) = self.admitted_snapshot()?;
         parse_clients(&self.path, &bytes)
+    }
+
+    fn admitted_stamp(&self) -> Result<ConfigStamp, String> {
+        let name = self.path.file_name().ok_or("invalid credential path")?;
+        Self::check_admitted_stamp(&self.directory, name, &self.pending)
     }
 
     fn admitted_snapshot(&self) -> Result<(Vec<u8>, ConfigStamp), String> {
@@ -695,9 +778,10 @@ pub(crate) fn policy_path(config: &Path, path: &Path) -> bool {
     config == path
         || config.parent().is_some_and(|parent| {
             path.starts_with(parent.join("timeshift"))
-                || path.starts_with(
-                    parent.join(companion(config.file_name().unwrap_or_default(), ".goals")),
-                )
+                || path.starts_with(parent.join(crate::ssh_project::catalog::CREDENTIAL_DIRECTORY))
+                || [".goals", ".notifications"].iter().any(|suffix| {
+                    path.starts_with(parent.join(companion(config.file_name().unwrap_or_default(), suffix)))
+                })
         })
         || config.parent() == path.parent()
             && path.file_name().is_some_and(|name| {
@@ -734,6 +818,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "tailscale_serve",
         "cloudflare_tunnel",
         "mcp_servers",
+        "ssh_projects",
         "default_mode",
         "workspace",
         "oauth",
@@ -765,6 +850,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
         "timeshift_retention_count",
         "automatic_project_checkpoints",
         "provider_turn_keys",
+        "max_workers",
     ];
     let allowed = |value: &Value, fields: &[&str]| {
         value
@@ -838,6 +924,7 @@ pub(crate) fn parse_document(bytes: &[u8]) -> Result<Value, String> {
             ("job_output_limit_bytes", 1, 16 * 1024 * 1024),
             ("job_retention_count", 1, 1024),
             ("timeshift_retention_count", 1, 256),
+            ("max_workers", 1, 8),
         ] {
             if entry
                 .get(key)

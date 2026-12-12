@@ -14,7 +14,7 @@ import tempfile
 import time
 
 GIB = 1024 ** 3
-STOP_FREE = 15 * GIB
+STOP_FREE = 5 * GIB  # Operator-approved lower reserve, 2026-12-10.
 INTERVAL = 0.5
 COMMANDS = {"build", "test", "check", "clippy"}
 
@@ -122,13 +122,13 @@ def stop_group(child):
 
 def supervise(command, env, paths, measure=free_bytes, stdout=None):
     if measure(paths) < STOP_FREE:
-        print("Build stopped: available storage below 15 GiB.", file=sys.stderr)
+        print("Build stopped: available storage below 5 GiB.", file=sys.stderr)
         return 75
     child = subprocess.Popen(command, env=env, start_new_session=True, stdout=stdout)
     try:
         while child.poll() is None:
             if measure(paths) < STOP_FREE:
-                print("Build stopped: available storage below 15 GiB.", file=sys.stderr)
+                print("Build stopped: available storage below 5 GiB.", file=sys.stderr)
                 stop_group(child)
                 return 75
             time.sleep(INTERVAL)

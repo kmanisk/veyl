@@ -16,6 +16,9 @@ pub enum Tool {
     ProjectCheckpoint,
     BatchRead,
     WorkerInbox,
+    SshProject,
+    SshProjectMutate,
+    SshProjectJob,
     ReviewRun,
     SearchFiles,
     GitInspect,
@@ -111,7 +114,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Self; 99] = [
+    pub const ALL: [Self; 102] = [
         Self::ReadFile,
         Self::CosRead,
         Self::CosFind,
@@ -119,6 +122,9 @@ impl Tool {
         Self::ProjectCheckpoint,
         Self::BatchRead,
         Self::WorkerInbox,
+        Self::SshProject,
+        Self::SshProjectMutate,
+        Self::SshProjectJob,
         Self::ReviewRun,
         Self::SearchFiles,
         Self::GitInspect,
@@ -229,6 +235,9 @@ impl Tool {
             Self::ProjectCheckpoint => "project_checkpoint",
             Self::BatchRead => "batch_read",
             Self::WorkerInbox => "worker_inbox",
+            Self::SshProject => "ssh_project",
+            Self::SshProjectMutate => "ssh_project_mutate",
+            Self::SshProjectJob => "ssh_project_job",
             Self::ReviewRun => "review_run",
             Self::SearchFiles => "search_files",
             Self::GitInspect => "git_inspect",
@@ -333,6 +342,9 @@ impl Tool {
             Self::ProjectCheckpoint => Action::ProjectCheckpoint,
             Self::BatchRead => Action::BatchRead,
             Self::WorkerInbox => Action::WorkerInbox,
+            Self::SshProject => Action::SshProject,
+            Self::SshProjectMutate => Action::SshProjectMutate,
+            Self::SshProjectJob => Action::SshProjectJob,
             Self::ReviewRun => Action::ReviewRun,
             Self::SearchFiles => Action::SearchFiles,
             Self::GitInspect => Action::GitInspect,

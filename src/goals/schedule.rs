@@ -1,11 +1,14 @@
 //! Local operator-owned schedule. No daemon or remote authority.
 //! Claim durably before preparing a runner; an ambiguous claim never replays.
+use super::supervisor::{AutonomyAdmission, Signal, Supervisor, autonomy_admission};
 use super::*;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
-const USAGE: &str = "Usage: veyl goal schedule list|due|tick-next|get ID|create ID --runner PATH --at UNIX_SECONDS --confirm-schedule|tick ID|cancel ID --confirm-cancel [--config PATH]\ncreate options: --iterations N --seconds N --retries N --grace N [--every SECONDS --count N --missed skip]";
+const USAGE: &str = "Usage: veyl goal schedule list|due|tick-next|wait-next|get ID|create ID --runner PATH --at UNIX_SECONDS --confirm-schedule|tick ID|cancel ID --confirm-cancel [--config PATH]\ncreate options: --iterations N --seconds N --retries N --grace N [--every SECONDS --count N --missed skip]";
 const MAX_DELAY: u64 = 366 * 24 * 60 * 60;
 const MAX_GRACE: u64 = 86400;
 const MIN_INTERVAL: u64 = 2;
+pub(super) const AUTONOMY_CHANGED: &str = "Scheduled autonomy disabled or changed";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +183,15 @@ struct Schedules {
     records: BTreeMap<String, Schedule>,
 }
 
+impl Schedules {
+    fn next_pending(&self) -> Option<&Schedule> {
+        self.records
+            .values()
+            .filter(|row| row.state == Status::Pending)
+            .min_by(|a, b| (a.at, &a.goal_id).cmp(&(b.at, &b.goal_id)))
+    }
+}
+
 fn read_schedules(store: &Store) -> Result<(Schedules, bool), String> {
     let data = store.read_optional()?;
     let initial = data.is_none();
@@ -257,6 +269,93 @@ fn print(value: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
+fn cancel_pending(schedule: &mut Schedule, now: u64) -> Result<(), String> {
+    if schedule.state != Status::Pending {
+        return Err(
+            "Only a pending occurrence can be cancelled; inspect the goal for active work".into(),
+        );
+    }
+    schedule.state = Status::Cancelled;
+    schedule.finished_at = Some(now);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DashboardRequest {
+    Inspect {
+        goal_id: String,
+    },
+    Cancel {
+        goal_id: String,
+        expected: String,
+        confirm: bool,
+    },
+}
+
+fn schedule_token(schedule: &Schedule) -> Result<String, String> {
+    let encoded = serde_json::to_vec(schedule).map_err(|_| "Cannot encode schedule snapshot")?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+fn dashboard_view(schedule: Option<&Schedule>) -> Result<Value, String> {
+    let Some(schedule) = schedule else {
+        return Ok(json!({"scheduled":false}));
+    };
+    let pending = schedule.state == Status::Pending;
+    Ok(json!({
+        "scheduled":true,
+        "state":schedule.state,
+        "at":schedule.at,
+        "expires_at":schedule.expires_at,
+        "recurrence":schedule.recurrence.as_ref().map(|repeat| json!({
+            "remaining":repeat.remaining,
+            "interval":repeat.interval,
+            "missed":repeat.missed
+        })),
+        "token":pending.then(|| schedule_token(schedule)).transpose()?
+    }))
+}
+
+pub(crate) fn dashboard(config: &Path, value: Value) -> Result<Value, String> {
+    let request: DashboardRequest = decode(value)?;
+    let id = match &request {
+        DashboardRequest::Inspect { goal_id } | DashboardRequest::Cancel { goal_id, .. } => goal_id,
+    };
+    if !is_id(id) {
+        return Err("Exact goal identity required".into());
+    }
+    let policy = PolicyFile::lock(config, false)?;
+    let settings = policy.snapshot()?;
+    verify_approvals(&settings)?;
+    let store = Store::open_goal_schedules(config)?;
+    let (mut registry, initial) = read_schedules(&store)?;
+    if let DashboardRequest::Cancel {
+        expected, confirm, ..
+    } = &request
+    {
+        let now = crate::http::unix_seconds();
+        if !confirm || now == 0 {
+            return Err("Explicit schedule confirmation and a valid clock required".into());
+        }
+        let row = registry.records.get_mut(id).ok_or("Schedule unavailable")?;
+        if schedule_token(row)? != *expected {
+            return Err("Schedule changed; inspect the current occurrence".into());
+        }
+        cancel_pending(row, now)?;
+        publish_schedule(
+            &store,
+            &registry,
+            initial,
+            &audit_for(&settings)?,
+            id,
+            "cancel",
+            now,
+        )?;
+    }
+    dashboard_view(registry.records.get(id))
+}
+
 #[derive(Default)]
 struct Arguments {
     config: Option<PathBuf>,
@@ -279,7 +378,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         return Ok(());
     }
     let action = args[0].to_str().ok_or(USAGE)?;
-    let (id, rest) = if matches!(action, "list" | "due" | "tick-next") {
+    let (id, rest) = if matches!(action, "list" | "due" | "tick-next" | "wait-next") {
         ("", &args[1..])
     } else {
         let id = args
@@ -336,14 +435,14 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         }
     }
     let config = resolve_config(opts.config.take())?;
-    let now = crate::http::unix_seconds();
+    let mut now = crate::http::unix_seconds();
     if now == 0 {
         return Err("Schedule clock unavailable".into());
     }
-    let policy = PolicyFile::lock(&config, false)?;
+    let mut policy = PolicyFile::lock(&config, false)?;
     let settings = policy.snapshot()?;
     verify_approvals(&settings)?;
-    let audit = audit_for(&settings)?;
+    let mut audit = audit_for(&settings)?;
 
     if action == "create" {
         if !opts.confirm_schedule {
@@ -400,8 +499,50 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
         return print(registry.records.get(id).ok_or("Schedule unavailable")?);
     }
 
-    let store = Store::open_goal_schedules(&config)?;
-    let (mut registry, initial) = read_schedules(&store)?;
+    drop(settings);
+    let mut deadline_guard = None;
+    let (goal_store, store, mut registry, initial) = loop {
+        let goal_store = if action == "wait-next" {
+            open_goal_store(&config)?
+        } else {
+            Store::open_goals(&config)?
+        };
+        let store = goal_store.goal_schedule_records()?;
+        let (registry, initial) = read_schedules(&store)?;
+        if action != "wait-next" {
+            break (goal_store, store, registry, initial);
+        }
+        let Some(next) = registry.next_pending() else {
+            return print(&serde_json::json!({"state":"idle"}));
+        };
+        if deadline_guard.is_none() {
+            deadline_guard = Some(store.goal_schedule_wait_guard()?);
+        }
+        now = crate::http::unix_seconds();
+        if now == 0 {
+            return Err("Schedule clock unavailable".into());
+        }
+        if next.at <= now {
+            // Keep this snapshot and its locks through the normal claim.
+            break (goal_store, store, registry, initial);
+        }
+        if autonomy_admission(&goal_store)? == AutonomyAdmission::Disabled {
+            return Err("Autonomy disabled by operator".into());
+        }
+        let deadline = next.at;
+        // Arm while locked so a schedule or autonomy publication cannot be lost.
+        let watch = supervisor::watch_progress(None, &config)?;
+        drop(registry);
+        drop(store);
+        drop(goal_store);
+        drop(audit);
+        drop(policy);
+        supervisor::wait_for_deadline(&watch, deadline)?;
+        policy = PolicyFile::lock(&config, false)?;
+        let settings = policy.snapshot()?;
+        verify_approvals(&settings)?;
+        audit = audit_for(&settings)?;
+    };
     if action == "list" {
         return print(&registry.records);
     }
@@ -417,13 +558,8 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     // A timer invocation consumes at most one occurrence. Expired pending
     // rows are included so their durable missed transition is not lost.
     let selected;
-    let (action, id) = if action == "tick-next" {
-        let Some(row) = registry
-            .records
-            .values()
-            .filter(|s| s.state == Status::Pending && s.at <= now)
-            .min_by(|a, b| (a.at, &a.goal_id).cmp(&(b.at, &b.goal_id)))
-        else {
+    let (action, id) = if matches!(action, "tick-next" | "wait-next") {
+        let Some(row) = registry.next_pending().filter(|row| row.at <= now) else {
             return print(&serde_json::json!({"state":"idle"}));
         };
         selected = row.goal_id.clone();
@@ -438,14 +574,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
             if !opts.confirm_cancel {
                 return Err("Explicit --confirm-cancel required".into());
             }
-            if schedule.state != Status::Pending {
-                return Err(
-                    "Only a pending occurrence can be cancelled; inspect the goal for active work"
-                        .into(),
-                );
-            }
-            schedule.state = Status::Cancelled;
-            schedule.finished_at = Some(now);
+            cancel_pending(schedule, now)?;
             publish_schedule(&store, &registry, initial, &audit, id, "cancel", now)?;
             print(registry.records.get(id).ok_or("Schedule unavailable")?)
         }
@@ -463,61 +592,244 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
                 publish_schedule(&store, &registry, initial, &audit, id, "missed", now)?;
                 return print(registry.records.get(id).ok_or("Schedule unavailable")?);
             }
-            if let Some(recurrence) = &mut schedule.recurrence {
-                let mut nonce = [0; 16];
-                getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate occurrence identity")?;
-                recurrence.occurrence = Some(format!("{:032x}", u128::from_be_bytes(nonce)));
-            }
-            schedule.state = Status::Claimed;
-            schedule.claimed_at = Some(now);
-            let claimed = schedule.clone();
-            publish_schedule(&store, &registry, initial, &audit, id, "claim", now)?;
+            let (claimed, admission) =
+                claim_pending(&goal_store, &store, &mut registry, initial, &audit, id, now)?;
             drop(store);
+            drop(goal_store);
             drop(policy);
-            #[cfg(feature = "test-hooks")]
-            crash_at("claimed")?;
-            let result = dispatch_claim(&config, &claimed, &audit);
-            #[cfg(feature = "test-hooks")]
-            if claimed.recurrence.is_some() && result.is_ok() {
-                crash_at("dispatched")?;
-            }
-            let store = Store::open_goal_schedules(&config)?;
-            let (mut registry, initial) = read_schedules(&store)?;
-            let row = registry
-                .records
-                .get_mut(id)
-                .ok_or("Claimed schedule unavailable")?;
-            if row.state != Status::Claimed || row.claimed_at != claimed.claimed_at {
-                return Err("Schedule claim changed; inspect goal receipts".into());
-            }
-            row.state = if result.is_ok() {
-                Status::Finished
-            } else {
-                Status::Held
-            };
-            let finished = crate::http::unix_seconds().max(now);
-            row.finished_at = Some(finished);
-            if result.is_ok() {
-                row.advance(finished)?;
-            }
-            publish_schedule(
-                &store,
-                &registry,
-                initial,
-                &audit,
-                id,
-                "outcome",
-                crate::http::unix_seconds().max(now),
-            )?;
-            result
+            finish_claim(&config, id, &claimed, admission, None, &audit)
         }
         _ => Err(USAGE.into()),
     }
 }
 
-fn dispatch_claim(config: &Path, schedule: &Schedule, audit: &AuditSink) -> Result<(), String> {
+fn claim_pending(
+    goal_store: &Store,
+    store: &Store,
+    registry: &mut Schedules,
+    initial: bool,
+    audit: &AuditSink,
+    id: &str,
+    now: u64,
+) -> Result<(Schedule, AutonomyAdmission), String> {
+    let admission = autonomy_admission(goal_store)?;
+    if admission == AutonomyAdmission::Disabled {
+        return Err("Autonomy disabled by operator".into());
+    }
+    let schedule = registry.records.get_mut(id).ok_or("Schedule unavailable")?;
+    if let Some(recurrence) = &mut schedule.recurrence {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "Cannot allocate occurrence identity")?;
+        recurrence.occurrence = Some(format!("{:032x}", u128::from_be_bytes(nonce)));
+    }
+    schedule.state = Status::Claimed;
+    schedule.claimed_at = Some(now);
+    let claimed = schedule.clone();
+    publish_schedule(store, registry, initial, audit, id, "claim", now)?;
+    Ok((claimed, admission))
+}
+
+fn open_schedule_store_bounded(config: &Path) -> Result<Store, String> {
+    for _ in 0..25 {
+        match Store::open_goal_schedules(config) {
+            Err(error) if error == "State in use or lock unavailable" => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    Store::open_goal_schedules(config)
+}
+
+fn finish_claim(
+    config: &Path,
+    id: &str,
+    claimed: &Schedule,
+    admission: AutonomyAdmission,
+    signal: Option<Arc<Signal>>,
+    audit: &AuditSink,
+) -> Result<(), String> {
+    let now = claimed.claimed_at.unwrap_or_else(crate::http::unix_seconds);
+    #[cfg(feature = "test-hooks")]
+    crash_at("claimed")?;
+    let result = dispatch_claim(config, claimed, admission, signal, audit);
+    #[cfg(feature = "test-hooks")]
+    if claimed.recurrence.is_some() && result.is_ok() {
+        crash_at("dispatched")?;
+    }
+    let store = open_schedule_store_bounded(config)?;
+    let (mut registry, initial) = read_schedules(&store)?;
+    let row = registry
+        .records
+        .get_mut(id)
+        .ok_or("Claimed schedule unavailable")?;
+    if row.state != Status::Claimed || row.claimed_at != claimed.claimed_at {
+        return Err("Schedule claim changed; inspect goal receipts".into());
+    }
+    row.state = if result.is_ok() {
+        Status::Finished
+    } else {
+        Status::Held
+    };
+    let finished = crate::http::unix_seconds().max(now);
+    row.finished_at = Some(finished);
+    if result.is_ok() {
+        row.advance(finished)?;
+    }
+    publish_schedule(
+        &store,
+        &registry,
+        initial,
+        audit,
+        id,
+        "outcome",
+        crate::http::unix_seconds().max(now),
+    )?;
+    result
+}
+
+pub(super) fn gateway_scheduler_loop(
+    config: &Path,
+    supervisor: &Supervisor,
+    _deadline_guard: OwnedFd,
+    wake: &OwnedFd,
+    stop: &AtomicBool,
+) {
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut buf = [0_u8; 8];
+    while !stop.load(Ordering::Acquire) {
+        while rustix::io::read(wake, &mut buf).is_ok() {}
+        let mut idx = 0;
+        while idx < workers.len() {
+            if workers[idx].is_finished() {
+                let handle = workers.swap_remove(idx);
+                let _ = handle.join();
+            } else {
+                idx += 1;
+            }
+        }
+        // Register before reading the queue: an earlier occurrence
+        // published between the snapshot and poll must wake this loop.
+        let Ok(watch) = supervisor::watch_progress(None, config) else {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        };
+        match gateway_scheduler_step(config, supervisor, &mut workers) {
+            Ok(Some(deadline)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if supervisor::wait_for_deadline_or_wake(&watch, deadline, Some(wake)).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("Gateway schedule dispatcher paused: {err}");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+    }
+    for handle in workers {
+        let _ = handle.join();
+    }
+}
+
+fn gateway_scheduler_step(
+    config: &Path,
+    supervisor: &Supervisor,
+    workers: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Result<Option<Option<u64>>, String> {
+    if supervisor.is_disabled_or_shutting_down() {
+        return Ok(Some(None));
+    }
+    // Never acquire the supervisor mutex while holding policy/goal
+    // locks. Operator toggles take the mutex before durable publication.
+    let id = {
+        let policy = PolicyFile::lock(config, false)?;
+        let settings = policy.snapshot()?;
+        verify_approvals(&settings)?;
+        let audit = audit_for(&settings)?;
+        let goal_store = open_goal_store(config)?;
+        if autonomy_admission(&goal_store)? == AutonomyAdmission::Disabled {
+            return Ok(Some(None));
+        }
+        let store = goal_store.goal_schedule_records()?;
+        let (mut registry, initial) = read_schedules(&store)?;
+        let Some(next) = registry.next_pending() else {
+            return Ok(Some(None));
+        };
+        let now = crate::http::unix_seconds();
+        if now == 0 {
+            return Err("Schedule clock unavailable".into());
+        }
+        if now < next.at {
+            return Ok(Some(Some(next.at)));
+        }
+        let id = next.goal_id.clone();
+        if now > next.expires_at {
+            let row = registry.records.get_mut(&id).ok_or("Schedule unavailable")?;
+            row.state = Status::Missed;
+            row.finished_at = Some(now);
+            row.advance(now)?;
+            publish_schedule(&store, &registry, initial, &audit, &id, "missed", now)?;
+            return Ok(None);
+        }
+        id
+    };
+    let Ok(slot) = supervisor.schedule_slot(&id) else {
+        // Slot::drop or an operator action wakes us. The watch already
+        // covers any concurrent schedule mutation.
+        return Ok(Some(None));
+    };
+    // Re-read under the durable lock after reserving capacity. The
+    // earlier snapshot grants no claim, and dropping a rejected slot
+    // must happen only after all durable locks have been released.
+    let claim = {
+        let policy = PolicyFile::lock(config, false)?;
+        let settings = policy.snapshot()?;
+        verify_approvals(&settings)?;
+        let audit = audit_for(&settings)?;
+        let goal_store = open_goal_store(config)?;
+        let store = goal_store.goal_schedule_records()?;
+        let (mut registry, initial) = read_schedules(&store)?;
+        let now = crate::http::unix_seconds();
+        let admission = autonomy_admission(&goal_store)?;
+        if !slot.admits_schedule(&admission)
+            || !registry.next_pending().is_some_and(|next| {
+                next.goal_id == id && now >= next.at && now <= next.expires_at
+            })
+        {
+            None
+        } else {
+            let (claimed, admission) =
+                claim_pending(&goal_store, &store, &mut registry, initial, &audit, &id, now)?;
+            Some((claimed, admission, audit))
+        }
+    };
+    let Some((claimed, admission, audit)) = claim else {
+        return Ok(None);
+    };
+    let signal = Some(slot.signal.clone());
+    let thread_cfg = config.to_owned();
+    workers.push(std::thread::spawn(move || {
+        let _slot = slot;
+        if let Err(err) = finish_claim(&thread_cfg, &id, &claimed, admission, signal, &audit) {
+            eprintln!("Scheduled goal run held: {err}");
+        }
+    }));
+    Ok(None)
+}
+
+fn dispatch_claim(
+    config: &Path,
+    schedule: &Schedule,
+    admission: AutonomyAdmission,
+    signal: Option<Arc<Signal>>,
+    audit: &AuditSink,
+) -> Result<(), String> {
     let Some(recurrence) = &schedule.recurrence else {
-        return run_claim(config, schedule);
+        return run_claim(config, schedule, admission, signal);
     };
     let nonce = recurrence
         .occurrence
@@ -527,6 +839,9 @@ fn dispatch_claim(config: &Path, schedule: &Schedule, audit: &AuditSink) -> Resu
     let settings = policy.snapshot()?;
     verify_approvals(&settings)?;
     let store = Store::open_goals(config)?;
+    if !admission.still_enabled(&store)? {
+        return Err(AUTONOMY_CHANGED.into());
+    }
     let mut goals = load(&store)?;
     let template = get(&goals, &schedule.goal_id, None)?;
     if !schedule.matches(template) {
@@ -582,7 +897,7 @@ fn dispatch_claim(config: &Path, schedule: &Schedule, audit: &AuditSink) -> Resu
     drop(policy);
     #[cfg(feature = "test-hooks")]
     crash_at("created")?;
-    run_claim(config, &occurrence)
+    run_claim(config, &occurrence, admission, signal)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -595,8 +910,13 @@ fn crash_at(boundary: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_claim(config: &Path, schedule: &Schedule) -> Result<(), String> {
-    let controller = Controller::open(config, &schedule.goal_id)?;
+fn run_claim(
+    config: &Path,
+    schedule: &Schedule,
+    admission: AutonomyAdmission,
+    signal: Option<Arc<Signal>>,
+) -> Result<(), String> {
+    let mut controller = Controller::open(config, &schedule.goal_id)?;
     let options = schedule.options();
     if identify(&options.runner)? != (options.runner.clone(), options.digest.clone()) {
         return Err("Scheduled runner changed".into());
@@ -612,9 +932,13 @@ fn run_claim(config: &Path, schedule: &Schedule) -> Result<(), String> {
         if now < schedule.at || now > schedule.expires_at {
             return Err("Schedule admission window ended".into());
         }
-        // change() increments revision before invoking the closure. Require
+        let store = controller.open_store()?;
+        if !admission.still_enabled(&store)? {
+            return Err(AUTONOMY_CHANGED.into());
+        }
+        // change_locked increments revision before invoking the closure. Require
         // the exact approved prior revision; do not implicitly resume a pause.
-        controller.change("schedule_prepare", |current| {
+        controller.change_locked(&store, "schedule_prepare", |current| {
             if current.revision
                 != schedule
                     .goal_revision
@@ -643,6 +967,8 @@ fn run_claim(config: &Path, schedule: &Schedule) -> Result<(), String> {
         })?;
     }
     // Existing signed durable job runner, cancellation and dispatch fencing.
+    controller.scheduled_admission = Some(admission);
+    controller.scheduled_signal = signal;
     controller.run(&options, false)?;
     if schedule.recurrence.is_some() {
         let final_goal = controller.read()?;

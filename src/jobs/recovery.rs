@@ -15,7 +15,7 @@ impl Jobs {
         let mut scoped_pins=false;
         for id in self.store.jobs()? {
             if let Some(receipt)=self.read_if_published(&self.store.job(&id)?)? {
-                scoped_pins |= receipt.goal_pending && receipt.scoped_operation.is_some();
+                scoped_pins |= receipt.goal_pending && receipt.scoped_operation.is_some() || !receipt.linked_goals.is_empty();
             }
         }
         Ok(scoped_pins)

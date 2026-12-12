@@ -1,5 +1,14 @@
 # BridgeDev capability comparison
 
+## Current CoS development checkpoint (2026-12-10)
+
+The isolated candidate adds visible model and effort choice inspection,
+explicit paused pin updates, background placement for reopening a paused
+conversation, and distinct Standard workers for live OAuth-owned goals.
+Use the [CoS capability matrix](development/COS_CAPABILITY_MATRIX.md) for the
+current scope and qualification. Provider and release acceptance are separate
+from the native and disposable Brave results. BridgeDev remains available.
+
 **Veyl 1.0.0 Linux release review — native integration PASS (2026-12-04).**
 Production 0.9.6 remains unchanged. AGY independently qualified the 407-file
 source seal, release/hooks Rust (208/208 each), Clippy, V7 (8/8), M8 (29/29),
@@ -346,3 +355,39 @@ Note: That 2026-11-25 baseline note has been superseded by Veyl `0.8.1-beta` nat
 - Initialized OAuth registries (including migrated `oauth-shared-443` state directories) support explicit optional-scope reauthorization via `--reauthorize [--yes]` (both live via `control.sock` and stopped/recovered via `recover_oauth_scope_rebind`) without deleting `oauth-state.json` or invalidating static credentials, job receipts, audit records, or unrelated OAuth registrations.
 - Optional scopes (`timeshift_retention_count`, `workspace_roots`) are bound per approved OAuth grant family (`YoloOptionalScope`), displayed explicitly during interactive `veyl connect` confirmation, clamped immediately on narrowing or removal, and never silently inherited by pre-existing tokens across reauthorization, refresh, or restart.
 - Persistent unified OAuth `tools/list` discovery includes atomic batch `edit_file` schemas, approved `rewind`/`rewind_restore`/`rewind_clear` tools when OAuth TimeShift retention is explicitly authorized, and granted `rea__*`, `rust-anything__*`, and `node-utils__*` tools.
+
+
+## 2026-12-10 — CoS 2.1.59 parity gate
+
+The new pinned feature inventory and acceptance requirements are in [CoS capability matrix](development/COS_CAPABILITY_MATRIX.md). Local Rust browser continuation, durable selection, same-project rotation, worker inbox and pause/resume with a configurable active-enrollment bound are not complete application or live signed-in parity. General browser/desktop control, remote projects, provider model selection, reusable worker sessions, recovery timeline, notifications, session recording and UX remain tracked. No production promotion.
+
+## 2026-12-10 — concurrent automatic-generation admission
+
+Opt-in Rust-owned FIFO generation slots now complement the enrollment cap.
+Verified local admission/recovery is not signed-in provider parity. See
+docs/development/COS_CAPABILITY_MATRIX.md and AUTONOMY_GENERATION_QUEUE_REPORT.md.
+
+## 2026-12-10 — browser recovery and durable timeline
+
+Local diagnostic transition history and exact ordinary missing-receipt
+recovery supplement the generation queue. No prompt replay, refund or
+implicit restart. Full provider recovery and signed-in acceptance remain
+open. See docs/development/COS_CAPABILITY_MATRIX.md.
+
+## 2026-12-10 — rotation receipt recovery
+
+Explicit destination recovery and durable last-reported browser park
+diagnostics extend the existing Rust timeline. No automatic resend,
+reload, provider quota bypass or implicit resume. Full CoS parity remains
+open; see docs/development/COS_CAPABILITY_MATRIX.md.
+
+## 2026-12-10 — paused-chat reload
+
+The minimal adapter can reload an explicitly confirmed settled paused
+conversation without resending or resetting Rust state. Missing-tab
+reopen, automatic recovery, live acceptance and full CoS parity remain open.
+
+## 2026-12-10 — closed paused-chat reopening
+
+Explicit exact-route reopening with Rust paused-state and scope checks;
+no implicit resume, resend or guessed project URL. See the capability matrix.

@@ -47,10 +47,33 @@ const extensionDefs = [
   ["provider grant", "Grant provider tool", ["Client ID", "Provider ID", "Tool name"], "write"],
   ["provider revoke", "Revoke provider tool", ["Client ID", "Provider ID", "Tool name"], "write"]
 ];
+const extensionDraftKey = "veyl-extension-draft";
 let extensionEpoch = 0, extensionBusy = false, extensionInventoryLoaded = false;
+let extensionRenderedAction = null, extensionInventoryPromise = null, extensionInventoryGeneration = 0;
 const extensionForm = byId("extension-form"), extensionAction = byId("extension-action");
 byId("extension-manager").hidden = remote;
 for (const [key,title] of extensionDefs) add(extensionAction,"option",title).value = key;
+function currentExtensionValues() {
+  return Array.from(byId("extension-fields").querySelectorAll("input,textarea"), input => input.value);
+}
+function readExtensionDraft() {
+  if (remote) return null;
+  try {
+    const raw = sessionStorage.getItem(extensionDraftKey);
+    if (!raw) return null;
+    const draft = JSON.parse(raw);
+    if (!draft || typeof draft.action !== "string" || !Array.isArray(draft.values)) return null;
+    if (!extensionDefs.some(d => d[0] === draft.action)) return null;
+    return { action: draft.action, values: draft.values.map(v => typeof v === "string" ? v : "") };
+  } catch { return null; }
+}
+function saveExtensionDraft(action = extensionAction.value, values = currentExtensionValues()) {
+  if (remote) return;
+  try { sessionStorage.setItem(extensionDraftKey, JSON.stringify({ action, values })); } catch {}
+}
+function clearExtensionDraft() {
+  try { sessionStorage.removeItem(extensionDraftKey); } catch {}
+}
 function resetExtensionReview() {
   extensionEpoch++;
   byId("extension-review").hidden = true;
@@ -66,16 +89,28 @@ function extensionControls(busy) {
 }
 function resetExtensionSession() {
   extensionInventoryLoaded = false;
+  extensionInventoryPromise = null;
+  extensionInventoryGeneration++;
+  clearExtensionDraft();
   byId("extension-inventory").replaceChildren();
   byId("extension-status").textContent = "";
   extensionControls(false);
-  renderExtensionFields();
+  renderExtensionFields([], true);
 }
-function renderExtensionFields(values = []) {
-  resetExtensionReview();
+function renderExtensionFields(values, force = false) {
+  const action = extensionAction.value;
+  const def = extensionDefs.find(d => d[0] === action);
+  if (!def) return;
   const fields = byId("extension-fields");
+  if (!force && values === undefined && extensionRenderedAction === action
+      && fields.querySelectorAll("input,textarea").length === def[2].length) {
+    byId("extension-submit").textContent = ["write","replay"].includes(def[3]) ? "Review operation" : "Preview / inspect";
+    return;
+  }
+  const draft = values === undefined ? readExtensionDraft() : null;
+  const resolved = Array.isArray(values) ? values : (draft?.action === action ? draft.values : []);
+  resetExtensionReview();
   fields.replaceChildren();
-  const def = extensionDefs.find(d => d[0] === extensionAction.value);
   for (const [i,label] of def[2].entries()) {
     const wrap = add(fields,"div","");
     wrap.className = "field";
@@ -83,56 +118,73 @@ function renderExtensionFields(values = []) {
     add(wrap,"label",label).htmlFor = id;
     const input = add(wrap,def[3]==="replay"?"textarea":"input","");
     input.id=id; input.required=true; input.autocomplete="off"; input.spellcheck=false; input.maxLength=def[3]==="replay"?8192:1024;
-    input.value=values[i] || "";
-    input.addEventListener("input",resetExtensionReview);
+    input.value=resolved[i] || "";
+    input.addEventListener("input",()=>{ resetExtensionReview(); saveExtensionDraft(action); });
   }
+  extensionRenderedAction = action;
   byId("extension-submit").textContent = ["write","replay"].includes(def[3]) ? "Review operation" : "Preview / inspect";
 }
-extensionAction.addEventListener("change",() => renderExtensionFields());
-renderExtensionFields();
+extensionAction.addEventListener("change",() => {
+  if (extensionAction.value === extensionRenderedAction) return;
+  renderExtensionFields([], true);
+  saveExtensionDraft(extensionAction.value, []);
+});
+const initialExtensionDraft = readExtensionDraft();
+if (initialExtensionDraft) extensionAction.value = initialExtensionDraft.action;
+renderExtensionFields(initialExtensionDraft?.values, true);
 function extensionSelect(key,values) {
   if (extensionBusy) return;
   extensionAction.value=key;
-  renderExtensionFields(values);
+  renderExtensionFields(values, true);
+  saveExtensionDraft(key);
   extensionForm.scrollIntoView({block:"nearest"});
   byId("extension-input-0")?.focus();
 }
 function extensionError(error) { byId("extension-status").textContent=error.message; }
 async function loadExtensionInventory() {
   if (remote || !csrf || extensionBusy) return;
+  if (extensionInventoryPromise) return extensionInventoryPromise;
   const session=csrf;
-  const data=await request("extensions");
-  if (session!==csrf || byId("dashboard").hidden) return;
-  const list=byId("extension-inventory");
-  list.replaceChildren();
-  for (const skill of data.skills) {
-    const row=add(list,"li","");
-    add(row,"strong",skill.name+" · Skill · "+(skill.enabled?"enabled":"disabled"));
-    if (skill.sha256) {
-      add(row,"code",skill.sha256);
-      button(row,"Compare",async()=>extensionSelect("skill diff-retained",[skill.name,skill.sha256]));
-      button(row,"Rollback",async()=>extensionSelect("skill rollback",[skill.name,skill.sha256]));
-      button(row,"Remove",async()=>extensionSelect("skill remove",[skill.name,skill.sha256]));
+  const generation=++extensionInventoryGeneration;
+  extensionInventoryPromise=(async()=>{
+    const data=await request("extensions");
+    if (generation!==extensionInventoryGeneration || session!==csrf || byId("dashboard").hidden) return;
+    const list=byId("extension-inventory");
+    list.replaceChildren();
+    for (const skill of data.skills) {
+      const row=add(list,"li","");
+      add(row,"strong",skill.name+" · Skill · "+(skill.enabled?"enabled":"disabled"));
+      if (skill.sha256) {
+        add(row,"code",skill.sha256);
+        button(row,"Compare",async()=>extensionSelect("skill diff-retained",[skill.name,skill.sha256]));
+        button(row,"Rollback",async()=>extensionSelect("skill rollback",[skill.name,skill.sha256]));
+        button(row,"Remove",async()=>extensionSelect("skill remove",[skill.name,skill.sha256]));
+      }
+      button(row,"Details",async()=>showDetails(skill));
     }
-    button(row,"Details",async()=>showDetails(skill));
+    for (const provider of data.providers) {
+      const row=add(list,"li","");
+      add(row,"strong",provider.id+" · "+(provider.native_identity?"Native":provider.bundle_sha256?"Reviewed package":provider.transport)+" · "+(provider.enabled?"enabled":"disabled"));
+      if (provider.bundle_sha256) {
+        add(row,"code",provider.bundle_sha256);
+        button(row,"Review tools",async()=>extensionSelect("package probe",[provider.id]));
+      }
+      if (provider.native_version) {
+        add(row,"code",provider.native_version);
+        button(row,"Review tools",async()=>extensionSelect("native probe",[provider.id]));
+        button(row,"Update",async()=>extensionSelect("native update",[provider.id,provider.native_version]));
+        button(row,"Rollback",async()=>extensionSelect("native rollback",[provider.id,provider.native_version]));
+      }
+      button(row,"Details",async()=>showDetails(provider));
+    }
+    if (!list.children.length) add(list,"li","No configured extensions.");
+    extensionInventoryLoaded=true;
+  })();
+  try {
+    return await extensionInventoryPromise;
+  } finally {
+    extensionInventoryPromise=null;
   }
-  for (const provider of data.providers) {
-    const row=add(list,"li","");
-    add(row,"strong",provider.id+" · "+(provider.native_identity?"Native":provider.bundle_sha256?"Reviewed package":provider.transport)+" · "+(provider.enabled?"enabled":"disabled"));
-    if (provider.bundle_sha256) {
-      add(row,"code",provider.bundle_sha256);
-      button(row,"Review tools",async()=>extensionSelect("package probe",[provider.id]));
-    }
-    if (provider.native_version) {
-      add(row,"code",provider.native_version);
-      button(row,"Review tools",async()=>extensionSelect("native probe",[provider.id]));
-      button(row,"Update",async()=>extensionSelect("native update",[provider.id,provider.native_version]));
-      button(row,"Rollback",async()=>extensionSelect("native rollback",[provider.id,provider.native_version]));
-    }
-    button(row,"Details",async()=>showDetails(provider));
-  }
-  if (!list.children.length) add(list,"li","No configured extensions.");
-  extensionInventoryLoaded=true;
 }
 byId("extension-refresh").addEventListener("click",()=>loadExtensionInventory().catch(extensionError));
 function showExtensionReview(result) {
@@ -163,6 +215,7 @@ function extensionApply(label,argsFor,epoch) {
     if (!window.confirm("Apply exact reviewed operation? "+args.slice(0,2).join(" "))) return;
     const result=await extensionRun(args,epoch,true);
     if (!result || epoch!==extensionEpoch) return;
+    clearExtensionDraft();
     resetExtensionReview();
     showExtensionReview(result);
     await loadExtensionInventory();
@@ -173,10 +226,13 @@ function extensionApply(label,argsFor,epoch) {
 extensionForm.addEventListener("submit",async event=>{
   event.preventDefault();
   if (remote || extensionBusy) return;
+  if (!csrf) { extensionError(Error("Dashboard session not ready; retry.")); return; }
+  const action=extensionAction.value;
+  const values=currentExtensionValues();
+  saveExtensionDraft(action,values);
   resetExtensionReview();
   const epoch=extensionEpoch;
-  const [key,,,kind]=extensionDefs.find(d=>d[0]===extensionAction.value);
-  const values=Array.from(byId("extension-fields").querySelectorAll("input,textarea"),input=>input.value);
+  const [key,,,kind]=extensionDefs.find(d=>d[0]===action);
   const command=key==="skill resource"?["skill","read"]:key.split(" ");
   let args=[...command,...(kind==="native"?values.slice(1):values)];
   if (kind==="replay") {

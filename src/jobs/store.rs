@@ -109,6 +109,8 @@ impl Store {
         Ok(store)
     }
 
+    pub(super) fn evidence_mac(&self, data: &[u8]) -> String { hex(&hmac(&self.key, data)) }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -220,7 +222,7 @@ impl Store {
     pub fn remove_finalized(&self, id: &str) -> io::Result<()> {
         let job = self.job(id)?;
         let receipt = job.read()?;
-        if receipt.goal_pending || receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
+        if receipt.goal_pending || !receipt.linked_goals.is_empty() || receipt.state.active() || receipt.state == super::receipt::State::Uncertain {
             return Err(invalid());
         }
         let _lease = job.idle_lease()?.ok_or_else(invalid)?;
@@ -345,7 +347,10 @@ impl JobDir<'_> {
             return Err(invalid());
         }
         let receipt: Receipt = serde_json::from_value(body.into())?;
-        if receipt.job_id != self.id {
+        if receipt.job_id != self.id || receipt.linked_goals.len() > 32
+            || receipt.linked_goals.iter().any(|id| !valid_id(id))
+            || receipt.linked_goals.iter().enumerate().any(|(i, id)| receipt.linked_goals[..i].contains(id))
+        {
             return Err(invalid());
         }
         Ok(receipt)

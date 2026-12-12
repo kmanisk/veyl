@@ -15,13 +15,13 @@ VEYL = Path(os.environ["MCP_GATEWAY_BIN"]).resolve()
 FAKE_CODEX = r'''#!/usr/bin/python3
 import json, os, pathlib, sys, time
 args = sys.argv[1:]
-assert args[:5] == ["--no-daemon", "-a", "never", "exec", "--sandbox"], args
-assert args[5:12] == ["workspace-write", "--ephemeral", "--ignore-user-config", "--color", "never", "--output-last-message", args[11]], args
-assert args[12:] == ["-"], args
+assert args[:7] == ["--no-daemon", "-c", 'cli_auth_credentials_store="file"', "-a", "never", "exec", "--sandbox"], args
+assert args[7:14] == ["workspace-write", "--ephemeral", "--ignore-user-config", "--color", "never", "--output-last-message", args[13]], args
+assert args[14:] == ["-"], args
 assert os.environ["CODEX_HOME"] == os.environ["HOME"]
 assert "OPENAI_API_KEY" not in os.environ
 assert "CODEX_TEST_SECRET" not in os.environ
-assert pathlib.Path(args[11]).parent.parent == pathlib.Path(os.environ["CODEX_HOME"])
+assert pathlib.Path(args[13]).parent.parent == pathlib.Path(os.environ["CODEX_HOME"])
 prompt = sys.stdin.read()
 context = json.loads(prompt.split("VEYL CONTEXT JSON\n",1)[1])
 with pathlib.Path("provider-attempts").open("a") as f:
@@ -32,15 +32,15 @@ if context["objective"] == "timeout":
     time.sleep(20)
     sys.exit(0)
 if context["objective"] == "invalid result":
-    pathlib.Path(args[11]).write_text("not json")
+    pathlib.Path(args[13]).write_text("not json")
     sys.exit(0)
 if context["objective"] == "oversized result":
-    pathlib.Path(args[11]).write_text("x" * 16384)
+    pathlib.Path(args[13]).write_text("x" * 16384)
     sys.exit(0)
 if context["objective"] == "missing result":
     sys.exit(0)
 if context["objective"] == "symlink result":
-    pathlib.Path(args[11]).symlink_to(pathlib.Path.cwd() / "provider-attempts")
+    pathlib.Path(args[13]).symlink_to(pathlib.Path.cwd() / "provider-attempts")
     sys.exit(0)
 assert context["protocol"] == "veyl-goal-turn-v1"
 if context["iteration"] == 1 and context["objective"] == "two turns":
@@ -51,7 +51,7 @@ else:
     for c in criteria:
         c["evidence"] = "Read result.txt and verified its bytes"
     output = {"progress":"verified", "roadmap":[{"id":"work","description":"Check fixture","completed":True}], "acceptance_criteria":criteria}
-pathlib.Path(args[11]).write_text(json.dumps(output))
+pathlib.Path(args[13]).write_text(json.dumps(output))
 print("not the final model response", file=sys.stdout)
 print("diagnostic output must not leak", file=sys.stderr)
 '''
@@ -115,6 +115,21 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("timed out", value["blockers"][0])
         self.assertEqual((self.workspace / "provider-attempts").read_text(), "1\n")
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_authenticated_adapter_refuses_before_cli_spawn(self):
+        args = [self.args[0], "--authenticated", *self.args[1:]]
+        result = self.invoke("paid request", args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("hard token and spend ceilings", json.loads(result.stdout)["blockers"][0])
+        self.assertFalse((self.workspace / "provider-attempts").exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_implicit_credentials_refused_before_cli_spawn(self):
+        (self.home / "auth.json").write_text("synthetic credential fixture")
+        result = self.invoke("implicit paid request")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Fixture provider home must be empty", json.loads(result.stdout)["blockers"][0])
+        self.assertFalse((self.workspace / "provider-attempts").exists())
 
     def test_invalid_admission_never_spawns(self):
         bad = self.args.copy()

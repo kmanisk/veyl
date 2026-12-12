@@ -42,6 +42,10 @@ impl Trace {
         self.events.clear();
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.owner.is_some()
+    }
+
     pub(super) fn set(&mut self, owner: &str, enabled: bool) -> bool {
         self.expire_at(Instant::now());
         if self

@@ -1,6 +1,7 @@
 //! Explicit foreground controller. Each reasoning turn is a signed durable job.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_gateway::security::audit::AuditSink;
@@ -13,6 +14,7 @@ use crate::jobs::{JobPolicy, Jobs};
 
 #[path = "schedule.rs"]
 mod schedule;
+pub(crate) use schedule::dashboard as schedule_dashboard;
 
 #[path = "supervisor.rs"]
 pub(crate) mod supervisor;
@@ -34,6 +36,30 @@ pub(super) struct Execution {
     active: Option<Active>,
     budget: Option<Budget>,
     stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    human_request: Option<HumanRequest>,
+}
+
+pub(super) const HUMAN_BLOCKER: &str = "Awaiting operator answer";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HumanRequest {
+    id: String,
+    question: String,
+    generation: u64,
+    iteration: u32,
+    answer: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanQuestion {
+    question: String,
+}
+
+fn human_text(value: &str) -> bool {
+    text(value, 1024) && !value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -161,6 +187,18 @@ struct ManagedAuthorization {
     boot_id: String,
     boot_deadline: u64,
     resume_on_restart: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    confined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<ManagedReview>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedReview {
+    selection: review::automatic::Selection,
+    binding: String,
+    ready_revision: Option<u64>,
 }
 
 impl ManagedAuthorization {
@@ -169,6 +207,10 @@ impl ManagedAuthorization {
             && self.credential.len() == 64
             && self.credential.bytes().all(|b| b.is_ascii_hexdigit())
             && is_id(&self.epoch) && self.boot_id.len() == 36 && self.boot_deadline > 0
+            && self.review.as_ref().is_none_or(|review| {
+                review.selection.valid() && review.binding.len() == 64
+                    && review.ready_revision.is_none_or(|revision| revision > self.generation)
+            })
     }
 }
 
@@ -179,11 +221,44 @@ fn credential_binding(client: &crate::http::admission::Client) -> String {
 }
 
 impl Execution {
+    pub(super) fn session_timeline(&self, timeline: &mut super::sessions::Timeline) {
+        use super::sessions::Source;
+
+        for turn in &self.history {
+            let sequence = 2 * u64::from(turn.number);
+            timeline.push(turn.started_at, Source::Native, sequence - 1, json!("iteration_started"));
+            timeline.push(turn.ended_at, Source::Native, sequence, json!("iteration_finished"));
+        }
+        if let Some(turn) = &self.active {
+            let sequence = 2 * u64::from(turn.number) - 1;
+            timeline.push(turn.started_at, Source::Native, sequence, json!("iteration_started"));
+        }
+    }
+
+    pub(super) fn session_summary(&self, limit: usize) -> Value {
+        let recent: Vec<_> = self.history.iter().rev().take(limit).map(|turn| {
+            json!({"number":turn.number,"started_at":turn.started_at,
+                "ended_at":turn.ended_at,"job_id":turn.job_id,"outcome":turn.outcome,
+                "phase":turn.continuation.as_ref().map(|row|row.phase)})
+        }).collect();
+        let active = self.active.as_ref().map(|turn|json!({
+            "number":turn.number,"started_at":turn.started_at,"job_id":turn.job_id,
+            "phase":turn.continuation.as_ref().map(|row|row.phase)
+        }));
+        json!({"total":self.history.len(),"recent":recent,"active":active,
+            "managed":self.is_managed(),"awaiting_answer":self.awaiting_answer()})
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.history.is_empty()
             && self.active.is_none()
             && self.budget.is_none()
             && self.stop_reason.is_none()
+            && self.human_request.is_none()
+    }
+
+    pub(super) fn awaiting_answer(&self) -> bool {
+        self.human_request.as_ref().is_some_and(|r| r.answer.is_none())
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -215,6 +290,24 @@ impl Execution {
         self.budget.as_ref().is_some_and(|b| b.managed.is_some())
     }
 
+    pub(super) fn automatic_review_pending(&self, revision: u64) -> bool {
+        self.budget.as_ref().and_then(|budget| budget.managed.as_ref())
+            .and_then(|auth| auth.review.as_ref())
+            .and_then(|review| review.ready_revision) == Some(revision)
+    }
+
+    pub(super) fn review_owner_authorized(
+        &self, goal: &Goal, settings: &crate::http::admission::Configuration,
+        run: &supervisor::ManagedRun, config: &Path,
+    ) -> bool {
+        self.budget.as_ref().and_then(|budget| budget.managed.as_ref()).is_some_and(|auth| {
+            auth.generation == run.generation && auth.epoch == run.epoch
+                && managed_client(goal, settings, config, auth.confined).is_ok_and(|(client, grant)| {
+                    grant == auth.grant && credential_binding(client) == auth.credential
+                })
+        })
+    }
+
     pub(super) fn controller_deadline(&self) -> Option<u64> {
         self.budget.as_ref().map(|budget| budget.deadline)
     }
@@ -239,7 +332,11 @@ impl Execution {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
-        if self.history.len() > MAX_ITERATIONS as usize
+        if self.human_request.as_ref().is_some_and(|r|
+            !is_id(&r.id) || !human_text(&r.question) || r.generation == 0 || r.iteration == 0
+                || r.iteration > self.count() || r.answer.as_deref().is_some_and(|a| !human_text(a))
+                || r.answer.is_none() && (!self.is_managed() || self.is_active()))
+            || self.history.len() > MAX_ITERATIONS as usize
             || self.history.iter().any(|turn| {
                 turn.number == 0
                     || turn.continuation.as_ref().is_some_and(|c| !c.valid(true)
@@ -326,14 +423,16 @@ impl ModelRunner for Options {
     }
 }
 
-struct Controller<'a> {
-    config: &'a Path,
-    goal_id: &'a str,
-    audit: AuditSink,
-    jobs: Jobs,
-    job_path: PathBuf,
+pub(super) struct Controller<'a> {
+    pub(super) config: &'a Path,
+    pub(super) goal_id: &'a str,
+    pub(super) audit: AuditSink,
+    pub(super) jobs: Jobs,
+    pub(super) job_path: PathBuf,
     _guard: OwnedFd,
     managed: Option<supervisor::ManagedRun>,
+    scheduled_admission: Option<supervisor::AutonomyAdmission>,
+    scheduled_signal: Option<Arc<supervisor::Signal>>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +452,8 @@ struct Response {
     #[serde(default)]
     evidence: Option<Vec<String>>,
     checkpoint: Option<Checkpoint>,
+    #[serde(default)]
+    human_request: Option<HumanQuestion>,
 }
 
 pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
@@ -461,10 +562,22 @@ fn identify(path: &Path) -> Result<(PathBuf, String), String> {
     Ok((path, format!("{:x}", hasher.finalize())))
 }
 
+pub(super) fn open_goal_store(config: &Path) -> Result<Store, String> {
+    for _ in 0..25 {
+        match Store::open_goals(config) {
+            Err(error) if error == "State in use or lock unavailable" => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    Store::open_goals(config)
+}
+
 impl<'a> Controller<'a> {
     fn open(config: &'a Path, goal_id: &'a str) -> Result<Self, String> {
         let guard = {
-            let store = Store::open_goals(config)?;
+            let store = open_goal_store(config)?;
             get(&load(&store)?, goal_id, None)?;
             store.goal_run_guard(goal_id)?
         };
@@ -485,6 +598,8 @@ impl<'a> Controller<'a> {
             job_path: job_path.clone(),
             _guard: guard,
             managed: None,
+            scheduled_admission: None,
+            scheduled_signal: None,
             jobs: Jobs::open(
                 job_path,
                 profiles.clone(),
@@ -497,19 +612,24 @@ impl<'a> Controller<'a> {
     }
 
     fn open_store(&self) -> Result<Store, String> {
-        for _ in 0..4 {
-            match Store::open_goals(self.config) {
-                Err(error) if error == "State in use or lock unavailable" => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                result => return result,
-            }
-        }
-        Store::open_goals(self.config)
+        open_goal_store(self.config)
+    }
+
+    fn print_goal(&self) -> Result<(), String> {
+        let store = self.open_store()?;
+        let registry = load(&store)?;
+        let goal = registry.goals.get(self.goal_id).ok_or("Goal unavailable")?;
+        let view = goal.with_liveness(&store, json!(goal));
+        println!("{}", serde_json::to_string_pretty(&view).map_err(|_| "Cannot encode goal response")?);
+        Ok(())
     }
 
     fn read(&self) -> Result<Goal, String> {
-        let mut registry = load(&self.open_store()?)?;
+        self.read_locked(&self.open_store()?)
+    }
+
+    fn read_locked(&self, store: &Store) -> Result<Goal, String> {
+        let mut registry = load(store)?;
         registry
             .goals
             .remove(self.goal_id)
@@ -558,6 +678,14 @@ impl<'a> Controller<'a> {
         Ok(())
     }
 
+    fn scheduled_stop_reason(&self, store: &Store) -> Option<&'static str> {
+        match self.scheduled_admission.as_ref()?.still_enabled(store) {
+            Ok(true) => None,
+            Ok(false) => Some(schedule::AUTONOMY_CHANGED),
+            Err(_) => Some("Scheduled autonomy settings unavailable"),
+        }
+    }
+
     fn run(&self, options: &Options, retry: bool) -> Result<(), String> {
         let initial = self.read()?;
         self.check_managed(&initial)?;
@@ -603,8 +731,24 @@ impl<'a> Controller<'a> {
             })?;
         }
 
+        let mut schedule_stopped = None;
         loop {
-            let goal = self.read()?;
+            let goal = {
+                let store = self.open_store()?;
+                let goal = self.read_locked(&store)?;
+                if goal.state == State::Running
+                    && let Some(reason) = self.scheduled_stop_reason(&store)
+                {
+                    self.change_locked(&store, "schedule_stop", |current| {
+                        current.state = State::Paused;
+                        current.execution.stop_reason = Some(reason.into());
+                        Ok(())
+                    })?;
+                    schedule_stopped = Some(reason);
+                    continue;
+                }
+                goal
+            };
             self.check_managed(&goal)?;
             if let Some(run) = &self.managed {
                 if run.shutdown_requested() {
@@ -615,12 +759,32 @@ impl<'a> Controller<'a> {
                     continue;
                 }
             }
+            if let Some(signal) = &self.scheduled_signal {
+                if signal.shutdown_requested() {
+                    return Err("Gateway stopped; reconcile the existing scheduled run before continuing".into());
+                }
+                if signal.stop_requested() && goal.state == State::Running {
+                    self.stop(schedule::AUTONOMY_CHANGED)?;
+                    continue;
+                }
+            }
             if let Some(active) = &goal.execution.active {
                 self.reconcile(&goal, active)?;
                 continue;
             }
+            if let Some(reason) = schedule_stopped {
+                return Err(reason.into());
+            }
+            if goal.state == State::Paused && review::automatic::pending(&goal)
+                && let Some(run) = &self.managed
+                && let Some(budget) = &goal.execution.budget
+                && let Some(review) = budget.managed.as_ref().and_then(|auth| auth.review.as_ref())
+            {
+                return review::automatic::reconcile(self, run, &review.selection,
+                    &review.binding, budget.deadline, &goal);
+            }
             if goal.state != State::Running || goal.execution.stop_reason.is_some() {
-                return if self.managed.is_some() { Ok(()) } else { print_goal(&goal) };
+                return if self.managed.is_some() { Ok(()) } else { self.print_goal() };
             }
             let budget = goal
                 .execution
@@ -644,7 +808,7 @@ impl<'a> Controller<'a> {
                 && let Some(last) = goal.execution.history.last() {
                 let retry_at = last.ended_at.saturating_add(1_u64 << budget.failures.min(4));
                 if now < retry_at {
-                    let wake = run.watch(None, self.config)?;
+                    let wake = supervisor::watch_progress(None, self.config)?;
                     let current = self.read()?;
                     if current.revision == goal.revision {
                         run.wait(&wake, retry_at.min(budget.deadline), false, false)?;
@@ -662,26 +826,37 @@ impl<'a> Controller<'a> {
                 }
             };
             let (policy, settings) = self.authority()?;
-            let client = eligible_client(&goal, &settings)?;
+            let confined = budget.managed.as_ref().is_some_and(|m| m.confined);
+            let client = if let Some(managed) = &budget.managed {
+                let (client, grant) = managed_client(&goal, &settings, self.config, confined)?;
+                if grant != managed.grant || credential_binding(client) != managed.credential {
+                    return Err("Managed goal authority changed; explicit authorization required".into());
+                }
+                client
+            } else { eligible_client(&goal, &settings)? };
             options.check_grant(client)?;
-            if let Some(managed) = &budget.managed
-                && (client.yolo_revision.as_ref() != Some(&managed.grant)
-                    || credential_binding(client) != managed.credential
-                    || !managed_grants(client)) {
-                return Err("Managed goal authority changed; explicit authorization required".into());
+            if confined {
+                confined_runner(&options.runner, &goal.workspace)?;
+                self.jobs.confined_goal_preflight(client.job_root.as_ref().ok_or("Goal workspace unavailable")?)?;
             }
 
             let timeout = (budget.deadline - now).min(client.job_runtime_limit_seconds);
+            let timeout = if confined { timeout.min(crate::jobs::SHORT_RUNTIME_MAX) } else { timeout };
             let timeout = self.managed.as_ref().map_or(timeout, |r| timeout.min(r.remaining()));
             if timeout == 0 {
                 self.stop("Execution budget reached")?;
                 continue;
             }
             let authority = client.yolo_revision.as_deref().map(|rev| (self.config, rev));
-            let binding = crate::jobs::goal_binding(authority, timeout,
+            let confined_authority = if confined {
+                Some(crate::jobs::ConfinedAuthority::new(self.config, &policy, &goal.owner, &goal.workspace, client.expires_at)?)
+            } else { None };
+            let binding = crate::jobs::goal_binding(authority, confined_authority.as_ref(), timeout,
                 client.job_cpu_percent_limit, client.job_memory_bytes_limit,
                 MAX_OUTPUT.min(client.job_output_limit_bytes));
-            let argv = options.prepare_turn(&context)?;
+            let mut argv = options.prepare_turn(&context)?;
+            // env receives an absolute, digest-checked workspace executable, not shell text.
+            if confined { argv.insert(0, "/usr/bin/env".into()); }
             let argv_sha256 = argv_hash(&argv);
             let generation = goal.revision.checked_add(1).ok_or("Goal revision overflow")?;
             let number = goal.execution.count().checked_add(1).ok_or("Iteration overflow")?;
@@ -715,12 +890,14 @@ impl<'a> Controller<'a> {
             let fence = self.begin_dispatch(&goal, &active)?;
             crash_at("dispatching");
             stop_at("dispatching");
-            // Do not hold the policy lock while waiting for a job. The signed
-            // runner revalidates this exact native grant before and during spawn.
-            drop(policy);
+            // Native workers revalidate their exact native grant at spawn.
+            // Confined Standard admission holds the policy through the short
+            // signed job publication, never through child execution.
+            let policy = confined.then_some(policy);
             let job_policy = JobPolicy {
                 scoped_operation: None,
                 goal_binding: Some(&binding),
+                confined_authority: confined_authority.as_ref(),
                 oauth_family: false,
                 oauth_bounded_workspace: false,
                 yolo: false,
@@ -730,7 +907,7 @@ impl<'a> Controller<'a> {
                     .as_deref()
                     .map(|rev| (self.config, rev)),
                 oauth: None,
-                full: true,
+                full: !confined,
                 job_runtime_limit_seconds: client.job_runtime_limit_seconds,
                 native_default_timeout: client.native_default_timeout,
                 job_cpu_percent_limit: client.job_cpu_percent_limit,
@@ -738,10 +915,14 @@ impl<'a> Controller<'a> {
                 job_output_limit_bytes: client.job_output_limit_bytes,
                 job_retention_count: client.job_retention_count,
                 broad: None,
-                workspace_mounts: None,
+                workspace_mounts: confined.then_some(&[]),
             };
-            let args = json!({"argv":argv, "timeout_seconds":timeout, "wait_seconds":0,
+            let mut args = json!({"argv":argv, "timeout_seconds":timeout, "wait_seconds":0,
                 "max_output_bytes":MAX_OUTPUT.min(client.job_output_limit_bytes), "request_id":request});
+            if confined {
+                args["cpu_percent"] = json!(client.job_cpu_percent_limit);
+                args["memory_bytes"] = json!(client.job_memory_bytes_limit);
+            }
             let result = self.jobs.call(
                 Tool::TaskRun,
                 Some(&args),
@@ -752,6 +933,7 @@ impl<'a> Controller<'a> {
                     .ok_or("Goal workspace unavailable")?,
                 job_policy,
             );
+            drop(policy);
             drop(fence);
             if result["isError"] == false {
                 crash_at("launched");
@@ -799,30 +981,34 @@ impl<'a> Controller<'a> {
         let initial = self.read()?;
         if initial.revision != request.revision || initial.state.terminal()
             || !initial.require_review || initial.workers.active()
-            || !initial.blockers.is_empty() {
-            return Err("Managed execution requires exact goal revision, no blockers, and independent review".into());
+            || (!initial.blockers.is_empty() && request.answer.is_none())
+            || initial.execution.awaiting_answer() != request.answer.is_some() {
+            return Err("Managed execution requires exact goal revision, resolved blockers, and independent review".into());
         }
         let (_policy, settings) = self.authority()?;
-        let client = eligible_client(&initial, &settings)?;
-        if !managed_grants(client) {
-            return Err("Managed runner requires the owner's existing task-run and goal grants".into());
-        }
-        let grant = client.yolo_revision.clone().ok_or("Native grant unavailable")?;
+        let confined = request.confirm_confined_runner;
+        let (client, grant) = managed_client(&initial, &settings, self.config, confined)?;
         let credential = credential_binding(client);
         let (runner, digest) = identify(&request.runner)?;
         if runner != request.runner || digest != request.runner_sha256 {
             return Err("Approved runner identity changed".into());
         }
+        if confined {
+            confined_runner(&runner, &initial.workspace)?;
+            if !request.recover {
+                self.jobs.confined_goal_preflight(client.job_root.as_ref().ok_or("Goal workspace unavailable")?)?;
+            }
+        }
         let options = Options {
             runner, digest, iterations: request.iterations, seconds: request.seconds,
-            retries: request.retries, expected_grant: Some(grant.clone()),
+            retries: request.retries, expected_grant: (!confined).then(|| grant.clone()),
         };
         if request.recover {
             let budget = initial.execution.budget.as_ref().ok_or("No managed budget to recover")?;
             let auth = budget.managed.as_ref().ok_or("No managed generation to recover")?;
-            if !matches!(initial.state, State::Running | State::Paused)
+            if !(matches!(initial.state, State::Running | State::Paused) || request.answer.is_some() && initial.state == State::Blocked)
                 || budget.runner != options.runner || budget.digest != options.digest
-                || auth.grant != grant || auth.credential != credential {
+                || auth.confined != confined || auth.grant != grant || auth.credential != credential {
                 return Err("Managed recovery authorization or state changed".into());
             }
             run.generation = auth.generation;
@@ -834,13 +1020,46 @@ impl<'a> Controller<'a> {
                 run.boot_deadline = supervisor::boot_seconds();
                 run.request_stop();
             }
-            if auth.epoch != run.epoch || initial.state != State::Running {
+            if let Some(answer) = &request.answer {
+                if auth.epoch != run.epoch || run.expired() || run.stop_requested()
+                    || run.shutdown_requested() || crate::http::unix_seconds() >= budget.deadline
+                    || initial.execution.count() >= budget.through
+                    || initial.execution.is_active() || initial.blockers != [HUMAN_BLOCKER] {
+                    return Err("Original managed authorization or remaining budget unavailable".into());
+                }
+                let generation = auth.generation;
+                self.change("human_answer", |goal| {
+                    if goal.revision != request.revision.checked_add(1).ok_or("Revision overflow")?
+                        || !matches!(goal.state, State::Blocked | State::Paused)
+                        || goal.blockers != [HUMAN_BLOCKER] || goal.execution.is_active()
+                        || run.expired() || run.stop_requested() || run.shutdown_requested()
+                        || crate::http::unix_seconds() >= budget.deadline {
+                        return Err("Human request changed before answer".into());
+                    }
+                    let pending = goal.execution.human_request.as_mut()
+                        .filter(|r| r.answer.is_none() && r.id == answer.request_id && r.generation == generation)
+                        .ok_or("Human request unavailable or already answered")?;
+                    pending.answer = Some(answer.text.clone());
+                    goal.blockers.clear();
+                    goal.state = State::Running;
+                    goal.execution.stop_reason = None;
+                    Ok(())
+                })?;
+            } else if auth.epoch != run.epoch || (initial.state != State::Running
+                && !review::automatic::pending(&initial)) {
                 run.request_stop();
             }
         } else {
             if initial.execution.is_active() || initial.reported_ready() {
                 return Err("Reconcile the existing iteration or complete independent review first".into());
             }
+            let review = request.auto_review.as_ref().map(|selection| {
+                Ok::<_, String>(ManagedReview {
+                    selection: selection.clone(),
+                    binding: selection.authorize(self.config, &settings, &initial)?,
+                    ready_revision: None,
+                })
+            }).transpose()?;
             let generation = initial.revision.checked_add(1).ok_or("Goal revision overflow")?;
             let boot_id = supervisor::boot_id()?;
             run.boot_deadline = supervisor::boot_seconds().checked_add(options.seconds)
@@ -848,11 +1067,25 @@ impl<'a> Controller<'a> {
             self.change("autonomy_start", |goal| {
                 if goal.revision != generation || goal.state.terminal()
                     || goal.execution.is_active() || goal.workers.active()
-                    || !goal.require_review || !goal.blockers.is_empty() {
+                    || !goal.require_review || (!goal.blockers.is_empty() && request.answer.is_none()) {
                     return Err("Goal changed before autonomy admission".into());
                 }
                 if run.stop_requested() || run.shutdown_requested() {
                     return Err("Autonomy admission stopped".into());
+                }
+                if let Some(answer) = &request.answer {
+                    if !matches!(goal.state, State::Blocked | State::Paused) || goal.blockers != [HUMAN_BLOCKER] {
+                        return Err("Pending human question changed".into());
+                    }
+                    let pending = goal.execution.human_request.as_mut()
+                        .filter(|r| r.answer.is_none() && r.id == answer.request_id)
+                        .ok_or("Human request unavailable or already answered")?;
+                    pending.answer = Some(answer.text.clone());
+                    goal.blockers.clear();
+                } else {
+                    // A fresh run with no pending question must not carry
+                    // an unrelated answer from an old generation.
+                    goal.execution.human_request = None;
                 }
                 goal.execution.budget = Some(Budget {
                     runner: options.runner.clone(), digest: options.digest.clone(),
@@ -863,7 +1096,7 @@ impl<'a> Controller<'a> {
                     retries: options.retries, failures: 0, stagnant: 0,
                     managed: Some(ManagedAuthorization {
                         generation, grant, credential, epoch: run.epoch.clone(), boot_id,
-                        boot_deadline: run.boot_deadline, resume_on_restart: request.resume_on_restart,
+                        boot_deadline: run.boot_deadline, resume_on_restart: request.resume_on_restart, confined, review,
                     }),
                 });
                 goal.execution.stop_reason = None;
@@ -877,7 +1110,7 @@ impl<'a> Controller<'a> {
         Ok(options)
     }
 
-    fn authority(&self) -> Result<(PolicyFile, crate::http::admission::Configuration), String> {
+    pub(super) fn authority(&self) -> Result<(PolicyFile, crate::http::admission::Configuration), String> {
         let policy = PolicyFile::lock(self.config, false)?;
         let settings = policy.snapshot()?;
         verify_approvals(&settings)?;
@@ -911,6 +1144,7 @@ impl<'a> Controller<'a> {
     fn begin_dispatch(&self, source: &Goal, expected: &Active) -> Result<Store, String> {
         let generation = expected.continuation.as_ref().ok_or("Missing continuation fence")?.generation;
         let store = self.open_store()?;
+        let stopped = self.scheduled_stop_reason(&store);
         let admitted = self.change_locked(&store, "dispatch_fence", |goal| {
             self.check_managed(goal)?;
             if self.managed.as_ref().is_some_and(|r| r.stop_requested() || r.shutdown_requested() || r.expired()) {
@@ -927,10 +1161,15 @@ impl<'a> Controller<'a> {
                 .and_then(|a| a.continuation.as_mut())
                 .filter(|c| c.phase == Phase::Claimed)
                 .ok_or("Dispatch fence rejected stale operation")?;
-            c.phase = Phase::Dispatching;
+            if let Some(reason) = stopped {
+                goal.state = State::Paused;
+                goal.execution.stop_reason = Some(reason.into());
+            } else {
+                c.phase = Phase::Dispatching;
+            }
             Ok(())
         });
-        if let Err(error) = admitted {
+        if let Err(error) = admitted.and_then(|()| stopped.map_or(Ok(()), |reason| Err(reason.into()))) {
             // Denials and uncertain publications never proceed to job admission.
             let _ = self.audit.record_runtime_mode("local_operator",
                 &format!("goal_dispatch_fence_denied/{}", self.goal_id), "standard",
@@ -984,7 +1223,7 @@ impl<'a> Controller<'a> {
             }
             Ok(())
         })?;
-        print_goal(&self.read()?)
+        self.print_goal()
     }
 
     fn hold_uncertain(&self, active: &Active, detail: &str) -> Result<(), String> {
@@ -1051,10 +1290,18 @@ impl<'a> Controller<'a> {
         }
         // Arm before inspecting the receipt, so a publication between the
         // status read and blocking wait cannot be lost.
-        let wake = self.managed.as_ref().map(|run| run.watch(Some((&self.job_path, &id)), self.config)).transpose()?;
-        if wake.is_some() && self.read()?.revision != goal.revision {
-            return Ok(());
-        }
+        let wake = if self.managed.is_some() || self.scheduled_admission.is_some() {
+            let wake = supervisor::watch_progress(Some((&self.job_path, &id)), self.config)?;
+            let store = self.open_store()?;
+            if self.read_locked(&store)?.revision != goal.revision
+                || (goal.state == State::Running && self.scheduled_stop_reason(&store).is_some())
+            {
+                return Ok(());
+            }
+            Some(wake)
+        } else {
+            None
+        };
         let arguments = serde_json::Map::new();
         let status = match self
             .jobs
@@ -1072,7 +1319,18 @@ impl<'a> Controller<'a> {
             }
         };
         let state = status["state"].as_str().ok_or("Invalid job state")?;
-        let goal_stopped = matches!(goal.state, State::Paused | State::Cancelled);
+        let revoked = goal.execution.budget.as_ref().and_then(|b| b.managed.as_ref()).is_some_and(|auth| {
+            auth.confined && !self.authority().is_ok_and(|(_policy, settings)| {
+                managed_client(goal, &settings, self.config, true).is_ok_and(|(client, grant)| {
+                    grant == auth.grant && credential_binding(client) == auth.credential
+                })
+            })
+        });
+        if revoked && goal.state == State::Running {
+            self.stop("Confined principal authorization changed")?;
+            return Ok(());
+        }
+        let goal_stopped = revoked || matches!(goal.state, State::Paused | State::Cancelled);
         let now = crate::http::unix_seconds();
         let deadline = goal
             .execution
@@ -1092,12 +1350,23 @@ impl<'a> Controller<'a> {
                     .owned_tool(Tool::JobCancel, &id, &goal.owner, &arguments)
                     .map_err(|_| "Job cancellation uncertain. Reconnect to reconcile")?;
             }
-            if let (Some(run), Some(wake)) = (&self.managed, wake) {
+            let grace = goal_stopped || deadline_reached;
+            let until = if grace { deadline.saturating_add(11) } else { deadline };
+            if let (Some(run), Some(wake)) = (&self.managed, &wake) {
                 // A bounded deadline is the only timer. Receipt and goal
                 // publication or the controller stop event wake this wait.
-                let grace = goal_stopped || deadline_reached;
-                let until = if grace { deadline.saturating_add(11) } else { deadline };
-                run.wait(&wake, until, goal_stopped, grace)?;
+                // A policy expiry is also an admission deadline for confined jobs.
+                let until = if !grace && goal.execution.budget.as_ref()
+                    .and_then(|b| b.managed.as_ref()).is_some_and(|a| a.confined) {
+                    self.authority().ok().and_then(|(_, settings)| {
+                        settings.clients.iter().find(|c| c.id == goal.owner).map(|c| c.expires_at)
+                    }).map_or(now, |expiry| until.min(expiry))
+                } else { until };
+                run.wait(wake, until, goal_stopped, grace)?;
+            } else if let (Some(signal), Some(wake)) = (&self.scheduled_signal, &wake) {
+                supervisor::wait_for_receipt_or_signal(wake, until, signal)?;
+            } else if let Some(wake) = wake {
+                supervisor::wait_for_receipt(&wake, until)?;
             } else {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -1189,6 +1458,7 @@ impl<'a> Controller<'a> {
         detail: &str,
         result: Option<Response>,
     ) -> Result<(), String> {
+        let mut captured_local_receipts = false;
         self.change("iteration_finish", |goal| {
             let active = goal
                 .execution
@@ -1202,25 +1472,63 @@ impl<'a> Controller<'a> {
             if goal.state == State::Cancelled {
                 outcome = "cancelled";
             }
+            if self.managed.is_none() && matches!(outcome, "progress" | "failed") {
+                // Preserve finished turns before ordinary receipt retention can
+                // evict them. The runner has its own pin for the active turn.
+                crate::jobs::goal_evidence::prepare(
+                    &self.job_path,
+                    &goal.id,
+                    &goal.owner,
+                    &goal.jobs,
+                    &mut goal.job_receipts,
+                    &goal.jobs,
+                    true,
+                )
+                .map_err(|_| "Goal evidence capture unavailable; inspect linked receipts")?;
+                captured_local_receipts = true;
+            }
             let mut advanced = false;
             if outcome == "progress"
                 && let Some(result) = result
             {
                 let before = achievement(goal);
+                let mut result = result;
+                if let Some(question) = result.human_request.take() {
+                    let generation = self.managed.as_ref().ok_or("Human questions require managed execution")?.generation;
+                    if !human_text(&question.question) || result.blockers.as_ref().is_some_and(|b| !b.is_empty()) {
+                        return Err("Invalid human question or mixed blockers".into());
+                    }
+                    let id = mcp_gateway::core::session::random_id::<16>().map_err(|_| "Human request identity unavailable")?;
+                    goal.execution.human_request = Some(HumanRequest {
+                        id, question: question.question, generation, iteration: active.number, answer: None,
+                    });
+                    result.blockers = Some(vec![HUMAN_BLOCKER.into()]);
+                }
                 apply(goal, result).map_err(|error| format!("Invalid runner result: {error}"))?;
                 advanced = achievement(goal) != before;
                 if !goal.blockers.is_empty() {
                     outcome = "blocked";
                     goal.state = State::Blocked;
                 } else if !goal.roadmap.is_empty() && goal.verified() {
-                    outcome = "completed";
-                    goal.state = State::Completed;
                     goal.active_task = None;
-                    goal.completed_at = Some(goal.updated_at);
+                    if goal.all_linked_jobs_captured() {
+                        outcome = "completed";
+                        goal.state = State::Completed;
+                        goal.completed_at = Some(goal.updated_at);
+                    } else {
+                        goal.state = State::Paused;
+                        goal.execution.stop_reason = Some(LINKED_JOB_EVIDENCE_REQUIRED.into());
+                    }
                 } else if goal.require_review && !goal.roadmap.is_empty() && goal.reported_ready() {
                     goal.state = State::Paused;
                     goal.active_task = None;
                     goal.execution.stop_reason = Some("Independent review required".into());
+                    if let Some(review) = goal.execution.budget.as_mut()
+                        .and_then(|budget| budget.managed.as_mut())
+                        .and_then(|auth| auth.review.as_mut())
+                    {
+                        review.ready_revision = Some(goal.revision);
+                    }
                 }
             }
             let budget = goal
@@ -1242,7 +1550,7 @@ impl<'a> Controller<'a> {
                 "failed" if budget.failures > budget.retries => {
                     Some("Runner retry budget exhausted")
                 }
-                "progress" if budget.stagnant >= 3 => {
+                "progress" if goal.state == State::Running && budget.stagnant >= 3 => {
                     Some("Three iterations made no verifiable progress")
                 }
                 "timed_out" | "interrupted" | "paused" | "cancelled" => Some(detail),
@@ -1281,6 +1589,15 @@ impl<'a> Controller<'a> {
                     c
                 }),
             });
+            if self.managed.is_some() {
+                crate::jobs::goal_evidence::prepare(&self.job_path, &goal.id, &goal.owner,
+                    &goal.jobs, &mut goal.job_receipts, &goal.jobs, goal.state.terminal())
+                    .map_err(|_| "Managed receipt capture unavailable")?;
+                if let Some(id) = goal.execution.history.last().and_then(|turn| turn.job_id.as_ref())
+                    && !goal.job_receipts.contains_key(id) {
+                    return Err("Managed turn has no authenticated terminal receipt evidence".into());
+                }
+            }
             goal.validate()
                 .map_err(|error| format!("Invalid runner result: {error}"))?;
             let encoded = serde_json::to_vec(goal).map_err(|_| "Cannot encode result")?;
@@ -1292,7 +1609,29 @@ impl<'a> Controller<'a> {
         // Durable terminal history precedes release. A crash here leaks a
         // conservative pin, never deletes an unconfirmed result.
         crash_at("after_confirm");
-        self.release_completed_pins(&self.read()?);
+        let goal = self.read()?;
+        if (self.managed.is_some() || captured_local_receipts) && crate::jobs::goal_evidence::release(
+            &self.job_path, &goal.id, &goal.owner, &[], &goal.jobs,
+            &goal.job_receipts, goal.state.terminal()).is_err() {
+            eprintln!("Linked goal evidence pin retained");
+        }
+        self.release_completed_pins(&goal);
+        if let Some(turn) = goal.execution.history.last() {
+            use crate::notifications::{Event, Kind};
+            let kind = match turn.outcome.as_str() {
+                "completed" => Some(Kind::Finished),
+                "failed" | "timed_out" => Some(Kind::Failure),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                crate::notifications::deliver_before_exit(self.config, Event {
+                    kind,
+                    session: goal.id.clone(),
+                    elapsed: Some(turn.ended_at.saturating_sub(turn.started_at)),
+                    detail: Some(goal.description.clone()),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1328,6 +1667,64 @@ fn managed_grants(client: &crate::http::admission::Client) -> bool {
     })
 }
 
+fn confined_runner(runner: &Path, workspace: &Path) -> Result<(), String> {
+    // env treats strings containing '=' as environment assignments.
+    // Never allow an approved executable path to be parsed as an assignment.
+    if runner == workspace || !runner.starts_with(workspace)
+        || runner.to_str().is_none_or(|p| p.contains('=') || p.chars().any(char::is_control) || p.len() > 192)
+    {
+        return Err("Confined runner requires an absolute workspace executable path without '=' or control characters (at most 192 bytes)".into());
+    }
+    Ok(())
+}
+
+// A confined run belongs to an explicitly provisioned static Standard
+// principal. The model process receives no MCP credential, only bounded JSON
+// and an offline, kernel-confined workspace. Native approval is not inherited.
+fn managed_client<'a>(
+    goal: &Goal, settings: &'a crate::http::admission::Configuration,
+    config: &Path, confined: bool,
+) -> Result<(&'a crate::http::admission::Client, String), String> {
+    if !confined {
+        let client = eligible_client(goal, settings)?;
+        if !managed_grants(client) {
+            return Err("Managed runner requires the owner's existing task-run and goal grants".into());
+        }
+        return Ok((client, client.yolo_revision.clone().ok_or("Native grant unavailable")?));
+    }
+    let client = settings.clients.iter().find(|c| c.id == goal.owner
+        && c.id.starts_with("veyl-model-") && c.root == goal.workspace
+        && c.mode == ExecutionMode::Standard && !c.is_disabled()
+        && c.expires_at > crate::http::unix_seconds()
+        && c.yolo_revision.is_none() && !c.native_tool_preset
+        && c.job_root.is_some() && c.extra_roots.is_empty() && c.job_extra_roots.is_empty()
+        && c.skills.is_empty() && c.upstreams.servers.is_empty()
+        && c.tools.iter().all(|tool| matches!(tool, Tool::GoalCreate | Tool::GoalGet |
+            Tool::GoalList | Tool::GoalUpdate | Tool::GoalCheckpoint | Tool::GoalNext |
+            Tool::GoalPause | Tool::GoalResume | Tool::GoalCancel | Tool::GoalComplete |
+            Tool::JobStatus | Tool::JobLogs | Tool::JobWait | Tool::JobCancel | Tool::ListJobs))
+        && [Tool::GoalGet, Tool::GoalUpdate, Tool::JobStatus].iter().all(|tool|
+            c.tools.contains(tool) && c.actions.contains(&tool.action())
+                && !c.denied_actions.contains(&tool.action()))
+        && (10..=100).contains(&c.job_cpu_percent_limit)
+        && (16*1024*1024..=256*1024*1024).contains(&c.job_memory_bytes_limit)
+    ).ok_or("Confined autonomy requires a dedicated veyl-model- Standard goal owner with bounded grants")?;
+    crate::protected_paths::validate_path(&client.root)?;
+    if !crate::protected_paths::cos_workspace_allowed(&client.root, config, settings) {
+        return Err("Confined workspace overlaps protected state".into());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(&client.root).map_err(|_| "Confined workspace unavailable")?;
+    let mut tools: Vec<_> = client.tools.iter().map(|t| t.name()).collect();
+    tools.sort_unstable();
+    let grant = format!("{:x}", Sha256::digest(json!([
+        "veyl-confined-model-v1", client.id, client.root, metadata.dev(), metadata.ino(),
+        client.expires_at, tools, client.job_runtime_limit_seconds, client.job_cpu_percent_limit,
+        client.job_memory_bytes_limit, client.job_output_limit_bytes
+    ]).to_string().as_bytes()));
+    Ok((client, grant))
+}
+
 fn eligible_client<'a>(
     goal: &Goal,
     settings: &'a crate::http::admission::Configuration,
@@ -1348,14 +1745,6 @@ fn eligible_client<'a>(
         .ok_or(
             "Automatic runs require an enabled, unexpired static YOLO owner with job access".into(),
         )
-}
-
-fn print_goal(goal: &Goal) -> Result<(), String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(goal).map_err(|_| "Cannot encode goal response")?
-    );
-    Ok(())
 }
 
 fn achievement(goal: &Goal) -> (usize, usize, bool) {
@@ -1418,6 +1807,7 @@ fn apply(goal: &mut Goal, result: Response) -> Result<(), String> {
             blockers: result.blockers,
             evidence: result.evidence,
             jobs: None,
+            handoff: None,
         },
         &|_, _| false,
     )?;
@@ -1446,7 +1836,7 @@ pub(super) fn cancel_active(jobs: &Jobs, goal: &Value) -> Result<(), String> {
         .filter(|id| is_id(id))
         .ok_or("Invalid goal ID")?;
     let owner = goal["owner"].as_str().ok_or("Invalid goal owner")?;
-    let typed: Goal = decode(goal.clone())?;
+    let typed = decode_goal_view(goal.clone())?;
     let active = typed.execution.active.as_ref().ok_or("Active goal unavailable")?;
     let job_id = if let Some(c) = &active.continuation {
         if matches!(c.phase, Phase::Prepared | Phase::Claimed) {
@@ -1479,6 +1869,7 @@ fn context(goal: &Goal) -> Result<String, String> {
         "decisions": goal.decisions, "findings": goal.findings,
         "blockers": goal.blockers, "evidence": goal.evidence,
         "require_review": goal.require_review,
+        "human_request": goal.execution.human_request,
     })
     .to_string();
     if text.len() > 8_000 {

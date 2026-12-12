@@ -75,6 +75,10 @@ pub struct Client {
     pub job_extra_roots: Vec<JobRoot>,
     #[cfg(target_os = "linux")]
     pub(crate) denied_actions: Vec<Action>,
+    #[cfg(target_os = "linux")]
+    pub(crate) oauth_ssh_principal: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub max_workers: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -85,6 +89,11 @@ pub(crate) const REVIEWER_TOOLS: [Tool; 4] =
     [Tool::ReviewRun, Tool::JobStatus, Tool::JobLogs, Tool::JobWait];
 
 impl Client {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ssh_principal(&self) -> &str {
+        self.oauth_ssh_principal.as_deref().unwrap_or(&self.id)
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.disabled || self.mode == ExecutionMode::Disabled
     }
@@ -175,6 +184,8 @@ impl Client {
             job_extra_roots: Vec::new(),
             job_root,
             denied_actions: self.denied_actions.clone(),
+            oauth_ssh_principal: None,
+            max_workers: self.max_workers,
         })
     }
 
@@ -306,6 +317,8 @@ impl Client {
             job_extra_roots: Vec::new(),
             job_root,
             denied_actions: Vec::new(),
+            oauth_ssh_principal: None,
+            max_workers: 8,
         })
     }
 }
@@ -508,6 +521,8 @@ pub struct Configuration {
     pub(crate) skills: Option<crate::skills::Skills>,
     #[cfg(target_os = "linux")]
     pub(crate) upstreams: crate::upstream::Catalog,
+    #[cfg(target_os = "linux")]
+    pub(crate) ssh_projects: crate::ssh_project::catalog::Catalog,
     #[cfg(target_os = "linux")]
     pub managed: bool,
     #[cfg(target_os = "linux")]
@@ -900,6 +915,14 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             },
             #[cfg(target_os = "linux")]
             denied_actions,
+            #[cfg(target_os = "linux")]
+            oauth_ssh_principal: None,
+            #[cfg(target_os = "linux")]
+            max_workers: entry
+                .get("max_workers")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=8).contains(n))
+                .unwrap_or(8) as usize,
         });
     }
     #[cfg(target_os = "linux")]
@@ -980,6 +1003,7 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
         static_fields.remove("skills_disabled");
         static_fields.remove("skills_managed");
         static_fields.remove("mcp_servers");
+        static_fields.remove("ssh_projects");
         static_fields.remove("default_mode");
         static_fields.remove("migrated_from");
         // Credential rotation is visible at the next admission.
@@ -1004,6 +1028,14 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
             }
             if let Some(servers) = document.get("mcp_servers") {
                 obj.insert("mcp_servers".into(), servers.clone());
+            }
+            if let Some(oauth) = oauth_settings.as_ref().filter(|oauth| oauth.enabled && oauth.workspace_edit)
+                && let Some(grant) = clients.iter().find(|client| client.id == oauth.local_client
+                    && workspace.as_ref() == Some(&client.root) && super::provider_turn::image_export_granted(client))
+                && let Some(source) = document["clients"].as_array().and_then(|entries|
+                    entries.iter().find(|entry| entry["id"].as_str() == Some(&grant.id)))
+            {
+                obj.insert("provider_image_export".into(), source.clone());
             }
         }
         Sha256::digest(stable.to_string().as_bytes()).into()
@@ -1054,6 +1086,8 @@ pub(crate) fn parse_clients(path: &Path, bytes: &[u8]) -> Result<Configuration, 
         skills: None,
         #[cfg(target_os = "linux")]
         upstreams,
+        #[cfg(target_os = "linux")]
+        ssh_projects: crate::ssh_project::catalog::Catalog::parse(path, &document)?,
     };
     #[cfg(target_os = "linux")]
     for kind in [
@@ -1196,11 +1230,37 @@ pub(crate) fn read_config(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct ConfigStamp {
     device: u64,
     inode: u64,
-    changed: (i64, i64),
+    size: u64,
+    modified: (i64, u64),
+    changed: (i64, u64),
+}
+
+#[cfg(target_os = "linux")]
+impl ConfigStamp {
+    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec().max(0).cast_unsigned()),
+            changed: (meta.ctime(), meta.ctime_nsec().max(0).cast_unsigned()),
+        }
+    }
+
+    pub(super) fn from_stat(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            size: stat.st_size.max(0).cast_unsigned(),
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1233,11 +1293,7 @@ pub(super) fn read_config_version(path: &Path) -> Result<(Vec<u8>, ConfigStamp),
     {
         return Err("credential config must be private and owned by the gateway user".into());
     }
-    let stamp = |meta: &std::fs::Metadata| ConfigStamp {
-        device: meta.dev(),
-        inode: meta.ino(),
-        changed: (meta.ctime(), meta.ctime_nsec()),
-    };
+    let stamp = ConfigStamp::from_metadata;
     let version = stamp(&meta);
     let mut bytes = Vec::new();
     (&file)

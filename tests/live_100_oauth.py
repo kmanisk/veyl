@@ -96,8 +96,6 @@ class LiveClosure(unittest.TestCase):
         path = "retention.txt"
         for i in range(16):
             self.ok("write_file", {"path": path, "content": f"v{i}\n", "overwrite": i > 0})
-        limited = self.call("write_file", {"path": path, "content": "full\n", "overwrite": True})
-        self.assertTrue(limited["isError"], limited)
         args = {"path": path, "action": "list"}
         old = self.ok("rewind", args)
         self.assertEqual(old["retained"], 16)
@@ -110,6 +108,10 @@ class LiveClosure(unittest.TestCase):
         self.assertEqual(inventory["retained"], 16)
         self.assertTrue(any(item["checkpoint"] == expected["checkpoint"] and
                             item["path"].endswith("/retention.txt") for item in inventory["checkpoints"]))
+        self.ok("write_file", {"path": path, "content": "full\n", "overwrite": True})
+        after_rollover=self.ok("rewind",args)
+        self.assertEqual(after_rollover["retained"],16)
+        self.assertEqual(after_rollover["archived"],1)
         self.ok("rewind_clear", archive)
         self.ok("rewind_clear", archive)  # Idempotent under lost responses.
         preview = self.ok("rewind", dict(args, action="preview", checkpoint=expected["checkpoint"]))
@@ -119,16 +121,16 @@ class LiveClosure(unittest.TestCase):
                                   "current_checkpoint": preview["current_checkpoint"], "confirm": True})
         redo = self.ok("rewind", args)
         self.assertEqual(redo["retained"], 16)
-        self.assertEqual(redo["archived"], 1)
+        self.assertEqual(redo["archived"], 2)
         new = next(i["checkpoint"] for i in redo["checkpoints"]
                    if i["after_sha256"] == hashlib.sha256(b"v0\n").hexdigest() and not i["created_file"])
         second = next(i["checkpoint"] for i in redo["checkpoints"]
                       if i["before_sha256"] == hashlib.sha256(b"v1\n").hexdigest())
         self.ok("rewind_clear", dict(archive, checkpoint=second))
         self.ok("rewind_restore", {"path": path, "checkpoint": new, "confirm": True})
-        self.assertEqual((self.fixture.workspace / path).read_bytes(), b"v15\n")
+        self.assertEqual((self.fixture.workspace / path).read_bytes(), b"full\n")
         for name, data in [
-            ("edit_file", {"target":"v15", "replacement":"single"}),
+            ("edit_file", {"target":"full", "replacement":"single"}),
             ("edit_file", {"edits":[{"old_text":"single","new_text":"middle"},
                                    {"old_text":"middle","new_text":"batch"}]}),
             ("apply_patch", {"expected_sha256":hashlib.sha256(b"batch\n").hexdigest(),

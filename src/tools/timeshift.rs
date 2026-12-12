@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use mcp_gateway::core::timeshift::{changed_region, valid_id};
-use mcp_gateway::security::audit::StageProof;
+use mcp_gateway::security::audit::{AuditPhase, AuditSink, StageProof};
 use mcp_gateway::security::durable_id::DurableFs;
 use mcp_gateway::security::linux_fs::{open_absolute_dir, publish_new, reopen_regular};
 use rustix::fd::OwnedFd;
@@ -27,7 +27,20 @@ pub(super) mod project;
 #[path = "provider_sessions.rs"]
 pub(crate) mod provider_sessions;
 
+// Active records remain a small hot window. Archived file history uses a
+// separate bound; project checkpoint limits are unchanged.
 const MAX_LIMIT: usize = 256;
+const MAX_FILE_ARCHIVE: usize = 16_384;
+// Expire only finalized archived file history, never active recovery records.
+const ARCHIVE_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+const EXPIRY_BATCH: usize = 32;
+const EXPIRY_INTERVAL: u64 = 3600;
+// Small process-local optimization, not a retention authority. A restart
+// simply allows another sweep. Capacity pressure always bypasses it.
+static EXPIRY_SWEEPS: std::sync::Mutex<Vec<((u64, u64), u64)>> = std::sync::Mutex::new(Vec::new());
+const FREE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+const WRITE_HEADROOM: u64 = 1024 * 1024;
+const HISTORY_PAGE: usize = 256;
 const MAX_RECORD: usize = 512 * 1024;
 
 fn fail() -> io::Error {
@@ -95,7 +108,7 @@ fn child_dir(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn read_private(dir: &OwnedFd, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+fn open_private_record(dir: &OwnedFd, name: &str, limit: usize) -> io::Result<(File, usize)> {
     let fd = fs::openat2(
         dir,
         name,
@@ -113,16 +126,18 @@ fn read_private(dir: &OwnedFd, name: &str, limit: usize) -> io::Result<Vec<u8>> 
     {
         return Err(fail());
     }
+    Ok((File::from(reopen_regular(fd, OFlags::RDONLY)?), st.st_size as usize))
+}
+
+fn read_private(dir: &OwnedFd, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+    let (file, size) = open_private_record(dir, name, limit)?;
     let mut bytes = Vec::new();
-    File::from(reopen_regular(fd, OFlags::RDONLY)?)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() != st.st_size as usize {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() != size {
         return Err(fail());
     }
     Ok(bytes)
 }
-
 
 // Interrupted private publication is never an approved checkpoint. Clean only
 // recognized, private temporary inodes under the exclusively locked store.
@@ -155,13 +170,17 @@ fn recover_stages(directory: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-
 impl Store {
     pub(super) fn open(config: &Path, owner: &str, limit: usize) -> Result<Self, MutationError> {
         Self::open_kind(config, owner, limit, false)
     }
 
-    fn open_kind(config: &Path, owner: &str, limit: usize, project: bool) -> Result<Self, MutationError> {
+    fn open_kind(
+        config: &Path,
+        owner: &str,
+        limit: usize,
+        project: bool,
+    ) -> Result<Self, MutationError> {
         (|| {
             if !(1..=MAX_LIMIT).contains(&limit) {
                 return Err(fail());
@@ -172,7 +191,11 @@ impl Store {
             let config_name = config.to_str().ok_or_else(fail)?;
             let namespace = child_dir(&base, &checksum(config_name))?;
             let owner_hash = checksum(owner);
-            let name = if project { format!("project-{owner_hash}") } else { owner_hash };
+            let name = if project {
+                format!("project-{owner_hash}")
+            } else {
+                owner_hash
+            };
             let directory = child_dir(&namespace, &name)?;
             fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
             recover_stages(&directory)?;
@@ -184,6 +207,17 @@ impl Store {
                         entry.map_or(true, |e| !matches!(e.file_name().to_bytes(), b"." | b".."))
                     }) {
                         return Err(fail());
+                    }
+                    if !project {
+                        let archive_name = format!("archive-{name}");
+                        match fs::statat(
+                            &namespace,
+                            archive_name.as_str(),
+                            AtFlags::SYMLINK_NOFOLLOW,
+                        ) {
+                            Err(Errno::NOENT) => {}
+                            _ => return Err(fail()),
+                        }
                     }
                     let mut key = [0u8; 32];
                     getrandom::fill(&mut key).map_err(|_| fail())?;
@@ -205,10 +239,10 @@ impl Store {
     }
 
     fn ids(&self) -> io::Result<Vec<String>> {
-        Self::ids_in(&self.directory, self.project)
+        Self::ids_in(&self.directory, self.project, MAX_LIMIT)
     }
 
-    fn ids_in(directory: &OwnedFd, project: bool) -> io::Result<Vec<String>> {
+    fn ids_in(directory: &OwnedFd, project: bool, max: usize) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for item in Dir::read_from(directory)? {
             let item = item?;
@@ -217,9 +251,13 @@ impl Store {
                 continue;
             }
             if project && matches!(name, "batches" | "reconstructions") {
-                let fd = fs::openat2(directory, name,
+                let fd = fs::openat2(
+                    directory,
+                    name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS)?;
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+                )?;
                 private_dir(&fd)?;
                 continue;
             }
@@ -228,7 +266,7 @@ impl Store {
                 .filter(|s| valid_id(s))
                 .ok_or_else(fail)?;
             ids.push(id.to_owned());
-            if ids.len() > MAX_LIMIT {
+            if ids.len() > max {
                 return Err(fail());
             }
         }
@@ -243,11 +281,16 @@ impl Store {
             return child_dir(&self.namespace, &name).map(Some);
         }
         match fs::openat2(
-            &self.namespace, name.as_str(),
+            &self.namespace,
+            name.as_str(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
         ) {
-            Ok(fd) => { private_dir(&fd)?; Ok(Some(fd)) }
+            Ok(fd) => {
+                private_dir(&fd)?;
+                Ok(Some(fd))
+            }
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -283,6 +326,165 @@ impl Store {
             return Err(fail());
         }
         Ok(record)
+    }
+
+    /// Make room without discarding history, while holding the existing
+    /// per-owner lock. Only authenticated, non-pending records may move.
+    /// No source pathname is opened: an absent old project is not a reason
+    /// to hold its signed history in the hot window forever.
+    pub(super) fn reserve_capacity(
+        &self,
+        sink: &AuditSink,
+        mode: &str,
+        at: u64,
+    ) -> Result<(), MutationError> {
+        let stats = fs::fstatvfs(&self.directory).map_err(|error| denied(error.into()))?;
+        if !storage_available(
+            stats.f_bavail,
+            stats.f_frsize,
+            stats.f_files,
+            stats.f_favail,
+        ) {
+            return Err(Rejected(
+                "TimeShift filesystem reserve reached; free storage without deleting history automatically",
+            ));
+        }
+        let ids = self.ids().map_err(denied)?;
+        if ids.len() < self.limit {
+            return Ok(());
+        }
+        let needed = ids.len() - self.limit + 1;
+        let pending = sink.pending_stages().map_err(denied)?;
+        let mut eligible = Vec::with_capacity(ids.len());
+        for id in ids {
+            let record = self.load_in(&self.directory, &id).map_err(denied)?;
+            if !pending
+                .iter()
+                .any(|(owner, proof)| owner == &self.owner && proof.name == record.stage.name)
+            {
+                eligible.push((record.at, id));
+            }
+        }
+        if eligible.len() < needed {
+            return Err(Rejected(
+                "TimeShift has unresolved mutations; reconcile before archiving",
+            ));
+        }
+        eligible.sort_unstable();
+        let archive = self
+            .archive_directory(true)
+            .map_err(denied)?
+            .ok_or(Rejected("TimeShift archive unavailable"))?;
+        let archive_ids = Self::ids_in(&archive, false, MAX_FILE_ARCHIVE).map_err(denied)?;
+        let stat = fs::fstat(&archive).map_err(|e| denied(e.into()))?;
+        let identity = (stat.st_dev, stat.st_ino);
+        let pressure = archive_ids.len().saturating_add(needed) > MAX_FILE_ARCHIVE;
+        let due = pressure
+            || EXPIRY_SWEEPS.lock().map_or(true, |sweeps| {
+                !sweeps.iter().any(|(key, last)| {
+                    *key == identity
+                        && at
+                            .checked_sub(*last)
+                            .is_some_and(|age| age < EXPIRY_INTERVAL)
+                })
+            });
+        let expired = if due {
+            let expired =
+                self.expire_archived(&archive, &archive_ids, &pending, sink, mode, at, needed)?;
+            if let Ok(mut sweeps) = EXPIRY_SWEEPS.lock() {
+                sweeps.retain(|(key, _)| *key != identity);
+                if sweeps.len() >= 128 {
+                    sweeps.remove(0);
+                }
+                sweeps.push((identity, at));
+            }
+            expired
+        } else {
+            0
+        };
+        let archived = archive_ids.len() - expired;
+        if archived.saturating_add(needed) > MAX_FILE_ARCHIVE {
+            return Err(Rejected(
+                "TimeShift archive capacity reached; export and review retained history",
+            ));
+        }
+        for (_, id) in eligible.into_iter().take(needed) {
+            let tool = format!("rewind_auto_archive/{id}");
+            sink.record_runtime_mode(&self.owner, &tool, mode, AuditPhase::Intent, at)
+                .map_err(denied)?;
+            let name = format!("{id}.json");
+            fs::renameat_with(
+                &self.directory,
+                name.as_str(),
+                &archive,
+                name.as_str(),
+                fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| denied(error.into()))?;
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("VEYL_TEST_TIMESHIFT_ARCHIVE").as_deref()
+                == Some(OsStr::new("after_rename"))
+            {
+                let _ = rustix::process::kill_process(
+                    rustix::process::getpid(),
+                    rustix::process::Signal::KILL,
+                );
+            }
+            fs::fsync(&archive)
+                .and_then(|()| fs::fsync(&self.directory))
+                .map_err(|_| MutationError::Uncertain)?;
+            sink.record_runtime_mode(&self.owner, &tool, mode, AuditPhase::Success, at)
+                .map_err(|_| MutationError::Uncertain)?;
+        }
+        Ok(())
+    }
+
+    /// Lazy bounded expiry. Signed capture time is authoritative; mtime
+    /// is only a conservative prefilter to avoid reading recent payloads.
+    /// No path resolution, source mutation, or cross-owner deletion.
+    #[allow(clippy::too_many_arguments)]
+    fn expire_archived(
+        &self,
+        archive: &OwnedFd,
+        ids: &[String],
+        pending: &[(String, StageProof)],
+        sink: &AuditSink,
+        mode: &str,
+        now: u64,
+        needed: usize,
+    ) -> Result<usize, MutationError> {
+        let Some(cutoff) = now.checked_sub(ARCHIVE_TTL_SECONDS) else {
+            return Ok(0);
+        };
+        let mut expired = 0;
+        for id in ids {
+            if expired >= EXPIRY_BATCH.max(needed) {
+                break;
+            }
+            let name = format!("{id}.json");
+            let stat = fs::statat(archive, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| denied(e.into()))?;
+            if u64::try_from(stat.st_mtime).map_or(true, |t| t > cutoff) {
+                continue;
+            }
+            let record = self.load_in(archive, id).map_err(denied)?;
+            if record.at > cutoff
+                || pending
+                    .iter()
+                    .any(|(owner, proof)| owner == &self.owner && proof.name == record.stage.name)
+            {
+                continue;
+            }
+            let tool = format!("rewind_auto_expire/{id}");
+            sink.record_runtime_mode(&self.owner, &tool, mode, AuditPhase::Intent, now)
+                .map_err(denied)?;
+            fs::unlinkat(archive, name.as_str(), AtFlags::empty()).map_err(|e| denied(e.into()))?;
+            fs::fsync(archive).map_err(|_| MutationError::Uncertain)?;
+            sink.record_runtime_mode(&self.owner, &tool, mode, AuditPhase::Success, now)
+                .map_err(|_| MutationError::Uncertain)?;
+            expired += 1;
+        }
+        Ok(expired)
     }
 
     pub(super) fn capture(
@@ -393,16 +595,48 @@ impl Store {
         };
         let absolute = root.path().join(path);
         match action {
-            Some("list" | "status" | "inventory") if inventory || args.len() == 2 => {
-                let file = if inventory { None } else { Some(root.target(path)?) };
+            Some("list" | "status" | "inventory")
+                if inventory
+                    || args.keys().all(|key| {
+                        matches!(key.as_str(), "action" | "path" | "limit" | "cursor")
+                    }) =>
+            {
+                let limit = match args.get("limit") {
+                    None => HISTORY_PAGE,
+                    Some(value) => value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| (1..=HISTORY_PAGE).contains(n))
+                        .ok_or(Rejected("History page limit must be 1..=256"))?,
+                };
+                let cursor = match args.get("cursor") {
+                    None => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .filter(|id| valid_id(id))
+                            .ok_or(Rejected("Invalid history cursor"))?,
+                    ),
+                };
+                let file = if inventory {
+                    None
+                } else {
+                    Some(root.target(path)?)
+                };
                 if let Some(target) = &file {
                     target.metadata()?;
                 }
-                let filter = scope.as_ref().map(|scope| root.path().join(scope.relative()));
+                let filter = scope
+                    .as_ref()
+                    .map(|scope| root.path().join(scope.relative()));
                 let ids = self.ids().map_err(denied)?;
                 let archive = self.archive_directory(false).map_err(denied)?;
-                let archived = archive.as_ref()
-                    .map(|dir| Self::ids_in(dir, false)).transpose().map_err(denied)?.unwrap_or_default();
+                let archived = archive
+                    .as_ref()
+                    .map(|dir| Self::ids_in(dir, false, MAX_FILE_ARCHIVE))
+                    .transpose()
+                    .map_err(denied)?
+                    .unwrap_or_default();
                 let mut records = Vec::new();
                 for (directory, ids, is_archived) in [
                     (Some(&self.directory), ids.as_slice(), false),
@@ -414,10 +648,10 @@ impl Store {
                     let Some(directory) = directory else { continue };
                     for id in ids {
                         let r = self.load_in(directory, id).map_err(denied)?;
-                        if filter.as_ref().map_or_else(
-                            || r.path == absolute,
-                            |prefix| r.path.starts_with(prefix),
-                        ) {
+                        if filter
+                            .as_ref()
+                            .map_or_else(|| r.path == absolute, |prefix| r.path.starts_with(prefix))
+                        {
                             let mut value = json!({"checkpoint":r.id,"unix_seconds":r.at,
                                 "before_sha256":r.before.as_deref().map(checksum),"after_sha256":r.after_sha256,
                                 "created_file":r.before.is_none(),"archived":is_archived});
@@ -434,9 +668,35 @@ impl Store {
                 if let Some(target) = &file {
                     target.check_directory()?;
                 }
-                records.sort_by_key(|r| std::cmp::Reverse(r["unix_seconds"].as_u64().unwrap_or(0)));
-                Ok(json!({"checkpoints":records,"retained":ids.len(),"limit":self.limit,
-                    "archived":archived.len(),"archive_limit":MAX_LIMIT,"coverage":"native UTF-8 file mutations"}))
+                records.sort_by(|a, b| {
+                    b["unix_seconds"]
+                        .as_u64()
+                        .cmp(&a["unix_seconds"].as_u64())
+                        .then_with(|| b["checkpoint"].as_str().cmp(&a["checkpoint"].as_str()))
+                });
+                if let Some(cursor) = cursor {
+                    let index = records
+                        .iter()
+                        .position(|r| r["checkpoint"].as_str() == Some(cursor))
+                        .ok_or(Rejected("History cursor unavailable; restart listing"))?;
+                    records.drain(..=index);
+                }
+                let more = records.len() > limit;
+                records.truncate(limit);
+                let next = more
+                    .then(|| {
+                        records
+                            .last()
+                            .and_then(|r| r["checkpoint"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+                let mut result = json!({"checkpoints":records,"retained":ids.len(),"limit":self.limit,
+                    "archived":archived.len(),"archive_limit":MAX_FILE_ARCHIVE,"archive_ttl_seconds":ARCHIVE_TTL_SECONDS,"coverage":"native UTF-8 file mutations"});
+                if let Some(next) = next {
+                    result["next_cursor"] = json!(next);
+                }
+                Ok(result)
             }
             Some("preview") if args.len() == 3 => {
                 let target = root.target(path)?;
@@ -475,9 +735,11 @@ impl Store {
                     && r.before.is_some()
                     && let Some(archive) = self.archive_directory(false).map_err(denied)?
                 {
-                    for id in Self::ids_in(&archive, false).map_err(denied)? {
+                    for id in Self::ids_in(&archive, false, MAX_FILE_ARCHIVE).map_err(denied)? {
                         let candidate = self.load_in(&archive, &id).map_err(denied)?;
-                        if candidate.path == absolute && Self::matches(&candidate, &target, &stat, &current) {
+                        if candidate.path == absolute
+                            && Self::matches(&candidate, &target, &stat, &current)
+                        {
                             guard = Some(candidate.id);
                             break;
                         }
@@ -509,7 +771,10 @@ impl Store {
         let (record, archived) = match self.load_in(&self.directory, id) {
             Ok(record) => (record, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let directory = self.archive_directory(false).map_err(denied)?.ok_or_else(|| denied(error))?;
+                let directory = self
+                    .archive_directory(false)
+                    .map_err(denied)?
+                    .ok_or_else(|| denied(error))?;
                 let record = self.load_in(&directory, id).map_err(denied)?;
                 (record, Some(directory))
             }
@@ -524,24 +789,48 @@ impl Store {
                 Some(directory) => directory,
                 None => {
                     let pending = sink.pending_stages().map_err(denied)?;
-                    if pending.iter().any(|(owner, proof)| owner == &self.owner && proof.name == record.stage.name) {
-                        return Err(Rejected("Resolve the interrupted mutation before archiving its checkpoint"));
+                    if pending.iter().any(|(owner, proof)| {
+                        owner == &self.owner && proof.name == record.stage.name
+                    }) {
+                        return Err(Rejected(
+                            "Resolve the interrupted mutation before archiving its checkpoint",
+                        ));
                     }
-                    let directory = self.archive_directory(true).map_err(denied)?
+                    let directory = self
+                        .archive_directory(true)
+                        .map_err(denied)?
                         .ok_or(Rejected("TimeShift archive unavailable"))?;
-                    if Self::ids_in(&directory, false).map_err(denied)?.len() >= MAX_LIMIT {
-                        return Err(Rejected("TimeShift archive full; inspect or explicitly clear an archived checkpoint"));
+                    if Self::ids_in(&directory, false, MAX_FILE_ARCHIVE)
+                        .map_err(denied)?
+                        .len()
+                        >= MAX_FILE_ARCHIVE
+                    {
+                        return Err(Rejected(
+                            "TimeShift archive full; inspect or explicitly clear an archived checkpoint",
+                        ));
                     }
-                    fs::renameat_with(&self.directory, name.as_str(), &directory, name.as_str(), fs::RenameFlags::NOREPLACE)
-                        .map_err(|error| denied(error.into()))?;
+                    fs::renameat_with(
+                        &self.directory,
+                        name.as_str(),
+                        &directory,
+                        name.as_str(),
+                        fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(|error| denied(error.into()))?;
                     #[cfg(feature = "test-hooks")]
-                    if std::env::var_os("VEYL_TEST_TIMESHIFT_ARCHIVE").as_deref() == Some(OsStr::new("after_rename")) {
-                        let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+                    if std::env::var_os("VEYL_TEST_TIMESHIFT_ARCHIVE").as_deref()
+                        == Some(OsStr::new("after_rename"))
+                    {
+                        let _ = rustix::process::kill_process(
+                            rustix::process::getpid(),
+                            rustix::process::Signal::KILL,
+                        );
                     }
                     directory
                 }
             };
-            fs::fsync(&directory).and_then(|()| fs::fsync(&self.directory))
+            fs::fsync(&directory)
+                .and_then(|()| fs::fsync(&self.directory))
                 .map_err(|_| MutationError::Uncertain)?;
             return Ok(json!({"archived":id}));
         }
@@ -585,5 +874,26 @@ impl Store {
         }
         write::publish(&target, Some((&file, &stat)), before, stage)?;
         Ok(checksum(before))
+    }
+}
+
+fn storage_available(blocks: u64, fragment: u64, files: u64, free_files: u64) -> bool {
+    blocks
+        .checked_mul(fragment)
+        .is_some_and(|available| available >= FREE_RESERVE + WRITE_HEADROOM + MAX_RECORD as u64)
+        && (files == 0 || free_files >= 16)
+}
+
+#[cfg(test)]
+mod rollover_tests {
+    use super::*;
+    #[test]
+    fn storage_reserve_rejects_overflow_and_low_inodes() {
+        let min = FREE_RESERVE + WRITE_HEADROOM + MAX_RECORD as u64;
+        assert!(storage_available(min, 1, 0, 0));
+        assert!(!storage_available(min - 1, 1, 0, 0));
+        assert!(!storage_available(u64::MAX, 2, 0, 0));
+        assert!(!storage_available(min, 1, 100, 15));
+        assert!(storage_available(min, 1, 100, 16));
     }
 }

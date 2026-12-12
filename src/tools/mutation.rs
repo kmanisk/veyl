@@ -131,7 +131,9 @@ impl MutationAudit {
                 };
                 root
             };
-            let compact = sink.compact_stage(&principal, &proof).map_err(|error| error.to_string())?;
+            let compact = sink
+                .compact_stage(&principal, &proof)
+                .map_err(|error| error.to_string())?;
             root.recover_stage(&proof, compact, |phase| {
                 sink.record_stage(
                     &principal,
@@ -192,7 +194,8 @@ impl MutationAudit {
     ) -> bool {
         self.sink.lock().is_ok_and(|guard| {
             guard.as_ref().is_some_and(|sink| {
-                sink.record_activity_mode(principal, tool, mode, phase, unix_seconds()).is_ok()
+                sink.record_activity_mode(principal, tool, mode, phase, unix_seconds())
+                    .is_ok()
             })
         })
     }
@@ -442,7 +445,7 @@ impl MutationAudit {
     #[cfg(target_os = "linux")]
     pub(crate) fn save_image(
         &self,
-        args: Option<&Value>,
+        (args, original): (Option<&Value>, Option<Vec<u8>>),
         root: &MutationRoot,
         principal: &str,
         now: u64,
@@ -478,7 +481,7 @@ impl MutationAudit {
             proof: None,
         };
         let result = (|| {
-            let export = super::image_export::Export::prepare(args, root, fence.2)?;
+            let export = super::image_export::Export::prepare(args, root, fence.2, original)?;
             if unix_seconds() >= expires
                 || !self.capture_fenced(
                     sink,
@@ -486,7 +489,7 @@ impl MutationAudit {
                     principal,
                     now,
                     fence,
-                    Some((export.path, false)),
+                    Some((&export.path, false)),
                 )
             {
                 return Err(MutationError::Rejected(
@@ -756,6 +759,11 @@ impl MutationAudit {
                                     content: &str| {
                 journal.prepare(Some(proof))?;
                 if let Some(store) = &store {
+                    store.reserve_capacity(
+                        sink,
+                        mode.audit_mode().unwrap_or("standard"),
+                        unix_seconds,
+                    )?;
                     store.capture(root, path, unix_seconds, proof, original, content)?;
                 }
                 Ok(())
@@ -928,17 +936,25 @@ impl MutationJournal<'_> {
             Err(MutationError::Uncertain) => AuditPhase::Uncertain,
         };
         self.healthy = self.record(phase, self.proof.as_ref());
-        if self.healthy && phase == AuditPhase::Failure
+        if self.healthy
+            && phase == AuditPhase::Failure
             && let (Some(root), Some(proof)) = (self.root, self.proof.as_ref())
         {
             self.healthy = (|| -> std::io::Result<()> {
                 if self.sink.compact_stage(self.principal, proof)? {
-                    root.recover_stage(proof, true, |phase| self.sink.record_stage(
-                        self.principal, AuditAction::StageCleanup, phase, self.unix_seconds, proof,
-                    ))?;
+                    root.recover_stage(proof, true, |phase| {
+                        self.sink.record_stage(
+                            self.principal,
+                            AuditAction::StageCleanup,
+                            phase,
+                            self.unix_seconds,
+                            proof,
+                        )
+                    })?;
                 }
                 Ok(())
-            })().is_ok();
+            })()
+            .is_ok();
         }
         if !self.healthy && result.is_ok() {
             return Err(MutationError::Uncertain);

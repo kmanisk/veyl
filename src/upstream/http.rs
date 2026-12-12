@@ -92,24 +92,7 @@ impl Http {
                 let host = uri.host().ok_or_else(invalid)?.trim_matches(['[', ']']);
                 let server_name =
                     ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-                let certificates = match ca {
-                    Some(ca) => ca,
-                    None => read_system_roots()?,
-                };
-                let mut roots = RootCertStore::empty();
-                let certs = CertificateDer::pem_slice_iter(&certificates)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(io::Error::other)?;
-                if roots.add_parsable_certificates(certs).0 == 0 {
-                    return Err(io::Error::other("No usable trust roots for upstream TLS"));
-                }
-                let config =
-                    ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                        .with_safe_default_protocol_versions()
-                        .map_err(io::Error::other)?
-                        .with_root_certificates(roots)
-                        .with_no_client_auth();
-                Some((TlsConnector::from(Arc::new(config)), server_name))
+                Some((system_tls(ca)?, server_name))
             }
             _ if token.is_none() && ca.is_none() => None,
             _ => return Err(io::Error::other("Upstream credentials require HTTPS")),
@@ -398,6 +381,26 @@ async fn connect(
         .await
         .map_err(io::Error::other)?;
     Ok((sender, tokio::spawn(connection)))
+}
+
+pub(crate) fn system_tls(ca: Option<Vec<u8>>) -> io::Result<TlsConnector> {
+    let certificates = match ca {
+        Some(ca) => ca,
+        None => read_system_roots()?,
+    };
+    let mut roots = RootCertStore::empty();
+    let certs = CertificateDer::pem_slice_iter(&certificates)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    if roots.add_parsable_certificates(certs).0 == 0 {
+        return Err(io::Error::other("No usable system TLS trust roots"));
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
 }
 
 fn read_system_roots() -> io::Result<Vec<u8>> {

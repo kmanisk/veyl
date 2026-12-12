@@ -52,7 +52,12 @@ class ScopedWorkers(durable.DurableGoals):
         claims=[]
         for i,offer in enumerate(offers):
             args={"goal_id":gid,"sequence":offer["sequence"],"action":"poll"}
-            claim=call(i,"worker_inbox",args)
+            discovered=call(i,"worker_inbox",{"action":"discover"})
+            self.assertEqual(discovered["entries"],[{"goal_id":gid,"sequence":offer["sequence"],"phase":"offered","has_profile":True}])
+            claim=call(i,"worker_inbox",{"action":"next"})
+            self.assertEqual(claim["goal_id"],gid)
+            self.assertEqual(claim["sequence"],offer["sequence"])
+            self.assertEqual(call(i,"worker_inbox",args),claim)
             call((i+1)%3,"worker_inbox",args,fail=True)
             claims.append(dict(args,action="dispatch",claim=claim["claim"]))
         call(0,"job_start",{"profile":"worker"},fail=True)
@@ -65,6 +70,12 @@ class ScopedWorkers(durable.DurableGoals):
         jobs=[call(i,"worker_inbox",claims[i]) for i in range(3)]
         self.assertEqual(len({j["job_id"] for j in jobs}),3)
         self.assertEqual(call(0,"worker_inbox",claims[0])["job_id"],jobs[0]["job_id"])
+        for i in range(3):
+            acquired=call(i,"worker_inbox",{"action":"next"})
+            self.assertEqual(acquired["phase"],"dispatching")
+            self.assertEqual(acquired["claim"],claims[i]["claim"])
+            self.assertEqual(acquired["sequence"],claims[i]["sequence"])
+
         # Mid-run means all three have actually spawned, not merely persisted
         # Starting receipts. A crash before spawn may legitimately interrupt.
         deadline=time.monotonic()+5

@@ -12,13 +12,19 @@ use sha2::{Digest, Sha256};
 use crate::tools::registry::Tool;
 
 mod handoff;
+mod client_continuation;
+pub(crate) mod browser;
 pub(crate) mod review;
 mod runner;
-pub(crate) use runner::supervisor;
+pub(crate) use runner::{schedule_dashboard, supervisor};
 pub(crate) mod workers;
+pub(crate) mod sessions;
+pub(crate) mod chronological;
 
 const MAX_GOALS: usize = 128;
 const MAX_LIST: usize = 32;
+const LINKED_JOB_EVIDENCE_REQUIRED: &str =
+    "Goal completion requires authenticated terminal receipts for all linked jobs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +104,8 @@ struct Goal {
     blockers: Vec<String>,
     evidence: Vec<String>,
     jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    job_receipts: BTreeMap<String, crate::jobs::goal_evidence::JobEvidence>,
     checkpoints: Vec<SavedCheckpoint>,
     created_at: u64,
     updated_at: u64,
@@ -119,6 +127,10 @@ struct Goal {
 struct Registry {
     version: u8,
     goals: BTreeMap<String, Goal>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chronology: BTreeMap<String, chronological::Journal>,
+    #[serde(default, skip_serializing_if = "workers::Families::empty")]
+    worker_families: workers::Families,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,6 +170,8 @@ struct Update {
     evidence: Option<Vec<String>>,
     #[serde(default)]
     jobs: Option<Vec<String>>,
+    #[serde(default)]
+    handoff: Option<Checkpoint>,
 }
 
 #[derive(Deserialize)]
@@ -230,12 +244,15 @@ impl Goal {
             .into_iter()
             .any(|entries| !text_list(entries, 32, 1024))
             || !job_ids(&self.jobs)
+            || self.job_receipts.iter().any(|(id, proof)| !self.jobs.contains(id) || !proof.valid())
             || self.checkpoints.len() > 12
             || self
                 .checkpoints
                 .iter()
                 .any(|item| !item.handoff.valid() || item.at > self.updated_at)
             || self.state == State::Blocked && self.blockers.is_empty()
+            || self.execution.awaiting_answer() && (!matches!(self.state, State::Blocked | State::Paused | State::Cancelled)
+                || self.blockers != [runner::HUMAN_BLOCKER])
             || self.state == State::Completed && !self.verified()
         {
             return Err("Invalid goal state or goal exceeds storage limits".into());
@@ -259,6 +276,10 @@ impl Goal {
             && (!self.require_review || self.review.as_ref().is_some_and(review::Review::accepted))
     }
 
+    fn all_linked_jobs_captured(&self) -> bool {
+        self.jobs.iter().all(|id| self.job_receipts.contains_key(id))
+    }
+
     fn reported_ready(&self) -> bool {
         !self.workers.active() && self.acceptance_criteria
             .iter()
@@ -272,6 +293,7 @@ impl Goal {
     // A remote model turn is not observable from the gateway.
     fn with_liveness(&self, store: &Store, mut value: Value) -> Value {
         if self.state != State::Running {
+            value["client_continuation"] = client_continuation::describe(self, &value);
             return value;
         }
         let deadline = self.execution.controller_deadline();
@@ -309,6 +331,7 @@ impl Goal {
                 value["continuation_hint"] = json!("Controller ownership could not be verified; inspect before resuming");
             }
         }
+        value["client_continuation"] = client_continuation::describe(self, &value);
         value
     }
 
@@ -397,6 +420,17 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("Invalid goal data: {error}"))
 }
 
+/// Only decode an internally generated operator/MCP goal projection.
+/// Persistent registry decoding remains strict; advisory observations
+/// never enter the stored Goal or its handoff digest.
+fn decode_goal_view(mut value: Value) -> Result<Goal, String> {
+    let fields = value.as_object_mut().ok_or("Invalid goal snapshot")?;
+    for key in ["live_state", "controller", "continuation_hint", "client_continuation"] {
+        fields.remove(key);
+    }
+    decode(value)
+}
+
 fn publish(
     store: &Store,
     registry: &Registry,
@@ -444,9 +478,14 @@ fn load(store: &Store) -> Result<Registry, String> {
         .unwrap_or_else(|| Registry {
             version: 1,
             goals: BTreeMap::new(),
+            chronology: BTreeMap::new(),
+            worker_families: workers::Families::default(),
         });
-    if registry.version != 1 || registry.goals.len() > MAX_GOALS {
+    if registry.version != 1 || registry.goals.len() > MAX_GOALS || !registry.worker_families.valid() {
         return Err("Invalid goal registry".into());
+    }
+    if registry.chronology.iter().any(|(id, journal)| !registry.goals.contains_key(id) || !journal.valid()) {
+        return Err("Invalid goal event journal".into());
     }
     for (id, goal) in &registry.goals {
         if id != &goal.id {
@@ -470,6 +509,19 @@ pub(crate) fn reconcile_published_pins(config:&Path,jobs:&crate::jobs::Jobs)->Re
         failed |= goal.workers.release_published_pins(|owner,id,op,digest|
             jobs.release_scoped_pin(owner,id,op,digest)).is_err();
     }
+    use crate::jobs::goal_evidence::LinkDisposition;
+    failed |= jobs.reconcile_linked_evidence(|goal, owner, job| {
+        let Some(goal) = registry.goals.get(goal).filter(|g| g.owner == owner) else {
+            return LinkDisposition::Keep;
+        };
+        if let Some(proof) = goal.job_receipts.get(job) {
+            LinkDisposition::Captured(proof)
+        } else if goal.state.terminal() || !goal.jobs.iter().any(|id| id == job) {
+            LinkDisposition::Discard
+        } else {
+            LinkDisposition::Keep
+        }
+    }).is_err();
     if failed { Err("Some published receipt pins remain retained".into()) } else { Ok(()) }
 }
 
@@ -516,6 +568,7 @@ fn create_goal(
             blockers: Vec::new(),
             evidence: Vec::new(),
             jobs: Vec::new(),
+            job_receipts: BTreeMap::new(),
             checkpoints: Vec::new(),
             created_at: now,
             updated_at: now,
@@ -536,6 +589,7 @@ pub(crate) fn execute(
     tool: Tool,
     args: Value,
     record: impl Fn(&str, AuditPhase) -> bool,
+    job_state: Option<&Path>,
     owns_job: impl Fn(&str, &str) -> bool,
 ) -> Result<Value, String> {
     // Managed controllers share this short transaction lock with MCP calls.
@@ -582,6 +636,11 @@ pub(crate) fn execute(
         Tool::GoalGet | Tool::GoalNext => {
             let id = decode::<Reference>(args)?.goal_id;
             let goal = get(&registry, &id, owner)?;
+            if !goal.job_receipts.is_empty() {
+                crate::jobs::goal_evidence::verify(job_state.ok_or("Goal evidence store unavailable")?,
+                    &goal.id, &goal.owner, &goal.job_receipts)
+                    .map_err(|_| "Goal evidence authentication unavailable")?;
+            }
             return Ok(goal.with_liveness(&store, if tool == Tool::GoalGet {
                 json!(goal)
             } else {
@@ -595,7 +654,9 @@ pub(crate) fn execute(
                     .flatten();
                 json!({"goal_id":goal.id,"objective":goal.description,"state":goal.state,
                     "revision":goal.revision,"task":task,"checkpoint":goal.checkpoints.last(),
-                    "blockers":goal.blockers,"jobs":goal.jobs,"progress":goal.progress})
+                    "blockers":goal.blockers,"jobs":goal.jobs,"progress":goal.progress,
+                    "workspace":goal.workspace,"acceptance_criteria":goal.acceptance_criteria,
+                    "job_receipts":goal.job_receipts,"require_review":goal.require_review})
             }));
         }
         Tool::GoalCreate => {
@@ -607,7 +668,7 @@ pub(crate) fn execute(
     }
 
     let mut args = args;
-    if tool == Tool::GoalCheckpoint
+    if matches!(tool, Tool::GoalCheckpoint | Tool::GoalUpdate)
         && let Some(handoff) = args.get_mut("handoff").and_then(Value::as_object_mut)
     {
         // Some connector serializers materialize omitted optional fields as
@@ -639,7 +700,16 @@ pub(crate) fn execute(
         && !matches!(tool, Tool::GoalPause | Tool::GoalCancel) {
         return Err("An iteration owns this goal. Pause or cancel it before editing".into());
     }
+    let previous_jobs = current.jobs.clone();
+    if tool == Tool::GoalCheckpoint || tool == Tool::GoalUpdate
+        && args.get("handoff").is_some_and(|handoff| !handoff.is_null())
+    {
+        chronological::checkpoint(&mut registry, &id)?;
+    }
     let goal = registry.goals.get_mut(&id).ok_or("Goal unavailable")?;
+    if goal.execution.awaiting_answer() && !matches!(tool, Tool::GoalPause | Tool::GoalCancel) {
+        return Err("Pending operator question requires the local autonomy answer action".into());
+    }
     goal.review = None; // every ordinary revision invalidates the prepared check
     goal.updated_at = crate::http::unix_seconds().max(goal.updated_at);
     goal.revision = goal
@@ -653,17 +723,7 @@ pub(crate) fn execute(
         }
         Tool::GoalCheckpoint => {
             let save: Save = decode(args)?;
-            if !save.handoff.valid() || !save.handoff.jobs.iter().all(|job| goal.jobs.contains(job))
-            {
-                return Err("Invalid checkpoint. Link owned jobs to the goal first".into());
-            }
-            if goal.checkpoints.len() == 12 {
-                goal.checkpoints.remove(0);
-            }
-            goal.checkpoints.push(SavedCheckpoint {
-                at: goal.updated_at,
-                handoff: save.handoff,
-            });
+            save_checkpoint(goal, save.handoff)?;
         }
         Tool::GoalPause
             if matches!(goal.state, State::Pending | State::Running | State::Blocked) =>
@@ -695,7 +755,56 @@ pub(crate) fn execute(
         goal.completed_at = Some(goal.updated_at);
     }
     goal.workers.stop_if_needed(goal.state);
-    publish(&store, &registry, &id, &record)
+    // Verify pending mutations before making any receipt changes.
+    goal.job_receipts.retain(|job, _| goal.jobs.contains(job));
+    goal.validate()?;
+    // A damaged/unavailable evidence store must never prevent a durable
+    // operator stop. Cancellation reconciliation follows publication.
+    let capture = job_state.filter(|_| !matches!(tool, Tool::GoalPause | Tool::GoalCancel)
+        && (!goal.jobs.is_empty() || !previous_jobs.is_empty()));
+    if let Some(path) = capture {
+        if !record(&id, AuditPhase::Intent) {
+            return Err("Goal evidence audit intent unavailable".into());
+        }
+        if crate::jobs::goal_evidence::prepare(path, &goal.id, &goal.owner,
+            &goal.jobs, &mut goal.job_receipts, &previous_jobs, goal.state.terminal()).is_err() {
+            record(&id, AuditPhase::Uncertain);
+            return Err("Goal evidence capture unavailable; inspect linked receipts".into());
+        }
+    }
+    if tool == Tool::GoalComplete
+        && !goal.jobs.is_empty()
+        && (capture.is_none() || !goal.all_linked_jobs_captured())
+    {
+        record(&id, AuditPhase::Failure);
+        return Err(LINKED_JOB_EVIDENCE_REQUIRED.into());
+    }
+    let result = publish(&store, &registry, &id, &|id, phase| {
+        capture.is_some() && phase == AuditPhase::Intent || record(id, phase)
+    });
+    if result.is_err() && capture.is_some() {
+        record(&id, AuditPhase::Uncertain);
+    }
+    let result = result?;
+    let goal = get(&registry, &id, owner)?;
+    if let Some(path) = job_state.filter(|_| tool != Tool::GoalPause)
+        && crate::jobs::goal_evidence::release(path, &goal.id, &goal.owner, &previous_jobs,
+            &goal.jobs, &goal.job_receipts, goal.state.terminal()).is_err()
+    {
+        eprintln!("Goal evidence pin retained; inspect linked receipts");
+    }
+    if let State::Completed | State::Failed = goal.state {
+        use crate::notifications::{Event, Kind};
+        let event = Event {
+            kind: if goal.state == State::Completed { Kind::Finished } else { Kind::Failure },
+            session: goal.id.clone(),
+            elapsed: Some(goal.updated_at.saturating_sub(goal.created_at)),
+            detail: Some(goal.description.clone()),
+        };
+        drop(store);
+        crate::notifications::deliver_before_exit(config, event);
+    }
+    Ok(result)
 }
 
 fn apply_update(
@@ -751,6 +860,20 @@ fn apply_update(
         }
         goal.jobs = jobs;
     }
+    if let Some(handoff) = update.handoff {
+        save_checkpoint(goal, handoff)?;
+    }
+    Ok(())
+}
+
+fn save_checkpoint(goal: &mut Goal, handoff: Checkpoint) -> Result<(), String> {
+    if !handoff.valid() || !handoff.jobs.iter().all(|job| goal.jobs.contains(job)) {
+        return Err("Invalid checkpoint. Link owned jobs to the goal first".into());
+    }
+    if goal.checkpoints.len() == 12 {
+        goal.checkpoints.remove(0);
+    }
+    goal.checkpoints.push(SavedCheckpoint { at: goal.updated_at, handoff });
     Ok(())
 }
 
@@ -808,6 +931,7 @@ pub(crate) fn operator_call(
             )
             .is_ok()
         },
+        settings.job_state_path(),
         |owner, job| {
             settings
                 .job_state_path()
@@ -818,6 +942,9 @@ pub(crate) fn operator_call(
 
 pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::io::Read;
+    if args.first().is_some_and(|arg| arg == "browser") {
+        return browser::cli(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "autonomy") {
         return supervisor::cli(&args[1..]);
     }

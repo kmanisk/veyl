@@ -1,3 +1,50 @@
+## CoS 2.1.59 Pass 3 candidate (2026-12-13)
+
+Both guarded, warning-denied Clippy profiles and both guarded release builds
+passed. The isolated ELF copies have mode `0700`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `evidence/release/veyl` | `0847c586f2ae5ddf1b3e8547ded638a3c9bb8de47d5a5fa35211d31a0e4c0c1b` |
+| `evidence/hooks/veyl` | `eef8b663d6ce9add5975ca288960f637f538731f96c6d9a0e7862508cb1dee59` |
+
+The release passed 51 Python tests with two hook-only skips. The hooks build passed 85 Python tests. The JavaScript unit suites passed 75 tests. The original-image suite includes an isolated Brave profile, disposable HTTPS provider markup and the real native host. The OAuth tests use independent authenticated families and disposable workspace policies.
+
+| Python suite | Release | Hooks |
+| --- | ---: | ---: |
+| `chronological_events.py` | 3 passed | 3 passed |
+| `cos_image_export_nth.py` | 6 passed | 6 passed |
+| `cos_image_export.py` | 6 passed | 10 passed |
+| `image_export_integrity.py` | 3 passed | 3 passed |
+| `image_export_png_formats.py` | 4 passed | 4 passed |
+| `view_image.py` | 4 passed | 4 passed |
+| `notifications.py` | 6 passed | 6 passed |
+| `cos_worker_lifecycle.py` | 3 passed | 3 passed |
+| `cos_sessions.py` | 5 passed, 2 skipped | 7 passed |
+| `oauth_goal_event_stream.py` | 2 passed | 2 passed |
+| `oauth_yolo_lifecycle.py` | 3 passed | 3 passed |
+| `dashboard_session_timeline.py` | 2 passed | 2 passed |
+| `dashboard_visible_transcript.py` | 4 passed | 5 passed |
+| `dashboard_goal_browser.py` | Hooks only | 27 passed |
+
+Three additional release suites passed 13 tests. Dashboard live events
+passed 3, dashboard replay passed 2, and provider turns passed 8.
+
+Build and test receipts and the complete changed-file list are in the
+candidate's sibling `evidence/pass3` directory.
+
+AGY owns all five locked RED contracts, the full Rust release and hooks unit suites, the allocator builds and matrix, and the `pinned_read_benchmark.py` and `m8_paired_benchmark.py` performance benchmarks. The external signed-in preview and the separate SSH host remain separate acceptance gates. Production promotion awaits independent and operator acceptance.
+
+## Isolated CoS 2.1.59 development checkpoint (2026-12-10)
+
+See [exact checkpoint and limitations](../../AUTONOMY_CODEX_CHECKPOINT.md).
+The signed-in isolated Brave profile verified three visible model choices
+and the native paused GPT-6.2 / high pin. OAuth worker admission and local
+pre-dispatch cancellation passed isolated MCP and dashboard checks. The
+capability matrix and independent release gates remain open.
+
+---
+
 # Veyl 1.4.4 — production activation, 2026-12-09
 
 Release: https://github.com/kmanisk/veyl/releases/tag/v1.4.4
@@ -5102,3 +5149,136 @@ artifacts and limitations. Native adapter boundary only; real authenticated
 provider call, confined dedicated MCP identity, automated approval/review
 orchestration and general receipt retention are not complete. No production
 promotion.
+
+## Native autonomy evidence and operator-input checkpoint (2026-12-09)
+
+PARTIAL; ready for isolated personal preview, not production. Working tree
+on candidate/autonomous-goals, base 70bbfd63369bd2d9da73bc77083d4107187f4080.
+Durable authenticated job metadata, bounded pending-link pins, operator
+question/answer and generation-bound resumption implemented. Real OAuth
+receipt eviction regression now passes. Invalid evidence cannot block an
+operator stop. Stale answer and revoked budget are rejected; new budget
+requires explicit confirmation. No dependencies or unsafe code added.
+
+Final artifact: ../evidence/answer-hardened/veyl (relative to source root).
+Release, strict Clippy, 242 Rust tests, supervisor 9/9 including hook-only
+crash test, evidence 3/3, OAuth eviction 1/1, continuation 13/13, adapter
+fixture 5/5, durable goals 10 passed/2 hook-only skips, dashboard 5/5,
+real disposable Brave interaction and preview readiness passed. Locked
+pins 28+10 verified; full locked suite not executed. Initial OAuth
+retention test corrected for same-second receipt ordering and rerun.
+No authenticated provider call or production promotion. See GOALS.md and
+candidate evidence/answer-hardened/verification.md. Confined model identity,
+provider authorization/cost checks, automatic independent review and
+independent AGY acceptance remain open.
+
+
+## Autonomy continuation checkpoint (2026-12-09)
+
+PARTIAL, not ready for AGY acceptance or promotion. See AUTONOMY_IMPLEMENTATION_REPORT.md for exact source, jobs, checks, usage-limit interruption, remaining security gates and recovery instructions. The previous answer-hardened candidate remains intact.
+
+
+## 2026-12-09 confined managed autonomy candidate
+
+PARTIAL: see [AUTONOMY_CONFINED_REPORT.md](../../AUTONOMY_CONFINED_REPORT.md). Offline confined execution and automatic review built and locally tested; real authenticated provider and hard budget gates remain blocked. Do not deploy. AGY independent acceptance and locked regression suite are required.
+
+
+## 2026-12-09 ChatGPT-first client continuation candidate
+
+PARTIAL: see ../../AUTONOMY_CLIENT_REPORT.md. No inference API backend required. Preserve the separate provider candidate. The client continuation contract does not initiate ChatGPT turns. The corrected release build/test job is e3c9be6b70fb781f439f1116b4ce7aa2; inspect its receipts before acceptance. No production promotion.
+
+
+## 2026-12-09 browser continuation candidate
+
+Local fixture PASS, full parity PARTIAL. See ../../AUTONOMY_BROWSER_REPORT.md. Exact candidate release and evidence preserved; no production promotion.
+
+## Browser final-phase checkpoint (2026-12-10)
+
+Candidate built and local tests passed, including 35 corrected crash-hook tests and 10 corrected release bridge tests. See AUTONOMY_BROWSER_FINAL_REPORT.md and ../evidence/SHA256SUMS. Actual desktop isolated preview launched. Full CoS parity, signed-in workflow and independent acceptance remain open. Do not promote.
+
+
+## Browser permission recovery (2026-12-10)
+
+Reproduced and fixed fresh-chat reservation before permission admission. New popup and 63 passing release regressions (5 hook-only skips), exact candidate sealed. See AUTONOMY_BROWSER_PERMISSION_REPORT.md. Live/combined desktop acceptance and full CoS parity remain open; do not promote.
+
+
+## Integrated browser continuation dashboard (2026-12-10)
+
+Prior permission candidate operator desktop fixture passed 2/2. New dashboard candidate adds local operator enrollment/prepare/status/stop, goal_moved UX, shared Rust admission. Strict Clippy/build and 53 regressions passed (2 hook-only skips). See AUTONOMY_BROWSER_DASHBOARD_REPORT.md. Live signed-in and independent acceptance remain open; do not promote.
+
+
+## Prepared browser queue (2026-12-10)
+
+Corrected release and strict Clippy pass; 66 passed, 5 hook-only skips. See AUTONOMY_BROWSER_QUEUE_REPORT.md. Independent AGY acceptance requested; live signed-in workflow and full CoS parity remain open.
+
+
+## Combined retention/browser checkpoint (2026-12-10)
+
+Final guarded build and 63 selected regression passes, 12 hook-only skips, no failures. Automatic 30-day archived-history expiry; duplicate JSON, runner projection and controller admission fixes; real isolated Brave window rotation verified. See AUTONOMY_RETENTION_REPORT.md. Independent acceptance, signed-in trial and exact operator approval outstanding. No production changes.
+
+
+## Project conversation and visible provider controls (2026-12-10)
+
+Selected regression 66 passed, 12 hook-only skips; guarded release/Clippy passed. Existing project URL enrollment and visible selection guard implemented, actual isolated Brave fixtures passed. See AUTONOMY_PROJECT_CONTROLS_REPORT.md. Independent exact candidate acceptance and live trial pending.
+
+
+## Standard-chat model continuity checkpoint (2026-12-10)
+
+Extension-only candidate carries known visible selection across automatic rotation, with 48 unique selected regression passes. Prior Rust ELF reused unchanged. See AUTONOMY_MODEL_CONTINUITY_REPORT.md. Independent and signed-in acceptance remain pending.
+
+
+## Durable selection and TimeShift recovery (2026-12-10)
+
+79 release regression passes, 12 hook-only skips; dedicated hook pending/rollover, runner, supervisor and durable suites passed. See AUTONOMY_DURABLE_SELECTION_REPORT.md. No production promotion.
+
+
+## Same-project browser rotation (2026-12-10)
+
+Canonical project enrollment and exact visible-link rotation implemented; 53 selected regressions including actual Brave positive and wrong-project negative passed. See AUTONOMY_PROJECT_ROTATION_REPORT.md. Live provider trial and exact operator approval remain open.
+
+
+## Integrated worker orchestration and final local acceptance (2026-12-10)
+
+Exact release: 105 selected passing executions including pinned V7 8/8; exact same-source hook build: 49 passing executions, all 16 release hook skips covered. Durable model pin, canonical same-project rotation, TimeShift rollover/expiry and local worker dashboard/discover/next integrated. See AUTONOMY_WORKER_ORCHESTRATION_REPORT.md. Live signed-in and full independent acceptance, OAuth-owner mailbox and automatic independent session launch remain open. Do not promote without exact approval.
+
+
+## CoS 2.1.59 parity checkpoint — browser pause/capacity (2026-12-10)
+
+110 selected release passes including locked V7 8/8, five skips, no final failures. Durable pause, active-enrollment cap, bounded goal-lock acquisition, actual Brave regression. See AUTONOMY_CHAT_CONTROLS_REPORT.md and COS_CAPABILITY_MATRIX.md. Full CoS parity and signed-in acceptance outstanding. No promotion.
+
+
+## CoS 2.1.59 — generation queue (2026-12-10)
+
+Opt-in FIFO generation admission and durable held-slot settlement, corrected same-document project routing. 82 selected release passes including locked V7 8/8, two hook-only skips, zero final failures. See AUTONOMY_GENERATION_QUEUE_REPORT.md and COS_CAPABILITY_MATRIX.md. Full parity and signed-in acceptance remain open. No production promotion.
+
+
+## CoS 2.1.59 — browser recovery timeline (2026-12-10)
+
+Bounded atomic diagnostic timeline and explicit exact ordinary send receipt recovery without replay. 85 selected passing cases including locked V7 8/8, two hook-only skips, no final failures. See AUTONOMY_RECOVERY_TIMELINE_REPORT.md and COS_CAPABILITY_MATRIX.md. Provider signed-in and independent acceptance remain open; no promotion.
+
+
+## CoS 2.1.59 — rotation recovery (2026-12-10)
+
+89 selected release passes including locked V7 8/8, two hook-only skips, zero failures. Rotation receipt recovery and durable allowlisted park diagnostics verified locally. See AUTONOMY_ROTATION_RECOVERY_REPORT.md. Full independent-test readiness remains open. No promotion.
+
+
+## CoS 2.1.59 — safe paused-chat reload (2026-12-10)
+
+Explicit confirmed current-document reload, guarded by existing Rust paused enrollment, no uncertain or held receipt, visible settled page and empty draft. Exact unchanged Rust ELF reused. 83 selected release passes, two hook-only skips, strengthened negative cases pass; prior exact ELF locked V7 8/8. See AUTONOMY_SAFE_RELOAD_REPORT.md. Independent-test readiness remains open; no promotion.
+
+
+## CoS 2.1.59 — closed paused-chat reopening (2026-12-10)
+
+Explicit exact existing route, paused Rust enrollment and project scope, no uncertain/held receipt, duplicate checks, no implicit resume/send. 87 distinct selected passes, two hook-only skips, zero final failures; unchanged exact ELF prior V7 8/8. See AUTONOMY_SAFE_REOPEN_REPORT.md. Full independent-test readiness open. No promotion.
+
+## CoS integration candidate — December 2026
+
+The accepted RC1 integrates goal and worker lifecycle, browser continuation,
+notifications, chronological session events, generated image export and scoped
+SSH operations. Independent acceptance passed the five parity contracts,
+locked V7/M8, allocator and pinned performance gates. Live isolated OAuth
+preview and controlled local upgrade passed. Separate-host SSH acceptance
+was deferred; inherited environment/baseline-dependent cases and intermittent
+supervisor stalls remain documented in the private acceptance evidence.
+This source integration retains the existing package version; it does not
+replace an existing release tag or publish a new registry package.

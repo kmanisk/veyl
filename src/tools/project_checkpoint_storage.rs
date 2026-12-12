@@ -451,15 +451,24 @@ fn load_ranged(
 
 // Small signed metadata normally fits in an on-demand stack buffer. Large
 // trees spill once to the heap; never buffer file contents here.
-struct Metadata<'a> {
+pub(super) struct Metadata<'a> {
     inline: &'a mut [u8],
     len: usize,
     spill: Vec<u8>,
     limit: usize,
 }
 
-impl Metadata<'_> {
-    fn bytes(&self) -> &[u8] {
+impl<'a> Metadata<'a> {
+    pub(super) fn new(inline: &'a mut [u8], limit: usize) -> Self {
+        Self {
+            inline,
+            len: 0,
+            spill: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
         if self.spill.is_empty() {
             &self.inline[..self.len]
         } else {

@@ -25,7 +25,7 @@ pub(super) struct Native {
     pub legacy_operator: bool,
     pub managed_login: bool,
     pub unified: bool,
-    workspace_edit: bool,
+    pub(super) workspace_edit: bool,
     workspace_tools: bool,
     pub workspace_jobs: bool,
     workspace_upstreams: bool,
@@ -48,6 +48,19 @@ pub(super) struct Scope {
     upstreams: bool,
     commands: bool,
     interactive: bool,
+}
+
+fn image_export_client(settings: &Configuration, scope: Scope) -> Option<&Client> {
+    let oauth = settings.oauth.as_ref()?;
+    if !scope.edit || !oauth.enabled || !settings.managed {
+        return None;
+    }
+    let root = settings.workspace.as_ref()?;
+    settings.clients.iter().find(|client| {
+        client.id == oauth.local_client && &client.root == root
+            && !client.is_disabled() && client.expires_at > unix_seconds()
+            && super::provider_turn::image_export_granted(client)
+    })
 }
 
 fn unified_oauth_tools(
@@ -79,6 +92,9 @@ fn unified_oauth_tools(
         ]);
         if scope.edit {
             set.extend([Tool::WriteFile, Tool::ApplyPatch, Tool::EditFile]);
+        }
+        if image_export_client(settings, scope).is_some() {
+            set.insert(Tool::CosSaveImage);
         }
         // This flag participates in the durable issuer binding. It is
         // absent by default, never implied by a previous read grant.
@@ -144,6 +160,8 @@ fn unified_oauth_tools(
 }
 
 fn eligible_client(client: &Client, now: u64, scope: Scope) -> bool {
+    let image_export = scope.edit && client.automatic_project_checkpoints
+        && super::provider_turn::supported(Tool::CosSaveImage, client);
     !client.is_disabled()
         && client.mode == ExecutionMode::Standard
         && now < client.expires_at
@@ -160,6 +178,7 @@ fn eligible_client(client: &Client, now: u64, scope: Scope) -> bool {
                 a,
                 Action::ListTools | Action::ReadFile | Action::GoalRead | Action::GoalWrite
             ) || scope.edit && matches!(a, Action::WriteFile | Action::ApplyPatch)
+                || image_export && *a == Action::ProjectCheckpoint
                 || scope.tools && *a == Action::SearchFiles
                 || scope.jobs
                     && matches!(
@@ -185,6 +204,7 @@ fn eligible_client(client: &Client, now: u64, scope: Scope) -> bool {
         && client.tools.iter().all(|t| {
             *t == Tool::ReadFile
                 || t.is_goal()
+                || image_export && matches!(t, Tool::ProjectCheckpoint | Tool::CosUsage | Tool::CosSaveImage)
                 || scope.edit && matches!(t, Tool::WriteFile | Tool::ApplyPatch | Tool::EditFile)
                 || scope.tools
                     && matches!(
@@ -1064,7 +1084,22 @@ impl Native {
             None
         };
         let expires_at = identity.expires_at.max(now.saturating_add(1));
-        Client::from_unified_oauth(
+        let oauth_ssh_principal = (!yolo && identity.persistent && settings.managed)
+            .then(|| job_owner(identity))
+            .filter(|owner| settings.ssh_projects.has_client(owner));
+        if let Some(principal) = &oauth_ssh_principal {
+            tools.insert(Tool::SshProject);
+            actions.push(Action::SshProject);
+            if settings.ssh_projects.has_writer(principal) {
+                tools.insert(Tool::SshProjectMutate);
+                actions.push(Action::SshProjectMutate);
+            }
+            if settings.ssh_projects.has_job_client(principal) {
+                tools.insert(Tool::SshProjectJob);
+                actions.push(Action::SshProjectJob);
+            }
+        }
+        let mut client = Client::from_unified_oauth(
             self.server.local_client().to_owned(),
             self.root.clone(),
             actions,
@@ -1076,7 +1111,19 @@ impl Native {
                 approved_workspace_roots: approved_workspace_roots.as_ref(),
             },
             settings,
-        )
+        )?;
+        client.oauth_ssh_principal = oauth_ssh_principal;
+        if !yolo && client.tools.contains(&Tool::CosSaveImage)
+            && let Some(grant) = image_export_client(settings, scope)
+        {
+            client.automatic_project_checkpoints = true;
+            client.expires_at = client.expires_at.min(grant.expires_at);
+            client.provider_turn_keys.clone_from(&grant.provider_turn_keys);
+            // These grants are for the export's capture and accounting.
+            client.tools.extend([Tool::ProjectCheckpoint, Tool::CosUsage]);
+            client.actions.push(Action::ProjectCheckpoint);
+        }
+        Ok(client)
     }
 
     pub fn resolve_client_override(

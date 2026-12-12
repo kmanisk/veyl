@@ -7,6 +7,7 @@ mod cos_worker;
 pub(crate) mod cos_exec;
 pub(crate) mod host;
 mod launch;
+pub(crate) mod goal_evidence;
 mod logs;
 mod process;
 mod receipt;
@@ -15,6 +16,7 @@ mod resources;
 mod runner;
 mod sandbox;
 mod session;
+pub(crate) use session::ConfinedAuthority;
 pub(crate) mod store;
 mod upstream_workspace;
 mod worktree;
@@ -78,6 +80,7 @@ pub(crate) fn oauth_owner(value:&str)->bool {
 pub(crate) struct JobPolicy<'a> {
     /// Internal-only goal receipt binding; remote arguments cannot set it.
     pub goal_binding: Option<&'a str>,
+    pub confined_authority: Option<&'a ConfinedAuthority>,
     pub scoped_operation: Option<&'a ScopedOperation>,
     pub oauth_family: bool,
     pub oauth_bounded_workspace: bool,
@@ -98,9 +101,9 @@ pub(crate) struct JobPolicy<'a> {
 }
 
 pub(crate) fn goal_binding(
-    authority: Option<(&Path, &str)>, timeout: u64, cpu: u64, memory: u64, output: usize,
+    authority: Option<(&Path, &str)>, confined: Option<&ConfinedAuthority>, timeout: u64, cpu: u64, memory: u64, output: usize,
 ) -> String {
-    receipt::goal_binding(authority.map(session::NativeAuthority::new).as_ref(),
+    receipt::goal_binding(authority.map(session::NativeAuthority::new).as_ref(), confined,
         timeout, cpu, memory, output)
 }
 
@@ -157,8 +160,23 @@ impl Jobs {
             .lock()
             .is_ok_and(|sink| sink.check_binding().is_ok())
     }
+    pub(crate) fn reconcile_linked_evidence<'a>(&self,
+        disposition: impl Fn(&str, &str, &str) -> goal_evidence::LinkDisposition<'a>,
+    ) -> io::Result<()> {
+        goal_evidence::reconcile(self.store.path(), disposition)
+    }
     pub(crate) fn oauth_launch_available(&self)->bool {
         self.scopes.is_some() && self.available()
+    }
+    /// Reject unsafe confined workspaces before recording a dispatch intent.
+    /// Launch and worker admission independently recheck the same boundary.
+    pub(crate) fn confined_goal_preflight(&self, root: &JobRoot) -> Result<(), String> {
+        if self.scopes.is_none() || !self.available() {
+            return Err("Confined goals require an available resource manager and audit store".into());
+        }
+        let handle = root.identity().handle().map_err(|_| "Confined workspace identity changed")?;
+        sandbox::verify_oauth_workspace(&handle).map_err(|_| "Confined workspace contains unsupported aliases, mounts or special files")?;
+        sandbox::probe().map_err(|_| "Confined sandbox unavailable".to_owned())
     }
     pub(crate) fn cos_launch_available(&self) -> bool {
         self.scopes.is_some() && self.available()

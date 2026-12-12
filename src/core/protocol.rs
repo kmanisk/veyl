@@ -23,6 +23,9 @@ impl Session {
             server_version,
         }
     }
+    pub fn is_ready(&self) -> bool {
+        self.phase == Phase::Ready
+    }
     pub fn parse_error() -> Value {
         error(Value::Null, -32700, "Parse error")
     }

@@ -8,10 +8,14 @@ use crate::protocol::Protocol;
 
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
-pub fn run<I: BufRead, O: Write>(
+pub fn run<I: BufRead, O: Write>(input: I, output: O, mut protocol: Protocol) -> io::Result<()> {
+    run_dispatch(input, output, |message| protocol.dispatch(message))
+}
+
+pub(crate) fn run_dispatch<I: BufRead, O: Write>(
     mut input: I,
     mut output: O,
-    mut protocol: Protocol,
+    mut dispatch: impl FnMut(Value) -> Option<Value>,
 ) -> io::Result<()> {
     let mut line = Vec::new();
 
@@ -37,7 +41,7 @@ pub fn run<I: BufRead, O: Write>(
             Some(Protocol::oversized_message(MAX_MESSAGE_BYTES))
         } else {
             match serde_json::from_slice::<Value>(payload) {
-                Ok(request) => protocol.dispatch(request),
+                Ok(request) => dispatch(request),
                 Err(_) => Some(Protocol::parse_error()),
             }
         };

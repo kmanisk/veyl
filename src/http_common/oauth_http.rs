@@ -2005,6 +2005,7 @@ where
     };
     let route_label = match (!admin).then(|| public_route(req.uri().path())).flatten() {
         Some(Route::Mcp) => "mcp",
+        Some(Route::GoalEvents) => "goal_events",
         Some(Route::ProtectedResource) => "protected_resource",
         Some(Route::AuthorizationServer) => "authorization_server",
         Some(Route::Register) => "register",
@@ -2178,8 +2179,8 @@ where
                 }
                 return AdmissionOutcome::Reply(error(StatusCode::NOT_FOUND, "not_found"));
             };
-            if route == Route::Mcp {
-                if has_query {
+            if matches!(route, Route::Mcp | Route::GoalEvents) {
+                if has_query && route == Route::Mcp {
                     if !state.public_budget.take(60) {
                         return AdmissionOutcome::Reply(oauth_error(Error::Capacity));
                     }

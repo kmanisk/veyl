@@ -71,7 +71,7 @@ impl Jobs {
             .ok_or("Scoped job profile changed")?;
         let root=JobRoot::open(&client.root).map_err(|_|"Scoped job root unavailable")?;
         let policy=JobPolicy{
-            goal_binding:None,scoped_operation:Some(operation),oauth_family:false,oauth_bounded_workspace:false,
+            goal_binding:None,confined_authority:None,scoped_operation:Some(operation),oauth_family:false,oauth_bounded_workspace:false,
             yolo:false,session:None,native_authority:None,oauth:None,full:false,
             job_runtime_limit_seconds:client.job_runtime_limit_seconds,native_default_timeout:None,
             job_cpu_percent_limit:client.job_cpu_percent_limit,job_memory_bytes_limit:client.job_memory_bytes_limit,

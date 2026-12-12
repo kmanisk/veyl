@@ -146,6 +146,19 @@ impl Profile {
 #[derive(Clone)]
 pub(crate) struct Profiles(BTreeMap<String, Profile>);
 
+impl Profiles {
+    pub(crate) fn ssh_profile_within_limits(&self, name: &str, policy: &super::JobPolicy<'_>) -> bool {
+        self.0.get(name).is_some_and(|profile| {
+            !profile.interactive
+                && !profile.pty
+                && profile.timeout_seconds <= policy.job_runtime_limit_seconds
+                && profile.cpu_percent <= policy.job_cpu_percent_limit
+                && profile.memory_bytes <= policy.job_memory_bytes_limit
+                && profile.max_output_bytes <= policy.job_output_limit_bytes
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewProfile {
@@ -160,6 +173,9 @@ pub(crate) struct ReviewProfile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobDocument {
+    // The HTTP admission catalog validates SSH grants and keys separately.
+    #[serde(default, rename = "ssh_projects")]
+    _ssh_projects: Option<serde_json::Value>,
     #[serde(rename = "clients")]
     _clients: Vec<JobClient>,
     #[serde(rename = "audit_log")]

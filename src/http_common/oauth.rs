@@ -135,6 +135,7 @@ impl Resource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Mcp,
+    GoalEvents,
     ProtectedResource,
     AuthorizationServer,
     Register,
@@ -154,8 +155,13 @@ pub fn public_route(path: &str) -> Option<Route> {
         "/oauth/register" => Some(Route::Register),
         "/oauth/authorize" => Some(Route::Authorize),
         "/oauth/token" => Some(Route::Token),
-        _ => None,
+        _ => goal_events_id(path).map(|_| Route::GoalEvents),
     }
+}
+
+pub fn goal_events_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/api/oauth/goals/")?.strip_suffix("/events")?;
+    (id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
 }
 
 pub struct Registration {

@@ -137,6 +137,29 @@ The local Goals tab shows persistent progress, associated job logs and lifecycle
 controls. The dashboard’s status check reports live audit availability. Use
 the audit view or `veyl audit verify` for ledger verification. See [Goals](GOALS.md).
 
+In **Goals**, open **Inspect grouped project chats** and choose **Related
+folders** for an enrolled project. This editor uses the enrolled owner's
+explicit Standard workspace roots. A saved folder becomes unavailable if
+its approval is removed or its directory identity changes. Remove an
+unavailable entry before selecting a replacement. Saving updates local
+organization metadata and leaves filesystem tool grants and the provider
+conversation untouched. Projects spanning distinct owners or workspaces
+cannot share a related-folder list.
+
+Open a goal and select **Inspect schedule** to see its stored due time and
+current occurrence state. **Cancel pending schedule** requires confirmation
+and the current schedule snapshot. If another action changes or claims it,
+inspect again before retrying. Claimed work uses its existing goal and job
+controls. Schedule creation and due dispatch still use the local CLI.
+Disabling autonomy holds eligible pending occurrences and fences claims that
+have already been prepared. An admitted scheduled job waits for changes to
+its goal state, autonomy settings or signed receipt within the existing
+run deadline. The job controller cancels the job when autonomy is disabled
+and retains its receipt. A pending
+occurrence can run after re-enabling autonomy if it is within its approved
+window. An expired occurrence is recorded as missed. A held claim requires
+operator inspection.
+
 The Clients view shows bearer and OAuth connections in the same list. Use
 the Grants action to open and search individual categories. YOLO, revocation
 and the default for future approvals require local confirmation. The default
@@ -152,3 +175,125 @@ the selected job client. In Clients, Y/S/X select native YOLO, Standard or
 revocation. In Upstreams, p probes the selected provider and opens its
 capability details. Goals shows the roadmap, evidence, runner iterations and
 job links with P/R/C for pause, resume and cancellation.
+
+### Reusable worker families
+
+Inspect eligible workers in a pending/running goal. In **Reusable worker
+families**, enter a name, comma-separated existing distinct Standard
+worker client IDs, and concurrent assignment limit (1–3). Explicitly
+confirm Save. The reservation applies to that goal's owner and workspace
+across goals. Enter task context and select **Offer to idle family
+member** to create one ordinary authenticated worker offer. Explicit
+follow-ups still use the direct worker selector and sequence. Direct
+offers respect the family reservation and capacity. An idle family can
+be edited or removed with a fresh inspection; credential rotations
+require explicit rebinding. The limit concerns assignments, not arbitrary
+jobs or provider sessions. No provider account or permission is created.
+
+### Retained browser event replay
+
+Open a client-continuation goal and select **Read retained events**.
+**Read next event page** advances the exact decimal cursor, including
+after a gateway restart. Pages contain at most 16 displayed events
+from the existing globally bounded 128-transition ledger; a retention
+warning means older history might be missing. The paired-local GET
+endpoint is `/api/dashboard/goal-browser?view=events&goal_id=ID&after=0&limit=16`.
+Its response includes exact `next_after`, `high_watermark`, and
+`retained_from` decimal strings, `has_more`, `history_gap`, and scoped
+event rows. Cursor zero starts at retained history, not necessarily the
+first historical event. This is a read-only diagnostic view; no
+automatic polling, provider transcript, SSE or send authority.
+
+### Live browser transitions
+
+Within a client-continuation goal, **Follow live events** opens a paired
+local SSE connection and **Stop live events** closes it. Reopen explicitly
+to resume the last cursor for the goal. The API uses
+`/api/dashboard/goal-browser/events/stream?goal_id=ID&after=0&limit=16`
+(or the dashboard-prefixed equivalent). A valid `Last-Event-ID` header
+resumes after the exact decimal cursor. Events are `browser_transition`,
+`cursor`, `history_gap` and `end`. At most four live streams are admitted.
+Only existing retained browser transitions are published; no provider
+transcript or control authority. Logout, shutdown and bounded lifetime
+end the stream. Goal panel replacement or navigation closes the UI
+connection; the retained history remains available.
+
+### Session history
+
+Select **Inspect session history** in a goal to read a bounded coherent
+snapshot of native iterations, worker assignment metadata, current and
+archived browser enrollment, retained browser transitions, linked jobs
+and checkpoint times. The paired-local endpoint is
+`/api/dashboard/goal-session?goal_id=ID`. Each source returns at most
+16 rows, with exact decimal revisions/cursors. A recorded active
+iteration or retained receipt summary does not establish live execution
+or independent receipt verification. Browser events retain their
+existing gap indicators and cursor replay path. The snapshot has no
+raw messages, tool outputs or authority to act, and is refreshed only
+by explicit inspection.
+
+**Show chronological events** orders up to 32 retained goal creation,
+checkpoint, native iteration and browser transition records by recorded
+time. Ties retain sequence order within each source. Older untimed
+worker assignments remain in the grouped history view. The timeline
+contains metadata and uses the same paired-local access requirement.
+
+### Queued operator input
+
+Inspect an existing browser enrollment, enter up to 2048 UTF-8 bytes
+and select **Append operator input**. Each enrollment can hold up to
+eight inputs, bounded further by its remaining turns. Appending
+requires local confirmation and only changes the queue. The existing
+authorized claim takes the next input in order. Veyl retains the
+exact prompt for receipt recovery.
+
+After the goal revision changes, review the goal and select
+**Confirm remaining inputs** to authorize them on the current revision.
+Use **Cancel next input** to remove the first unsent item. The paired
+dashboard API also accepts `cancel_at` with a zero-based index at the
+inspected revision. Uncertain sends must be reconciled before editing.
+Rotation or rearming carries no queued input to a new enrollment.
+
+## Phone notifications
+
+Notifications start disabled. Configure ntfy or Telegram as the local
+operator. The default policy sends generic status notices. A completed
+provider turn uses elapsed time from its first signed gateway request. A
+standalone goal uses elapsed time from creation, and a managed goal uses the
+finished iteration's elapsed time.
+
+Use `veyl notifications status --config PATH` to inspect settings and
+delivery counters. Pass a JSON settings patch on standard input to
+`veyl notifications configure --confirm --config PATH`. Supply the ntfy
+destination under `ntfy` with `enabled`, `server`, `topic`, and an optional
+`token`. Telegram takes `enabled`, a bot `token`, and a numeric `chat_id`.
+The response shows whether a token is configured. Use a null token to remove
+it. The registry is owner-only, adjacent to the gateway configuration.
+ntfy bearer authentication requires HTTPS or an exact loopback destination.
+
+Quiet hours use the machine time zone and wrap across midnight. Automatic
+delivery allows one successful notice per kind and session in 120 seconds
+and up to 20 per rolling hour. A failed POST leaves those allowances
+available. With `only_when_away` enabled, Veyl checks the Linux login session's
+idle hint. When that hint is unavailable, Veyl uses recent local dashboard
+actions as a presence signal. `veyl notifications test --confirm --config PATH`
+sends a generic test immediately through the configured destination.
+
+The paired local API is `/api/dashboard/notifications`. GET requires the
+paired cookie and CSRF token. POST additionally requires the exact dashboard
+origin and `confirm: true`. Actions are `configure` with a `settings` patch,
+`test`, or `remote` with a `command`. The commands are `status`, `pause`,
+`resume`, `stop`, and `deny`. Goal mutations require `goal_id` and
+`revision`. Denial uses the opaque `request_id` returned in the pending
+request summary. A denial resolves the inert request without executing its
+command. The same controls are available through `veyl notifications remote`.
+
+## Independent provider workers
+
+The companion's prepared list includes worker starts and wakes after an
+authenticated `agents` call. Select the entry and launch it in the chosen
+browser window. A start opens a new conversation. A wake opens or focuses
+the worker's existing conversation and sends the pending message there.
+The native host records the claim before allowing a send and binds the
+observed receipt to the worker. A sleeping worker releases its active slot,
+and the 400,000-token ceiling makes its next finish permanent.

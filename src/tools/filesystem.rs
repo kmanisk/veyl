@@ -555,7 +555,7 @@ pub(super) fn read_text(file: &File, expected: &Stat) -> Result<String, Mutation
     if expected.st_size > MAX_TEXT_BYTES as i64 {
         return Err(Rejected("Target exceeds the 65536-byte limit"));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((expected.st_size.max(0) as usize).min(MAX_TEXT_BYTES) + 1);
     file.take(MAX_TEXT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Rejected("Cannot read target file"))?;

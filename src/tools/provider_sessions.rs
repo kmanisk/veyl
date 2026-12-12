@@ -24,6 +24,8 @@ use subtle::ConstantTimeEq;
 
 #[path = "provider_requests.rs"]
 mod human;
+#[path = "provider_agents.rs"]
+pub(crate) mod agents;
 use crate::tools::MutationRoot;
 
 const MAX_SESSIONS: usize = 128;
@@ -76,6 +78,8 @@ impl From<io::Error> for Error {
 struct Registry {
     version: u8,
     sessions: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<agents::AgentRun>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +96,8 @@ struct Record {
     retired_transports: Vec<[u8; 24]>,
     generation: u64,
     turn: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_started_at: Option<u64>,
     turn_number: u64,
     request_number: u64,
     history_chain: Id,
@@ -265,6 +271,7 @@ impl Record {
             retired_transports: Vec::new(),
             generation: 1,
             turn: c.turn,
+            turn_started_at: None,
             turn_number: 0,
             request_number: 0,
             history_chain: [0; 32],
@@ -291,7 +298,7 @@ impl Record {
         }
         Ok(())
     }
-    fn advance(&mut self, c: &Claims, rebind: bool) -> Result<(), Error> {
+    fn advance(&mut self, c: &Claims, rebind: bool, now: u64) -> Result<(), Error> {
         if self.request_number.checked_add(1) != Some(c.request_number) {
             return Err(Error::Unverified);
         }
@@ -305,6 +312,9 @@ impl Record {
             }
         } else if self.turn_number.checked_add(1) != Some(c.turn_number) || self.turn == c.turn {
             return Err(Error::Unverified);
+        }
+        if self.turn_number != c.turn_number {
+            self.turn_started_at = Some(now);
         }
         self.turn = c.turn;
         self.turn_number = c.turn_number;
@@ -353,12 +363,19 @@ pub(crate) enum Control<'a> {
     Plan(&'a Value),
     Finish(&'a str),
     Usage,
-    Agents,
+    Agents(agents::AgentsCommand<'a>),
     HumanCreate(&'a Value, &'a MutationRoot, &'a dyn Fn(&str)->bool),
     HumanStatus(&'a str, &'a MutationRoot, &'a dyn Fn(&str)->bool),
 }
 impl<'a> Control<'a> {
-    pub(crate) fn session_tool(tool: crate::tools::registry::Tool, args: Option<&'a Value>, root: &'a MutationRoot, allowed: &'a dyn Fn(&str)->bool) -> Result<Self, Error> {
+    pub(crate) fn session_tool(
+        tool: crate::tools::registry::Tool,
+        args: Option<&'a Value>,
+        root: &'a MutationRoot,
+        allowed: &'a dyn Fn(&str) -> bool,
+        max_workers: usize,
+        workspace: &'a str,
+    ) -> Result<Self, Error> {
         use crate::tools::registry::Tool;
         let args = args.ok_or(Error::InvalidArguments)?;
         let map = args.as_object().ok_or(Error::InvalidArguments)?;
@@ -375,13 +392,20 @@ impl<'a> Control<'a> {
                 let id=map.get("id").and_then(Value::as_str).filter(|s|human::valid_id(s)).ok_or(Error::InvalidArguments)?;
                 Ok(Self::HumanStatus(id,root,allowed))
             }
-            Tool::CosAgents if map.len() == 1 && map.get("action").and_then(Value::as_str) == Some("status") => Ok(Self::Agents),
+            Tool::CosAgents => Ok(Self::Agents(agents::parse_agents_command(args, workspace, max_workers)?)),
             _ => Err(Error::InvalidArguments),
         }
     }
 
     fn after_finish(self) -> bool {
-        matches!(self, Self::Usage | Self::Agents | Self::Status | Self::Recover(_) | Self::HumanStatus(..))
+        matches!(
+            self,
+            Self::Usage
+                | Self::Agents(agents::AgentsCommand::Status { .. })
+                | Self::Status
+                | Self::Recover(_)
+                | Self::HumanStatus(..)
+        )
     }
 
     pub(crate) fn parse(args: &'a Value) -> Result<Option<Self>, Error> {
@@ -479,6 +503,7 @@ impl Storage {
                 &Registry {
                     version: 1,
                     sessions: Vec::new(),
+                    runs: Vec::new(),
                 },
                 true,
                 false,
@@ -504,6 +529,7 @@ impl Storage {
             serde_json::from_str(&envelope.payload).map_err(|_| Error::Storage)?;
         if registry.version != 1
             || registry.sessions.len() > MAX_SESSIONS
+            || !agents::valid_runs(&registry.runs)
             || registry.sessions.iter().any(|r| {
                 r.generation == 0
                     || r.turn_number == 0
@@ -647,6 +673,7 @@ pub(crate) struct Lease {
     registry: Registry,
     index: usize,
     control_reply: Option<Value>,
+    notification: Option<crate::notifications::Event>,
 }
 impl Lease {
     pub(crate) fn owner(&self) -> Id {
@@ -654,6 +681,9 @@ impl Lease {
     }
     pub(crate) fn take_reply(&mut self) -> Option<Value> {
         self.control_reply.take()
+    }
+    pub(crate) fn take_notification(&mut self) -> Option<crate::notifications::Event> {
+        self.notification.take()
     }
     pub(crate) fn finish(mut self, success: bool, result: Option<&Value>) -> Result<(), Error> {
         let r = &mut self.registry.sessions[self.index];
@@ -721,13 +751,108 @@ fn usage_report(registry: &Registry, index: usize) -> Result<Value, Error> {
             "provider_evidence_seconds":mcp_gateway::core::provider_turn::MAX_VALIDITY_SECONDS}}))
 }
 
-fn agents_report(registry: &Registry, index: usize) -> Value {
-    let r = &registry.sessions[index];
-    let sessions: Vec<_> = registry.sessions.iter().filter(|s| s.client == r.client && s.authorization == r.authorization)
-        .map(|s| json!({"session_id":hex(&s.owner),"current":s.owner==r.owner,
-            "state":if s.revoked_at.is_some() {"revoked"} else if s.completion.is_some() {"finished"} else if s.pending.is_some() {"handoff_pending"} else {"active"},
-            "turn_number":s.turn_number,"request_number":s.request_number})).collect();
-    json!({"delegation_enabled":false,"sessions":sessions})
+pub(crate) fn prepared_workers(config: &Path, policy: Id, now: u64) -> Result<Vec<Value>, String> {
+    if !registry_exists(config) {
+        return Ok(Vec::new());
+    }
+    let storage = Storage::open(config).map_err(|e| e.code())?;
+    let registry = storage.load().map_err(|e| e.code())?;
+    Ok(agents::prepared_workers(&registry, policy, now))
+}
+
+fn registry_exists(config: &Path) -> bool {
+    config.to_str().zip(config.parent()).is_some_and(|(name, parent)| {
+        parent.join("timeshift").join(super::checksum(name)).join("provider-sessions").is_dir()
+    })
+}
+
+pub(crate) fn browser_worker_request(
+    config: &Path, ticket: &str, action: agents::BrowserAction<'_>, policy: Option<Id>, now: u64,
+) -> Result<Option<Value>, String> {
+    if !registry_exists(config) {
+        return Ok(None);
+    }
+    let storage = Storage::open(config).map_err(|e| e.code())?;
+    let mut registry = storage.load().map_err(|e| e.code())?;
+    let result = agents::browser_request(&mut registry, ticket, action, policy, now).map_err(|e| e.code())?;
+    if result.is_some() {
+        storage.save(&registry, false, false, false).map_err(|e| e.code())?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn list_human_requests_summary(config: &Path, now: u64) -> Result<Vec<Value>, String> {
+    if !registry_exists(config) {
+        return Ok(Vec::new());
+    }
+    let storage = Storage::open(config).map_err(|e| e.code())?;
+    let mut registry = storage.load().map_err(|e| e.code())?;
+    if expire_humans(&mut registry, now) {
+        storage.save(&registry, false, false, true).map_err(|e| e.code())?;
+    }
+    let rows = registry
+        .sessions
+        .iter()
+        .filter(|r| r.revoked_at.is_none())
+        .flat_map(|r| {
+            r.human_requests.iter().filter(|request| request.state == human::RequestState::Pending).map(move |request| {
+                json!({
+                    "client": hex(&r.client),
+                    "session_id": hex(&r.owner),
+                    "id": request.id,
+                    "state": request.state,
+                })
+            })
+        })
+        .collect();
+    Ok(rows)
+}
+
+pub(crate) fn deny_human_request_remote(
+    config: &Path,
+    request_id: &str,
+    client_hex: Option<&str>,
+    session_hex: Option<&str>,
+    now: u64,
+    uid: u32,
+) -> Result<Value, String> {
+    let storage = Storage::open(config).map_err(|e| e.code())?;
+    let mut registry = storage.load().map_err(|e| e.code())?;
+    if expire_humans(&mut registry, now) {
+        storage.save(&registry, false, false, true).map_err(|e| e.code())?;
+    }
+    let mut matched = Vec::new();
+    for (s_idx, r) in registry.sessions.iter().enumerate() {
+        if let Some(c) = client_hex && hex(&r.client) != c {
+            continue;
+        }
+        if let Some(s) = session_hex && hex(&r.owner) != s {
+            continue;
+        }
+        if let Some(r_idx) = r.human_requests.iter().position(|req| req.id == request_id) {
+            matched.push((s_idx, r_idx));
+        }
+    }
+    if matched.len() != 1 {
+        return Err(Error::AccessDenied.code().into());
+    }
+    let (s_idx, r_idx) = matched[0];
+    let record = &mut registry.sessions[s_idx];
+    if record.revoked_at.is_some() {
+        return Err(Error::Revoked.code().into());
+    }
+    let client_out = hex(&record.client);
+    let session_out = hex(&record.owner);
+    let request = &mut record.human_requests[r_idx];
+    request.resolve(human::RequestState::Denied, now, uid).map_err(|e| e.code())?;
+    storage.save(&registry, false, false, true).map_err(|e| e.code())?;
+    Ok(json!({
+        "id": request_id,
+        "client": client_out,
+        "session_id": session_out,
+        "state": "denied",
+        "executes": false,
+    }))
 }
 
 pub(crate) fn begin(
@@ -735,12 +860,14 @@ pub(crate) fn begin(
     proof: &VerifiedTurn,
     control: Option<Control<'_>>,
     now: u64,
+    policy_digest: Id,
     argument_bytes: Option<u64>,
     before_publish: impl FnOnce(Id) -> Result<(), Error>,
 ) -> Result<Lease, Error> {
     let storage = Storage::open(config)?;
     let mut registry = storage.load()?;
     expire_humans(&mut registry, now);
+    agents::expire_launches(&mut registry, now);
     let c = proof.claims();
     let index = match control {
         Some(Control::Resume(raw) | Control::Recover(raw)) => {
@@ -780,7 +907,7 @@ pub(crate) fn begin(
             {
                 return Err(Error::InvalidCursor);
             }
-            r.advance(c, true)?;
+            r.advance(c, true, now)?;
             if compact {
                 r.retired.push(r.conversation);
                 r.last_handoff = r.pending.take();
@@ -823,19 +950,36 @@ pub(crate) fn begin(
             if r.completion.is_some() && !control.is_some_and(Control::after_finish) {
                 return Err(Error::Finished);
             }
-            if r.pending.is_some() && !matches!(control, Some(Control::Status | Control::Abort | Control::Usage | Control::Agents | Control::HumanStatus(..))) {
+            if r.pending.is_some()
+                && !matches!(
+                    control,
+                    Some(
+                        Control::Status
+                            | Control::Abort
+                            | Control::Usage
+                            | Control::Agents(agents::AgentsCommand::Status { .. })
+                            | Control::HumanStatus(..)
+                    )
+                )
+            {
                 return Err(Error::PendingHandoff);
             }
-            r.advance(c, false)?;
+            r.advance(c, false, now)?;
             index
         }
     };
+    if matches!(control, Some(Control::Compact(_))) && agents::is_worker(&registry, index) {
+        return Err(Error::AccessDenied);
+    }
     let r = &mut registry.sessions[index];
     if let Some(bytes) = argument_bytes {
         r.usage.get_or_insert_with(Usage::default).admission(bytes)?;
     }
+    use crate::notifications::{Event as Notice, Kind};
+    let mut notification = None;
     let control_reply = if let Some(control) = control {
         let mut human_reply = None;
+        let mut agent_reply = None;
         match control {
             Control::Compact(brief) => {
                 let mut nonce = [0u8; 16];
@@ -857,24 +1001,42 @@ pub(crate) fn begin(
             }
             Control::Plan(args) => { r.plan = Some(Plan::parse(args)?); }
             Control::Finish(summary) => {
+                if r.completion.is_none() {
+                    notification = Some(Notice { kind: Kind::Finished, session: hex(&r.owner),
+                        elapsed: r.turn_started_at.map(|start| now.saturating_sub(start)),
+                        detail: Some(summary.to_owned()) });
+                }
                 r.completion = Some(Completion { summary: summary.to_owned(), finished_at: now });
             }
             Control::HumanCreate(args,root,allowed) => {
+                let previous = r.human_requests.len();
                 let request=human::create(&mut r.human_requests,args,root,allowed,now)?;
                 human_reply=Some(request.view(root,allowed));
+                if r.human_requests.len() > previous {
+                    notification = Some(Notice { kind: Kind::NeedsYou, session: hex(&r.owner),
+                        elapsed: None, detail: None });
+                }
             }
             Control::HumanStatus(id,root,allowed) => {
                 let request=r.human_requests.iter().find(|row|row.id==id).ok_or(Error::AccessDenied)?;
                 human_reply=Some(request.view(root,allowed));
             }
-            Control::Status | Control::Resume(_) | Control::Recover(_) | Control::Usage | Control::Agents => {}
+            Control::Agents(cmd) => {
+                agent_reply = Some(agents::execute(&mut registry, index, cmd, policy_digest, now)?);
+            }
+            Control::Status | Control::Resume(_) | Control::Recover(_) | Control::Usage => {}
         }
-        r.outcome(true);
-        let reply = if let Some(reply)=human_reply { reply } else { match control {
-            Control::Usage => usage_report(&registry, index)?,
-            Control::Agents => agents_report(&registry, index),
-            _ => status(&storage, &registry.sessions[index], now),
-        }};
+        registry.sessions[index].outcome(true);
+        let reply = if let Some(reply) = human_reply {
+            reply
+        } else if let Some(reply) = agent_reply {
+            reply
+        } else {
+            match control {
+                Control::Usage => usage_report(&registry, index)?,
+                _ => status(&storage, &registry.sessions[index], now),
+            }
+        };
         if let Some(usage) = &mut registry.sessions[index].usage {
             let output = crate::tools::registry::tool_text(false, &reply.to_string());
             usage.result(json_bytes(&output)?)?;
@@ -892,6 +1054,7 @@ pub(crate) fn begin(
         registry,
         index,
         control_reply,
+        notification,
     })
 }
 
@@ -918,7 +1081,7 @@ pub(crate) fn recover_human_requests(config:&Path,now:u64)->Result<(),Error>{
 // and conversation identities) as a tombstone, never recycle the session.
 pub(crate) fn session_operator_cli(args: &[String]) -> Result<(), String> {
     use mcp_gateway::security::audit::{AuditPhase, AuditSink};
-    const USAGE: &str = "Usage: veyl provider-sessions list --config ABSOLUTE_PATH | revoke --client CLIENT_SHA256 --session SESSION_ID --generation N --confirm --config ABSOLUTE_PATH";
+    const USAGE: &str = "Usage: veyl provider-sessions list|runs --config ABSOLUTE_PATH | revoke --client CLIENT_SHA256 --session SESSION_ID --generation N --confirm --config ABSOLUTE_PATH | bind-worker --run-id UUID --worker WORKER_ID (--conversation HEX64 | --conversation-uuid UUID) [--client-id CLIENT_ID] --confirm --config ABSOLUTE_PATH | set-max-workers --run-id UUID --limit N --confirm --config ABSOLUTE_PATH | record-context --run-id UUID --worker WORKER_ID --tokens N --confirm --config ABSOLUTE_PATH";
     let (action, rest) = args.split_first().ok_or(USAGE)?;
     if matches!(action.as_str(), "--help" | "help") && rest.is_empty() {
         println!("{USAGE}");
@@ -935,15 +1098,33 @@ pub(crate) fn session_operator_cli(args: &[String]) -> Result<(), String> {
             confirm = true;
             continue;
         }
-        if !matches!(key.as_str(), "--config" | "--client" | "--session" | "--generation")
-            || values.insert(key.as_str(), args.next().ok_or(USAGE)?.as_str()).is_some()
+        if !matches!(
+            key.as_str(),
+            "--config"
+                | "--client"
+                | "--client-id"
+                | "--session"
+                | "--generation"
+                | "--run-id"
+                | "--worker"
+                | "--conversation"
+                | "--conversation-uuid"
+                | "--limit"
+                | "--tokens"
+        ) || values
+            .insert(key.as_str(), args.next().ok_or(USAGE)?.as_str())
+            .is_some()
         {
             return Err(USAGE.into());
         }
     }
     let listing = action == "list" && values.len() == 1 && !confirm;
+    let listing_runs = action == "runs" && values.len() == 1 && !confirm;
     let revoking = action == "revoke" && values.len() == 4 && confirm;
-    if !listing && !revoking {
+    let binding_worker = action == "bind-worker" && confirm;
+    let setting_limit = action == "set-max-workers" && confirm;
+    let recording_ctx = action == "record-context" && confirm;
+    if !listing && !listing_runs && !revoking && !binding_worker && !setting_limit && !recording_ctx {
         return Err(USAGE.into());
     }
     let config = Path::new(values.get("--config").ok_or(USAGE)?);
@@ -970,6 +1151,107 @@ pub(crate) fn session_operator_cli(args: &[String]) -> Result<(), String> {
     if listing {
         let sessions: Vec<_> = registry.sessions.iter().map(view).collect();
         println!("{}", json!({"sessions":sessions}));
+        return Ok(());
+    }
+    if listing_runs {
+        let runs: Vec<_> = registry
+            .runs
+            .iter()
+            .map(|r| {
+                let workers: Vec<_> = r
+                    .workers
+                    .iter()
+                    .map(|w| {
+                        json!({
+                            "id": w.id,
+                            "label": w.label,
+                            "model": w.model,
+                            "reasoning_effort": w.reasoning_effort,
+                            "state": w.state,
+                            "revivable": w.revivable,
+                            "context_tokens": w.context_tokens,
+                            "launch_ticket": w.launch_ticket,
+                            "bound_conversation": w.bound_conversation.as_ref().map(hex),
+                            "bound_conversation_uuid": w.bound_conversation_uuid,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "run_id": r.run_id,
+                    "max_workers": r.max_workers,
+                    "workspace": r.workspace,
+                    "workers": workers,
+                })
+            })
+            .collect();
+        println!("{}", json!({"runs": runs}));
+        return Ok(());
+    }
+    if binding_worker {
+        let run_id = values.get("--run-id").ok_or(USAGE)?;
+        let worker_id = values.get("--worker").ok_or(USAGE)?;
+        let conv_hex = values.get("--conversation");
+        let conv_uuid = values.get("--conversation-uuid");
+        let (conv_id, uuid_opt) = match (conv_hex, conv_uuid) {
+            (Some(h), None) => (mcp_gateway::core::credential::decode_sha256(h)?, None),
+            (None, Some(u)) if agents::valid_uuid(u) => (agents::conversation_digest(u), Some(*u)),
+            _ => return Err(USAGE.into()),
+        };
+        let client_id = if let Some(cid) = values.get("--client-id") {
+            let run = registry
+                .runs
+                .iter()
+                .find(|r| r.run_id == *run_id)
+                .ok_or(Error::AccessDenied.code())?;
+            let client = settings
+                .clients
+                .iter()
+                .find(|c| c.id == *cid && !c.is_disabled())
+                .ok_or("Unknown or disabled client")?;
+            if client.root.to_string_lossy() != run.workspace {
+                return Err("Worker client workspace does not match run workspace".into());
+            }
+            Some(Sha256::digest(client.id.as_bytes()).into())
+        } else {
+            None
+        };
+        let reply = agents::bind_worker_conversation(
+            &mut registry,
+            run_id,
+            worker_id,
+            conv_id,
+            uuid_opt,
+            client_id,
+        )
+        .map_err(|e| e.code())?;
+        storage.save(&registry, false, false, false).map_err(|e| e.code())?;
+        println!("{reply}");
+        return Ok(());
+    }
+    if setting_limit {
+        let run_id = values.get("--run-id").ok_or(USAGE)?;
+        let limit = values
+            .get("--limit")
+            .ok_or(USAGE)?
+            .parse::<usize>()
+            .map_err(|_| "Invalid worker limit")?;
+        let reply = agents::set_run_max_workers(&mut registry, run_id, limit).map_err(|e| e.code())?;
+        storage.save(&registry, false, false, false).map_err(|e| e.code())?;
+        println!("{reply}");
+        return Ok(());
+    }
+    if recording_ctx {
+        let run_id = values.get("--run-id").ok_or(USAGE)?;
+        let worker_id = values.get("--worker").ok_or(USAGE)?;
+        let tokens = values
+            .get("--tokens")
+            .ok_or(USAGE)?
+            .parse::<u64>()
+            .map_err(|_| "Invalid token count")?;
+        let reply = agents::record_worker_context(&mut registry, run_id, worker_id, tokens)
+            .map_err(|e| e.code())?;
+        storage.save(&registry, false, false, false).map_err(|e| e.code())?;
+        println!("{reply}");
         return Ok(());
     }
     let client = mcp_gateway::core::credential::decode_sha256(values.get("--client").ok_or(USAGE)?)?;

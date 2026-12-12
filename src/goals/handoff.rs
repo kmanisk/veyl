@@ -133,7 +133,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     crate::http::operator::verify_approvals(&settings)?;
     // Reuse the existing operator goal-get path, including its policy
     // verification and owner/workspace filtering. Only one snapshot read.
-    let mut snapshot = super::operator_call(
+    let snapshot = super::operator_call(
         &config,
         &settings,
         client,
@@ -142,11 +142,7 @@ pub(super) fn cli(args: &[OsString]) -> Result<(), String> {
     )?;
     // The operator projection includes transient observations. Never bind
     // controller liveness into the durable handoff digest.
-    let fields = snapshot.as_object_mut().ok_or("Invalid goal snapshot")?;
-    for key in ["live_state", "controller", "continuation_hint"] {
-        fields.remove(key);
-    }
-    let goal: Goal = decode(snapshot)?;
+    let goal = super::decode_goal_view(snapshot)?;
     let result = capsule(&goal, expected)?;
     println!("{result}");
     Ok(())
@@ -238,7 +234,7 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
             && existing.request_digest == digest
             && existing.handoff_from.as_ref() == Some(&origin)
         {
-            println!("{}", json!(existing));
+            println!("{}", existing.with_liveness(&store, json!(existing)));
             return Ok(());
         }
         return Err("Handoff import ID collision".into());
@@ -297,6 +293,7 @@ fn context_child(
     child.completed_at = None;
     child.active_task = None;
     child.jobs.clear();
+    child.job_receipts.clear();
     // Historical blockers remain accessible through handoff_from; the new
     // pending goal must independently reassess them before declaring a block.
     child.blockers.clear();
@@ -435,7 +432,7 @@ fn recover_cli(args: &[OsString]) -> Result<(), String> {
             && existing.request_digest == digest
             && existing.handoff_from.as_ref() == Some(&origin)
         {
-            println!("{}", json!(existing));
+            println!("{}", existing.with_liveness(&store, json!(existing)));
             return Ok(());
         }
         return Err("Handoff recovery ID collision".into());

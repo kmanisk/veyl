@@ -287,6 +287,15 @@ pub(crate) fn run_worker() -> io::Result<()> {
         {
             return finish(&job, &mut audit, receipt, State::Failed);
         }
+        // Confined goal jobs are signed Standard admissions. Recheck the
+        // mounted tree immediately before execution: aliases and sockets fail closed.
+        if receipt.goal_binding.is_some() && !receipt.full
+            && (!launch.isolated || !launch.scoped || !launch.sandbox_roots.is_empty()
+                || receipt.native_authority.is_some() || receipt.confined_authority.is_none() || launch.broad.is_some()
+                || super::sandbox::verify_oauth_workspace(&cwd).is_err())
+        {
+            return finish(&job, &mut audit, receipt, State::Failed);
+        }
         // This is a one-job process. Changing its own cwd by handle lets the
         // workload inherit the checked directory without resolving its path.
         rustix::process::fchdir(&cwd)?;
@@ -430,11 +439,17 @@ pub(crate) fn run_worker() -> io::Result<()> {
         } else {
             None
         };
+        let confined_guard = if let Some(authority) = receipt.confined_authority.as_ref() {
+            match authority.guard(&receipt.client_id, &receipt.root) {
+                Ok(guard) => Some(guard),
+                Err(_) => return finish(&job, &mut audit, receipt, State::Failed),
+            }
+        } else { None };
         let mut child = match command.process_group(0).spawn() {
             Ok(child) => child,
             Err(_) => return finish(&job, &mut audit, receipt, State::Failed),
         };
-        drop((launch_guards, native_guard));
+        drop((launch_guards, native_guard, confined_guard));
         let pid = child.id();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -466,6 +481,7 @@ pub(crate) fn run_worker() -> io::Result<()> {
         (launch.profile.timeout_seconds != 0).then(|| start + Duration::from_secs(launch.profile.timeout_seconds)),
         channel.zip(launch.session.as_ref()),
         || admitted.native_authority.as_ref().is_none_or(|authority| authority.guard(&admitted.client_id).is_ok())
+            && admitted.confined_authority.as_ref().is_none_or(|authority| authority.guard(&admitted.client_id, &admitted.root).is_ok())
             && (!admitted.full || !admitted.oauth_family || admitted.oauth.as_ref()
                 .is_some_and(|oauth| super::session::verify_oauth_grant_mode(oauth, true).is_ok())),
 
