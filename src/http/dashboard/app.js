@@ -3201,6 +3201,9 @@ async function showGoal(id, live = false) {
   add(detail, "h2", goal.description);
   const state = add(detail, "p", goalDisplayState(goal) + " · " + goal.owner + " · " + goal.workspace);
   state.className = "muted";
+  if (goal.live_state && goal.live_state !== goal.state) {
+    add(detail, "p", "Saved state: " + goal.state + " · Live state: " + goal.live_state);
+  }
   renderClientContinuation(detail, goal);
   renderSessionSummary(detail, goal);
   renderBrowserControls(detail, goal);

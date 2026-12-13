@@ -1,3 +1,10 @@
+## 2026-12-13 Veyl 1.5.0 qualification
+
+INDEPENDENTLY REPRODUCED for 1.5.0 isolated Brave companion checks, native
+registration, process sessions and supervisor crash recovery. Everyday signed-in
+companion activation and separate-host SSH remain deferred. Disposable loopback
+SSH coverage includes OAuth role revocation and remote jobs.
+
 # CoS capabilities → Veyl / ChatGPT Web roadmap
 
 ## Linux 1.0.0 scope decision — 2026-12-04

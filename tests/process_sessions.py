@@ -86,6 +86,8 @@ class ProcessSessions(unittest.TestCase):
             client.update(mode="standard", disabled=False, job_runtime_limit_seconds=86400,
                           tools=["process_start", "process_input", "process_resize", "shell_status", "shell_reset",
                                  "job_start", "job_status", "job_logs", "job_cancel"])
+        if self._testMethodName == "test_shell_cwd_environment_restart_and_exactly_once":
+            f.doc["audit_retain_history"] = True
         f.write_config()
         self.gateway = f.start()
         self.session = f.connect()
@@ -171,6 +173,16 @@ class ProcessSessions(unittest.TestCase):
         for value in (b"SESSION_ONLY_CANARY", product.TOKEN.encode(), product.OTHER_TOKEN.encode()):
             self.assertNotIn(value, audit)
             self.assertNotIn(value, receipt)
+
+    def test_default_session_input_is_private(self):
+        self.assertNotIn("audit_retain_history", self.f.doc)
+        job = self.start()
+        self.send(job, 0, "printf SESSION_PRIVATE_CANARY\n")
+        self.send(job, 1)
+        self.assertEqual(self.end(job)["exit_code"], 0)
+        self.assertEqual(self.logs(job)["stdout"], "SESSION_PRIVATE_CANARY")
+        self.assertNotIn(b"process_input", self.f.audit.read_bytes())
+        self.assertNotIn(b"SESSION_PRIVATE_CANARY", self.f.audit.read_bytes())
 
     def test_concurrent_ownership_revocation_and_reset(self):
         job = self.start()

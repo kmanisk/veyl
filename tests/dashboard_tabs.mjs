@@ -185,6 +185,8 @@ try {
   await until(()=>evaluate("Boolean("+goalButton("Resume")+")"));
   await evaluate(goalButton("Resume")+".click()");
   await until(()=>evaluate("document.querySelector('#goal-detail').textContent.includes('running')"));
+  assert.match(await evaluate("document.querySelector('#goal-detail').textContent"),
+    /Saved state: running · Live state: stalled/);
   // Design contract: preserve original routes and navigation semantics.
   assert.equal(await evaluate("document.querySelectorAll('nav a[href^=\\\"#\\\"]').length"),13);
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.nav-heading'),e=>e.textContent)"),["MONITOR","WORKSPACE","SYSTEM"]);

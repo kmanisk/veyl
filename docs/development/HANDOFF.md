@@ -1,3 +1,12 @@
+## 2026-12-13 Veyl 1.5.0 qualification
+
+The operator approved the exact 1.5.0 binary and companion after qualification.
+AGY independently accepted functional and crash coverage subject to operator
+approval and performance gates. Both benchmark protocols and allocator gates passed.
+RC1's linked-review timeout remains unexplained after 160 successful independent
+replays on 1.5.0. Keep the original failure evidence. Use the ZIP instructions in
+browser-extension/README.md for manual setup.
+
 ## CoS 2.1.59 Pass 3 candidate (2026-12-13)
 
 The paired dashboard serves chronological JSON pages at

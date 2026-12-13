@@ -1,6 +1,6 @@
 [package]
 name = "veyl"
-version = "1.4.4"
+version = "1.5.0"
 edition = "2024"
 default-run = "veyl"
 description = "Local-first Rust MCP gateway for Linux with OAuth, scoped tools, durable agent jobs, TimeShift, and native monitoring"
@@ -43,7 +43,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 rustix = { version = "=1.1.6", default-features = false, features = ["event", "fs", "net", "param", "process", "pty", "std", "thread", "termios", "time"] }
 unicode-width = { version = "=0.2.2", default-features = false }
 jiff = { version = "=0.2.38", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
-serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = ">=1.0.229, <=1.0.230", default-features = false, features = ["std", "derive"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 
 [profile.release]

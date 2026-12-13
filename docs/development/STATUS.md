@@ -1,3 +1,13 @@
+## 2026-12-13 Veyl 1.5.0 qualification
+
+The 1.5.0 release binary has SHA-256 5b4883f11903a629b6a8be5995570c3298f8b6771a293a60d8c9dabec12a6624.
+Both optimized Rust profiles passed 245 tests and warning-denied Clippy.
+Independent V7 passed 8 cases and M8 passed 29. Supervisor hooks passed 18.
+The loaded p95 paired ratio was 0.915 (95% CI 0.876–0.957) over 240 pairs.
+The 48-pair read ratio was 0.980 (0.922–1.041). All four allocator regions passed.
+The locked build retains Serde 1.0.229. Fresh dependency resolution can select
+1.0.230 because the registry yanked 1.0.229.
+
 ## CoS 2.1.59 Pass 3 candidate (2026-12-13)
 
 Both guarded, warning-denied Clippy profiles and both guarded release builds
