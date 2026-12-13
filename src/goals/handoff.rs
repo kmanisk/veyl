@@ -203,7 +203,10 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
         .map_err(|_| "Goal audit unavailable")?;
     let store = Store::open_goals(&config)?;
     let mut registry = super::load(&store)?;
-    let source = super::get(&registry, id, Some(&owner))?;
+    let archived_id = super::retention::lookup(&store, &registry, id)?;
+    let source = registry.goals.get(id).or(archived_id.as_ref())
+        .filter(|goal| goal.owned_by(Some(&owner)))
+        .ok_or("Goal unavailable")?;
     if capsule(source, Some(expected))? != submitted {
         return Err("Handoff capsule does not match current source".into());
     }
@@ -229,7 +232,8 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
         )
     );
     let child_id = digest[..32].to_owned();
-    if let Some(existing) = registry.goals.get(&child_id) {
+    let archived = super::retention::lookup(&store, &registry, &child_id)?;
+    if let Some(existing) = registry.goals.get(&child_id).or(archived.as_ref()) {
         if existing.owned_by(Some(&owner))
             && existing.request_digest == digest
             && existing.handoff_from.as_ref() == Some(&origin)
@@ -239,12 +243,9 @@ fn import_cli(args: &[OsString]) -> Result<(), String> {
         }
         return Err("Handoff import ID collision".into());
     }
-    if registry.goals.len() >= super::MAX_GOALS {
-        return Err("Goal storage is full".into());
-    }
     let child = context_child(source, &owner, origin, digest, child_id.clone(), false)?;
     registry.goals.insert(child_id.clone(), child);
-    let result = super::publish(&store, &registry, &child_id, &|id, phase| {
+    let result = super::publish_with_jobs(&store, &registry, &child_id, settings.job_state_path(), &|id, phase| {
         sink.record_runtime_mode(
             "local_operator",
             &format!("goal_handoff_import/{id}"),
@@ -378,7 +379,8 @@ fn recover_cli(args: &[OsString]) -> Result<(), String> {
     // current destination family pinned until durable publication.
     let target: Goal = {
         let store = Store::open_goals(&config)?;
-        let registry = super::load(&store)?;
+        let mut registry = super::load(&store)?;
+        super::retention::include_archive(&store, &mut registry, target_id)?;
         decode(json!(super::get(&registry, target_id, None)?))?
     };
     if !crate::jobs::oauth_owner(&target.owner) || snapshot_digest(&target) != target_digest {
@@ -388,11 +390,15 @@ fn recover_cli(args: &[OsString]) -> Result<(), String> {
         .ok_or("Destination OAuth authorization is unavailable")?;
     let store = Store::open_goals(&config)?;
     let mut registry = super::load(&store)?;
-    let current = super::get(&registry, target_id, None)?;
+    let archived_target_id = super::retention::lookup(&store, &registry, target_id)?;
+    let current = registry.goals.get(target_id).or(archived_target_id.as_ref())
+        .ok_or("Goal unavailable")?;
     if snapshot_digest(current) != target_digest {
         return Err("Destination goal changed; review the current snapshot".into());
     }
-    let source = super::get(&registry, source_id, None)?;
+    let archived_source_id = super::retention::lookup(&store, &registry, source_id)?;
+    let source = registry.goals.get(source_id).or(archived_source_id.as_ref())
+        .ok_or("Goal unavailable")?;
     if !crate::jobs::oauth_owner(&source.owner)
         || source.owner == current.owner
         || source.workspace != current.workspace
@@ -427,7 +433,8 @@ fn recover_cli(args: &[OsString]) -> Result<(), String> {
         )
     );
     let child_id = digest[..32].to_owned();
-    if let Some(existing) = registry.goals.get(&child_id) {
+    let archived = super::retention::lookup(&store, &registry, &child_id)?;
+    if let Some(existing) = registry.goals.get(&child_id).or(archived.as_ref()) {
         if existing.owned_by(Some(&owner))
             && existing.request_digest == digest
             && existing.handoff_from.as_ref() == Some(&origin)
@@ -437,12 +444,9 @@ fn recover_cli(args: &[OsString]) -> Result<(), String> {
         }
         return Err("Handoff recovery ID collision".into());
     }
-    if registry.goals.len() >= super::MAX_GOALS {
-        return Err("Goal storage is full".into());
-    }
     let child = context_child(source, &owner, origin, digest, child_id.clone(), true)?;
     registry.goals.insert(child_id.clone(), child);
-    let result = super::publish(&store, &registry, &child_id, &|id, phase| {
+    let result = super::publish_with_jobs(&store, &registry, &child_id, settings.job_state_path(), &|id, phase| {
         sink.record_runtime_mode(
             "local_operator",
             &format!("goal_family_recovery/{id}"),

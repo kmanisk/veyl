@@ -2,6 +2,7 @@
 """Owner-bound evidence and retention against disposable real gateway state."""
 import hashlib
 import json
+import time
 import unittest
 
 import durable_goals as dg
@@ -55,6 +56,9 @@ class GoalEvidence(unittest.TestCase):
         self.assertEqual(proof["exit_code"],0)
         self.assertEqual(proof["stdout_sha256"],hashlib.sha256(b"fixture").hexdigest())
         self.assertEqual(len(proof["tag"]),64)
+        # Retention sorts by creation second, then job ID. Make the original
+        # strictly older than every churn job, as in the OAuth fixture.
+        time.sleep(1.1)
         self.churn("terminal-churn")
         self.assertFalse(receipt.exists())
         after=self.update(captured,progress="Receipt captured before ordinary eviction",

@@ -98,10 +98,10 @@ impl Review {
     pub(super) fn accepted(&self) -> bool {
         self.proof.is_some()
     }
-    pub(super) fn release_published_pin(&self,jobs:&Jobs)->std::io::Result<()>{
+    pub(super) fn release_published_pin(&self, release: impl FnOnce(&str,&str,&ScopedOperation,&str)->std::io::Result<()>)->std::io::Result<()>{
         // Legacy accepted reviews had no scoped receipt; retain them as-is.
         if self.credential_binding.is_some() && let Some(proof)=&self.proof {
-            jobs.release_scoped_pin(&self.reviewer,&proof.job_id,&self.operation(),&proof.receipt_sha256)?;
+            release(&self.reviewer,&proof.job_id,&self.operation(),&proof.receipt_sha256)?;
         }
         Ok(())
     }
@@ -318,7 +318,7 @@ fn publish_review(
     current.active_task = None;
     current.completed_at = (current.state == State::Completed).then_some(current.updated_at);
     current.review = Some(review);
-    let mut result = publish(&store, &registry, id, &|id, phase| {
+    let mut result = super::publish_with_jobs(&store, &registry, id, Some(job_path), &|id, phase| {
         audit.record_runtime_mode("local_operator", &format!("goal_review_{action}/{id}"),
             "standard", phase, crate::http::unix_seconds()).is_ok()
     })?;

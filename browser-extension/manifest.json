@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Veyl Goal Companion",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Explicitly bound Veyl goal continuation in a selected ChatGPT conversation.",
   "permissions": [
     "activeTab",

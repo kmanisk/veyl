@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path},
 };
 const REG: &str = "registry.json";
-pub struct Store(OwnedFd, &'static str, usize);
+pub struct Store(OwnedFd, std::borrow::Cow<'static, str>, usize);
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_named(path, REG, 16_384, true)
@@ -39,6 +39,21 @@ impl Store {
 
     /// Share the existing exclusive goal-directory lock; never open a second
     /// independently locked directory while publishing a browser intent.
+    pub fn goal_archive(&self, id: &str) -> Result<Self, String> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid archive ID".into());
+        }
+        let mut archive = self.goal_records_sibling("archive", 256 * 1024)?;
+        archive.1 = format!("archive-{id}.json").into();
+        Ok(archive)
+    }
+
+    pub fn goal_archive_revision(&self, id: &str, revision: u64) -> Result<Self, String> {
+        let mut archive = self.goal_archive(id)?;
+        archive.1 = format!("archive-{id}-r{revision}.json").into();
+        Ok(archive)
+    }
+
     pub fn goal_browser_records(&self) -> Result<Self, String> {
         self.goal_records_sibling("browser.json", 64 * 1024)
     }
@@ -65,7 +80,7 @@ impl Store {
         }
         let fd = rustix::io::fcntl_dupfd_cloexec(&self.0, 3)
             .map_err(|_| "Cannot share goal registry lock")?;
-        Ok(Self(fd, name, limit))
+        Ok(Self(fd, name.into(), limit))
     }
 
     pub fn open_goal_autonomy(config: &Path) -> Result<Self, String> {
@@ -218,7 +233,7 @@ impl Store {
             fs::flock(&fd, fs::FlockOperation::NonBlockingLockExclusive)
                 .map_err(|_| "State in use or lock unavailable")?;
         }
-        Ok(Self(fd, name, limit))
+        Ok(Self(fd, name.into(), limit))
     }
     pub fn oauth_admission_lock(&self, exclusive: bool, create: bool) -> Result<OwnedFd, String> {
         if self.1 != "oauth-state.json" || create && !exclusive {
@@ -287,7 +302,7 @@ impl Store {
     pub fn read_optional(&self) -> Result<Option<Value>, String> {
         let fd = match fs::openat(
             &self.0,
-            self.1,
+            self.1.as_ref(),
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
@@ -331,13 +346,13 @@ impl Store {
         if data.len() > self.2 {
             return Err("Registry too large".into());
         }
-        let temp = if self.1 == "transcripts.json" {
+        let temp = if self.1 == "transcripts.json" || self.1.starts_with("archive-") {
             // The exclusive goal lock covers this fixed staging name. An
             // interrupted capture can leave at most one unpublished copy.
-            let name = ".transcripts-stage";
+            let name = if self.1 == "transcripts.json" { ".transcripts-stage" } else { ".archive-stage" };
             match fs::unlinkat(&self.0, name, AtFlags::empty()) {
                 Ok(()) | Err(rustix::io::Errno::NOENT) => (),
-                Err(_) => return Err("Transcript staging recovery failed".into()),
+                Err(_) => return Err("Private record staging recovery failed".into()),
             }
             name.to_owned()
         } else {
@@ -361,17 +376,17 @@ impl Store {
             #[cfg(feature = "test-hooks")]
             self.goal_crash_hook("staged")?;
             if initial {
-                fs::linkat(&self.0, temp.as_str(), &self.0, self.1, AtFlags::empty())
+                fs::linkat(&self.0, temp.as_str(), &self.0, self.1.as_ref(), AtFlags::empty())
                     .map_err(|_| "Registry already exists or publication failed")?;
                 fs::unlinkat(&self.0, temp.as_str(), AtFlags::empty())
                     .map_err(|_| "Registry publication uncertain")?;
             } else {
-                fs::renameat(&self.0, temp.as_str(), &self.0, self.1)
+                fs::renameat(&self.0, temp.as_str(), &self.0, self.1.as_ref())
                     .map_err(|_| "Registry replacement failed")?;
             }
             fs::fsync(&self.0).map_err(|_| "Registry publication uncertain")?;
             #[cfg(feature = "test-hooks")]
-            self.goal_crash_hook("published")?;
+            self.goal_crash_hook(if self.1.starts_with("archive-") { "archive" } else { "published" })?;
             Ok(())
         })();
         if r.is_err() {
@@ -382,8 +397,9 @@ impl Store {
 
     #[cfg(feature = "test-hooks")]
     fn goal_crash_hook(&self, stage: &str) -> Result<(), String> {
-        let hook = match self.1 {
+        let hook = match self.1.as_ref() {
             "goals.json" => "VEYL_TEST_GOAL_CRASH",
+            name if name.starts_with("archive-") && stage == "archive" => "VEYL_TEST_GOAL_CRASH",
             "transcripts.json" => "VEYL_TEST_TRANSCRIPT_CRASH",
             _ => return Ok(()),
         };

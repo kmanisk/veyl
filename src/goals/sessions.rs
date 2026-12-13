@@ -27,7 +27,8 @@ pub(crate) fn timeline(config: &Path, id: &str) -> Result<Value, String> {
         return Err("Invalid goal identity".into());
     }
     let store = runner::open_goal_store(config)?;
-    let registry = load(&store)?;
+    let mut registry = load(&store)?;
+    retention::include_archive(&store, &mut registry, id)?;
     let goal = registry.goals.get(id).ok_or("Goal unavailable")?;
     let mut timeline = Timeline(Vec::new());
     timeline.push(goal.created_at, Source::Goal, 1, json!("created"));
@@ -51,7 +52,8 @@ pub(crate) fn owner_state(
     owner: &Owner<'_>,
 ) -> Result<Option<(u64, Value)>, String> {
     let store = runner::open_goal_store(config)?;
-    let registry = load(&store)?;
+    let mut registry = load(&store)?;
+    retention::include_archive(&store, &mut registry, id)?;
     Ok(registry.goals.get(id).filter(|goal| goal.owned_by(Some(owner))).map(|goal| {
         (goal.revision, json!({
             "goal_id":id, "state":goal.state, "updated_at":goal.updated_at
@@ -64,7 +66,8 @@ pub(crate) fn inspect(config: &Path, id: &str) -> Result<Value, String> {
         return Err("Invalid goal identity".into());
     }
     let store = runner::open_goal_store(config)?;
-    let registry = load(&store)?;
+    let mut registry = load(&store)?;
+    retention::include_archive(&store, &mut registry, id)?;
     let goal = registry.goals.get(id).ok_or("Goal unavailable")?;
     let checkpoints: Vec<_> = goal
         .checkpoints

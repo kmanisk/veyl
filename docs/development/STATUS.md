@@ -1,3 +1,12 @@
+## 2026-12-13 Veyl 1.5.1 goal retention
+
+Veyl 1.5.1 retains eight recent terminal goals and archives older eligible
+goals before registry publication. The 128-slot ceiling remains in place.
+The original 1.5.0 registry refused admission at capacity. An isolated rehearsal
+preserved all 128 goals and their journals, with 18 nonterminal and eight
+terminal records in the working set and 102 archived. Repeat cleanup moved zero.
+Thirteen focused hooks tests passed, including SIGKILL recovery and receipt pins.
+
 ## 2026-12-13 Veyl 1.5.0 qualification
 
 The 1.5.0 release binary has SHA-256 5b4883f11903a629b6a8be5995570c3298f8b6771a293a60d8c9dabec12a6624.

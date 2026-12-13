@@ -1,3 +1,17 @@
+## 2026-12-13 Veyl 1.5.1 goal retention
+
+Use `veyl goal cleanup` without creating a tracking goal. See docs/GOALS.md
+for archive layout and rollback. Keep the whole private goals directory with
+its matching job state. Reproduce the focused tests with MCP_GATEWAY_BIN set
+to the absolute test-hooks binary and VEYL_GOAL_CRASH_TEST=1 when running
+`python3 -B tests/goal_retention.py`. The first review reproduced three issues.
+The corrected path reconciles published receipt pins, keeps prior revisions
+across interrupted archival and rejects full admission before publication intent.
+Pause and cancellation also survive an unrelated conflicting archive. The
+ordinary job eviction fixture separates jobs by creation second to avoid
+random ID tie breaks. Its original eviction assertion is unchanged.
+Keep independent release evidence and production receipts outside the repository.
+
 ## 2026-12-13 Veyl 1.5.0 qualification
 
 The operator approved the exact 1.5.0 binary and companion after qualification.

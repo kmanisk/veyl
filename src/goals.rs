@@ -21,6 +21,8 @@ pub(crate) mod workers;
 pub(crate) mod sessions;
 pub(crate) mod chronological;
 
+mod retention;
+
 const MAX_GOALS: usize = 128;
 const MAX_LIST: usize = 32;
 const LINKED_JOB_EVIDENCE_REQUIRED: &str =
@@ -437,16 +439,44 @@ fn publish(
     id: &str,
     record: &impl Fn(&str, AuditPhase) -> bool,
 ) -> Result<Value, String> {
+    publish_with_jobs(store, registry, id, None, record)
+}
+
+fn publish_with_jobs(
+    store: &Store,
+    registry: &Registry,
+    id: &str,
+    jobs: Option<&Path>,
+    record: &impl Fn(&str, AuditPhase) -> bool,
+) -> Result<Value, String> {
     let goal = registry.goals.get(id).ok_or("Goal unavailable")?;
     goal.validate()?;
     let response = json!(goal);
     if response.to_string().len() > 48_000 {
         return Err("Goal exceeds 48 KB. Condense the roadmap or handoff".into());
     }
+    // Admission must establish capacity before intent. Routine progress and
+    // pause never need extra slots or access to unrelated dependents.
+    let stopping = goal.state == State::Cancelled && registry.goals.len() <= MAX_GOALS;
+    let selected = if goal.revision == 1 || goal.state.terminal() || registry.goals.len() > MAX_GOALS {
+        match retention::victims(store, registry, Some(id), jobs.is_some()) {
+            Err(_) if stopping => Vec::new(),
+            result => result?,
+        }
+    } else {
+        Vec::new()
+    };
     if !record(id, AuditPhase::Intent) {
         return Err("Goal audit intent unavailable".into());
     }
-    if let Err(error) = store.write(&json!(registry), false) {
+    // Cancellation takes precedence over opportunistic archival. A failed
+    // stage still has the original registry as its authority. Never retry a
+    // failed registry write, which could already have become visible.
+    let staged = match retention::stage(store, registry, &selected, jobs) {
+        Err(_) if stopping => Ok(json!(registry)),
+        result => result,
+    };
+    if let Err(error) = staged.and_then(|data| store.write(&data, false)) {
         record(id, AuditPhase::Uncertain);
         return Err(format!("Goal publication requires verification: {error}"));
     }
@@ -504,7 +534,7 @@ pub(crate) fn reconcile_published_pins(config:&Path,jobs:&crate::jobs::Jobs)->Re
     let mut failed=false;
     for goal in registry.goals.values(){
         if let Some(review)=&goal.review {
-            failed |= review.release_published_pin(jobs).is_err();
+            failed |= review.release_published_pin(|owner,id,op,digest| jobs.release_scoped_pin(owner,id,op,digest)).is_err();
         }
         failed |= goal.workers.release_published_pins(|owner,id,op,digest|
             jobs.release_scoped_pin(owner,id,op,digest)).is_err();
@@ -530,6 +560,7 @@ fn create_goal(
     registry: &mut Registry,
     owner: &Owner<'_>,
     create: Create,
+    jobs: Option<&Path>,
     record: &impl Fn(&str, AuditPhase) -> bool,
 ) -> Result<Value, String> {
     if !text(&create.request_id, 128) {
@@ -538,15 +569,13 @@ fn create_goal(
     let key = json!(["veyl-goal-v1", owner.id, owner.workspace, create.request_id]);
     let id = format!("{:x}", Sha256::digest(key.to_string().as_bytes()))[..32].to_owned();
     let digest = format!("{:x}", Sha256::digest(json!(create).to_string().as_bytes()));
-    if let Some(goal) = registry.goals.get(&id) {
+    let archived = retention::lookup(store, registry, &id)?;
+    if let Some(goal) = registry.goals.get(&id).or(archived.as_ref()) {
         return if goal.owned_by(Some(owner)) && goal.request_digest == digest {
             Ok(goal.with_liveness(store, json!(goal)))
         } else {
             Err("Request ID already used for another goal".into())
         };
-    }
-    if registry.goals.len() >= MAX_GOALS {
-        return Err("Goal storage is full".into());
     }
     let now = crate::http::unix_seconds();
     registry.goals.insert(
@@ -580,7 +609,7 @@ fn create_goal(
             execution: runner::Execution::default(),
         },
     );
-    publish(store, registry, &id, record)
+    publish_with_jobs(store, registry, &id, jobs, record)
 }
 
 pub(crate) fn execute(
@@ -628,13 +657,16 @@ pub(crate) fn execute(
             } else {
                 None
             };
-            return Ok(
-                json!({"goals":entries.into_iter().map(|goal| goal.summary(&store)).collect::<Vec<_>>(),
-                             "next_cursor":next_cursor}),
-            );
+            let mut page = json!({"goals":entries.into_iter().map(|goal| goal.summary(&store)).collect::<Vec<_>>(),
+                             "next_cursor":next_cursor});
+            if owner.is_none() {
+                page["retention"] = retention::status(&registry);
+            }
+            return Ok(page);
         }
         Tool::GoalGet | Tool::GoalNext => {
             let id = decode::<Reference>(args)?.goal_id;
+            retention::include_archive(&store, &mut registry, &id)?;
             let goal = get(&registry, &id, owner)?;
             if !goal.job_receipts.is_empty() {
                 crate::jobs::goal_evidence::verify(job_state.ok_or("Goal evidence store unavailable")?,
@@ -662,7 +694,7 @@ pub(crate) fn execute(
         Tool::GoalCreate => {
             let create: Create = decode(args)?;
             let owner = owner.ok_or("Choose a client and workspace for the new goal")?;
-            return create_goal(&store, &mut registry, owner, create, &record);
+            return create_goal(&store, &mut registry, owner, create, job_state, &record);
         }
         _ => {}
     }
@@ -779,7 +811,7 @@ pub(crate) fn execute(
         record(&id, AuditPhase::Failure);
         return Err(LINKED_JOB_EVIDENCE_REQUIRED.into());
     }
-    let result = publish(&store, &registry, &id, &|id, phase| {
+    let result = publish_with_jobs(&store, &registry, &id, job_state, &|id, phase| {
         capture.is_some() && phase == AuditPhase::Intent || record(id, phase)
     });
     if result.is_err() && capture.is_some() {
@@ -942,6 +974,9 @@ pub(crate) fn operator_call(
 
 pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::io::Read;
+    if args.first().is_some_and(|arg| arg == "cleanup") {
+        return retention::cleanup(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "browser") {
         return browser::cli(&args[1..]);
     }
@@ -970,7 +1005,7 @@ pub(crate) fn cli(args: &[std::ffi::OsString]) -> Result<(), String> {
         return runner::cli(args);
     }
 
-    const USAGE: &str = "Usage: veyl goal list|get|next|create|update|checkpoint|pause|park|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
+    const USAGE: &str = "Usage: veyl goal cleanup [--config PATH]\nveyl goal list|get|next|create|update|checkpoint|pause|park|resume|complete|cancel [ID [REVISION]] [--client ID] [--config PATH]\nveyl goal run|retry ID --runner PATH --confirm-runner [--iterations N] [--seconds N] [--retries N]\nveyl goal handoff ID [--expect SHA256] [--client ID] [--config PATH]\nveyl goal handoff import --client ID --confirm-import [--config PATH] < CAPSULE\nCreate, update and checkpoint accept JSON on stdin. Create can also take an objective, with --criterion TEXT and an optional --request-id ID.";
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(());

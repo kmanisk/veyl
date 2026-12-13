@@ -423,6 +423,7 @@ pub(crate) fn call(
             let mut entries = Vec::new();
             // Metadata stays available after a goal stops. Eligibility and
             // the owner admission guard still gate access through audit.
+            super::retention::include_archive(&store, &mut registry, &goal_id)?;
             let admitted = registry.goals.get(&goal_id)
                 .filter(|g| eligible(worker,g))
                 .and_then(|g| super::review::owner_guard(config,settings,g).ok()

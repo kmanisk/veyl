@@ -871,6 +871,7 @@ fn dispatch_claim(
             workspace: &schedule.workspace,
         },
         request,
+        settings.job_state_path(),
         &|goal, phase| {
             audit
                 .record_runtime_mode(

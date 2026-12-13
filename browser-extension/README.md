@@ -1,4 +1,4 @@
-# Veyl Goal Companion — candidate 1.5.0
+# Veyl Goal Companion — candidate 1.5.1
 
 Rust native host + Chromium Manifest V3 extension. ChatGPT supplies reasoning through
 the existing separately authorized MCP connection. Veyl owns durable goals, checkpoints,
@@ -15,7 +15,7 @@ companion card. Verify the extension ID before registering the native host
 as described below. Browser registration and goal enrollment are separate.
 
 From the repository root, reproduce the ZIP with
-`python3 -B scripts/package_companion.py veyl-goal-companion-1.5.0.zip`.
+`python3 -B scripts/package_companion.py veyl-goal-companion-1.5.1.zip`.
 The packager refuses an existing output file.
 
 ## One-command isolated acceptance preview

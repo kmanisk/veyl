@@ -35,6 +35,34 @@ limit and up to twelve recent checkpoints per goal. Each goal is limited
 to 48 KB. The caller can reread the current revision after interrupted
 delivery. Malformed records fail closed.
 
+## Goal retention and recovery
+
+The dashboard shows occupied slots and terminal counts. Run `veyl goal cleanup`
+locally to reclaim older completed, failed and cancelled goals immediately.
+The command reports before, after and archived counts. It never creates goals.
+Goal creation, handoff import and terminal transitions also reclaim
+space under the same registry lock. The eight most recent terminal records
+stay in the working set unless admission needs a slot. Active controllers,
+workers, in-flight iterations and references from companion, transcript,
+schedule or related-folder records protect additional goals. A full registry
+of protected or nonterminal goals still refuses admission.
+
+Each eligible record and its event journal are synchronized to a private
+`archive-<id>.json` alongside `goals.json` before registry replacement.
+Use `veyl goal get ID` for inspection. Authorized clients can read by ID
+within their original owner and workspace scope. Listing covers the working
+set. Replaying a request returns its original goal, including after archival.
+Archive files accumulate on disk. Keep the directory together when backing
+up or restoring. Older releases lack archive lookup, so restore a matching
+pre-cleanup snapshot before rolling back and reconcile newer work first.
+After interruption the live registry takes precedence. Retry cleanup to
+finish a matching staged archive. If a failed goal advances on retry, the
+older snapshot stays in `archive-<id>-r<revision>.json`. Conflicting copies
+require operator review. Receipt reconciliation precedes eviction. A goal
+with job dependencies stays active when the job store is not configured.
+Pause and cancellation remain available if unrelated archives are damaged.
+Run cleanup explicitly to diagnose deferred archival.
+
 ## ChatGPT-first continuation (client-driven)
 
 Use the existing authorized ChatGPT MCP connection, not a separately billed

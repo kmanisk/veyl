@@ -249,7 +249,8 @@ impl Query {
 
     pub(crate) fn read(&self, config: &Path, owner: Option<&Owner<'_>>) -> Result<Value, String> {
         let store = runner::open_goal_store(config)?;
-        let registry = load(&store)?;
+        let mut registry = load(&store)?;
+        super::retention::include_archive(&store, &mut registry, &self.goal)?;
         let goal = get(&registry, &self.goal, owner)?;
         let legacy;
         let journal = if let Some(journal) = registry.chronology.get(&self.goal) {

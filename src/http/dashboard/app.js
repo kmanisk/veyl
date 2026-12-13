@@ -2350,7 +2350,10 @@ async function loadGoals(cursor) {
   byId("project-overview-refresh").hidden = remote;
   const list = byId("goals-list");
   list.replaceChildren();
-  byId("goal-message").textContent = page.goals.length ? "" : "No goals.";
+  const retention = page.retention;
+  byId("goal-message").textContent = retention
+    ? `${page.goals.length ? "" : "No goals. "}${retention.used} of ${retention.capacity} slots used · ${retention.terminal} terminal · Keeps ${retention.keep} recent terminal goals and archives older eligible goals`
+    : page.goals.length ? "" : "No goals.";
   for (const goal of page.goals) {
     const item = add(list, "li", "");
     const button = add(item, "button", goal.description);
